@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="316" viewBox="0 0 1120 316" role="img" aria-label="Nibbler speeds: 1,249 tok/s rewriting a C++ file; 575 tok/s editing a file like an agent; 264 tok/s writing new code, one request; 572 tok/s 8 requests at once, in total; 8,382 tok/s prefill, reading a prompt; 411 tok/s mean speed of 15 writing tests">
+<rect width="1120" height="316" rx="14" fill="#111111"/>
+<g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif">
+<rect x="24.5" y="24.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="24.0" y="38.0" width="3" height="98.0" fill="#338ced"/>
+<text x="46.0" y="84.0" font-size="44" font-weight="600" fill="#efefef">1,249<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="46.0" y="114.0" font-size="15" fill="#efefef">rewriting a C++ file</text>
+<text x="46.0" y="137.0" font-size="13" fill="#9c9c9c">3.5x Basalt, 15x llama.cpp</text>
+<rect x="387.2" y="24.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="386.7" y="38.0" width="3" height="98.0" fill="#338ced"/>
+<text x="408.7" y="84.0" font-size="44" font-weight="600" fill="#efefef">575<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="408.7" y="114.0" font-size="15" fill="#efefef">editing a file like an agent</text>
+<text x="408.7" y="137.0" font-size="13" fill="#9c9c9c">1.8x Basalt, 7x llama.cpp</text>
+<rect x="749.8" y="24.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="749.3" y="38.0" width="3" height="98.0" fill="#338ced"/>
+<text x="771.3" y="84.0" font-size="44" font-weight="600" fill="#efefef">264<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="771.3" y="114.0" font-size="15" fill="#efefef">writing new code, one request</text>
+<text x="771.3" y="137.0" font-size="13" fill="#9c9c9c">1.6x Basalt, 4.5x llama.cpp</text>
+<rect x="24.5" y="166.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="24.0" y="180.0" width="3" height="98.0" fill="#338ced"/>
+<text x="46.0" y="226.0" font-size="44" font-weight="600" fill="#efefef">572<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="46.0" y="256.0" font-size="15" fill="#efefef">8 requests at once, in total</text>
+<text x="46.0" y="279.0" font-size="13" fill="#9c9c9c">1.2x Basalt, 4.3x llama.cpp</text>
+<rect x="387.2" y="166.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="386.7" y="180.0" width="3" height="98.0" fill="#e76624"/>
+<text x="408.7" y="226.0" font-size="44" font-weight="600" fill="#efefef">8,382<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="408.7" y="256.0" font-size="15" fill="#efefef">prefill, reading a prompt</text>
+<text x="408.7" y="279.0" font-size="13" fill="#9c9c9c">5,582 tok/s at 1M tokens, 1.38x Basalt</text>
+<rect x="749.8" y="166.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="749.3" y="180.0" width="3" height="98.0" fill="#338ced"/>
+<text x="771.3" y="226.0" font-size="44" font-weight="600" fill="#efefef">411<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="771.3" y="256.0" font-size="15" fill="#efefef">mean speed of 15 writing tests</text>
+<text x="771.3" y="279.0" font-size="13" fill="#9c9c9c">1.9x Basalt, 6.4x llama.cpp</text>
+</g>
+</svg>

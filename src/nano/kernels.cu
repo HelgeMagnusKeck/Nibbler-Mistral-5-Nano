@@ -1,0 +1,522 @@
+// kernels.cu - the Nano engine's own kernels (kernels.h). One CTA per row where a row needs a reduction; f32 inside,
+// BF16 where the reference rounds (docs/nano/09 section 2). Compiled with --fmad=false: every fusion is an fmaf.
+#include "src/kern/prod/a4.cuh"
+#include "src/kern/prod/prod.h"
+#include "src/nano/act.cuh"
+#include "src/nano/dims.h"
+#include "src/nano/kernels.h"
+#include "src/nano/pdl.cuh"
+
+#include <algorithm>
+#include <cstdlib>
+
+namespace fp4::nano::k {
+
+namespace {
+
+using act::bf;
+using act::rbf;
+using act::to_bf;
+using act::to_h;
+
+// Sum over the CTA (blockDim.x a multiple of 32, <= 1024); every thread gets the result.
+__device__ float block_sum(float v, float* red) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    const int w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) red[w] = v;
+    __syncthreads();
+    float t = 0.f;
+    for (int i = 0; i < nw; ++i) t += red[i];   // fixed order: the same bits in every thread
+    return t;
+}
+
+// ------------------------------------------------------------------------------------------------ residual
+
+constexpr int kRowThreads = 256;
+constexpr int kPer = kDim / kRowThreads;   // 12
+
+__global__ void __launch_bounds__(kRowThreads) embed_kernel(const uint16_t* __restrict__ table, const int32_t* __restrict__ ids,
+                                                             uint16_t* __restrict__ R) {
+    pdl_begin();
+    const int r = blockIdx.x;
+    const uint16_t* e = table + static_cast<size_t>(ids[r]) * kDim;
+    uint16_t* o = R + static_cast<size_t>(r) * kStreams * kDim;
+    for (int c = threadIdx.x; c < kDim; c += kRowThreads) {
+        const uint16_t v = e[c];
+        o[c] = v;
+        o[kDim + c] = v;
+        o[2 * kDim + c] = v;
+    }
+}
+
+// A write (kWrite) and then up to two reads of the streams as written, in one pass over R: a write's new bf16 values
+// go to the reads in registers (the values a read loads back after it), each read with its own map and sums (element
+// c = thread + 256 j, ss in j order, block_sum), so a fused write + read has the bits of the two kernels. Fusing the
+// write before a read saves the read's 18 KB per row (both run at DRAM speed).
+// kA4 (prompt_t4x2, lever 29): read 0's bf16 values also go through shared memory to a4.cuh's row quantizer (thread t
+// then holds 8-value chunks, as kern/prod's quantization pass loads them): the A4 rows of the rows written, without
+// that pass reading them back.
+template <bool kWrite, int kReads, bool kA4 = false>
+__global__ void __launch_bounds__(kRowThreads) rw_kernel(uint16_t* __restrict__ R, const float* __restrict__ u1, int ld1,
+                                                         const float* __restrict__ u2, int ld2, Write3 w, ReadTo q0,
+                                                         ReadTo q1, A4To a4) {
+    pdl_begin();
+    __shared__ float red[2][32];
+    const int r = blockIdx.x;
+    uint16_t* s = R + static_cast<size_t>(r) * kStreams * kDim;
+    [[maybe_unused]] const float* a = kWrite ? u1 + static_cast<size_t>(r) * ld1 : nullptr;
+    [[maybe_unused]] const float* b = kWrite && u2 ? u2 + static_cast<size_t>(r) * ld2 : nullptr;
+    [[maybe_unused]] float x0[kPer], x1[kPer];
+    [[maybe_unused]] float ss0 = 0.f, ss1 = 0.f;
+#pragma unroll
+    for (int j = 0; j < kPer; ++j) {
+        const int c = threadIdx.x + j * kRowThreads;
+        float v0 = bf(s[c]), v1 = bf(s[kDim + c]), v2 = bf(s[2 * kDim + c]);
+        if constexpr (kWrite) {
+            float u = rbf(a[c]);
+            if (b) u += rbf(b[c]);
+            const uint16_t n0 = to_bf(fmaf(u, w.g0, v0 * w.k0));
+            const uint16_t n1 = to_bf(fmaf(u, w.g1, v1 * w.k1));
+            const uint16_t n2 = to_bf(fmaf(u, w.g2, v2 * w.k2));
+            s[c] = n0, s[kDim + c] = n1, s[2 * kDim + c] = n2;
+            v0 = bf(n0), v1 = bf(n1), v2 = bf(n2);
+        }
+        if constexpr (kReads >= 1) {
+            float m = q0.r.a0 * v0;
+            m = fmaf(q0.r.a1, v1, m);
+            m = fmaf(q0.r.a2, v2, m);
+            x0[j] = rbf(m);   // rounded before the norm (V/wr:77)
+            ss0 = fmaf(x0[j], x0[j], ss0);
+        }
+        if constexpr (kReads >= 2) {
+            float m = q1.r.a0 * v0;
+            m = fmaf(q1.r.a1, v1, m);
+            m = fmaf(q1.r.a2, v2, m);
+            x1[j] = rbf(m);
+            ss1 = fmaf(x1[j], x1[j], ss1);
+        }
+    }
+    if constexpr (kReads >= 1) {
+        const float rs = rsqrtf(block_sum(ss0, red[0]) / static_cast<float>(kDim) + kNormEps);
+        uint16_t* o = q0.out + static_cast<size_t>(r) * kDim;
+        if constexpr (kA4) {
+            __shared__ float row[kDim];
+#pragma unroll
+            for (int j = 0; j < kPer; ++j) {
+                const int c = threadIdx.x + j * kRowThreads;
+                const uint16_t b = to_bf(x0[j] * rs * bf(q0.r.w[c]));
+                if (a4.keep16) o[c] = b;
+                row[c] = bf(b);
+            }
+            __syncthreads();
+            constexpr int J = (kDim / 8 + kRowThreads - 1) / kRowThreads;   // 2: chunks 0 .. 383
+            float v[J][8];
+#pragma unroll
+            for (int j = 0; j < J; ++j) {
+                const int ch = j * kRowThreads + threadIdx.x;
+                if (ch < kDim / 8) {
+                    const float4 lo = *reinterpret_cast<const float4*>(row + 8 * ch), hi = *reinterpret_cast<const float4*>(row + 8 * ch + 4);
+                    v[j][0] = lo.x, v[j][1] = lo.y, v[j][2] = lo.z, v[j][3] = lo.w, v[j][4] = hi.x, v[j][5] = hi.y, v[j][6] = hi.z, v[j][7] = hi.w;
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) v[j][i] = 0.f;
+                }
+            }
+            kern::a4::quantize_row<J, kRowThreads>(v, kDim, a4.q + static_cast<size_t>(r) * a4.ldq, a4.u + r);
+        } else {
+#pragma unroll
+            for (int j = 0; j < kPer; ++j) {
+                const int c = threadIdx.x + j * kRowThreads;
+                o[c] = to_bf(x0[j] * rs * bf(q0.r.w[c]));
+            }
+        }
+    }
+    if constexpr (kReads >= 2) {
+        const float rs = rsqrtf(block_sum(ss1, red[1]) / static_cast<float>(kDim) + kNormEps);
+        uint16_t* o = q1.out + static_cast<size_t>(r) * kDim;
+#pragma unroll
+        for (int j = 0; j < kPer; ++j) {
+            const int c = threadIdx.x + j * kRowThreads;
+            o[c] = to_bf(x1[j] * rs * bf(q1.r.w[c]));
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kRowThreads) norm_rows_kernel(const NormRows j) {
+    pdl_begin();
+    __shared__ float red[32];
+    const int r = blockIdx.x;
+    const float* a = j.a ? j.a + static_cast<size_t>(r) * j.lda : nullptr;
+    const float* b = j.b ? j.b + static_cast<size_t>(r) * j.ldb : nullptr;
+    const uint16_t* c = nullptr;
+    if (j.c) {
+        const int cr = j.c_rows ? j.c_rows[r] : r;
+        c = cr >= 0 ? j.c + static_cast<size_t>(cr) * j.ldc : j.c2 + static_cast<size_t>(-1 - cr) * j.ldc;
+    }
+    float x[kPer];
+    float ss = 0.f;
+#pragma unroll
+    for (int k = 0; k < kPer; ++k) {
+        const int col = threadIdx.x + k * kRowThreads;
+        float v = 0.f;
+        bool have = false;
+        if (a) v = rbf(a[col]), have = true;
+        if (b) v = have ? rbf(v + rbf(b[col])) : rbf(b[col]), have = true;
+        if (c) v = have ? rbf(v + bf(c[col])) : bf(c[col]);
+        x[k] = v;
+        ss = fmaf(v, v, ss);
+    }
+    if (j.sum) {
+        uint16_t* o = j.sum + static_cast<size_t>(r) * j.lds;
+#pragma unroll
+        for (int k = 0; k < kPer; ++k) o[threadIdx.x + k * kRowThreads] = to_bf(x[k]);
+    }
+    if (!j.o1 && !j.o2) return;
+    const float rs = rsqrtf(block_sum(ss, red) / static_cast<float>(kDim) + kNormEps);
+    if (j.o1) {
+        uint16_t* o = j.o1 + static_cast<size_t>(r) * j.ld1;
+#pragma unroll
+        for (int k = 0; k < kPer; ++k) {
+            const int col = threadIdx.x + k * kRowThreads;
+            o[col] = to_bf(x[k] * rs * bf(j.w1[col]));
+        }
+    }
+    if (j.o2) {
+        uint16_t* o = j.o2 + static_cast<size_t>(r) * j.ld2;
+#pragma unroll
+        for (int k = 0; k < kPer; ++k) {
+            const int col = threadIdx.x + k * kRowThreads;
+            o[col] = to_bf(x[k] * rs * bf(j.w2[col]));
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ activation
+
+__global__ void sqrelu_kernel(const float* __restrict__ h, int ldh, int n, int cols, uint16_t* __restrict__ out, int ldo, bool f16) {
+    pdl_begin();
+    const long long total = static_cast<long long>(n) * cols;
+    for (long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x; i < total; i += static_cast<long long>(gridDim.x) * blockDim.x) {
+        const int r = static_cast<int>(i / cols), c = static_cast<int>(i % cols);
+        const float a = act::sqrelu(h[static_cast<size_t>(r) * ldh + c]);
+        out[static_cast<size_t>(r) * ldo + c] = f16 ? to_h(a) : to_bf(a);
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ MoE
+
+// One CTA of 512 threads per row: thread e holds expert e.
+__global__ void __launch_bounds__(kExperts) route_kernel(const float* __restrict__ z, const float* __restrict__ bias,
+                                                          int32_t* __restrict__ ids, float* __restrict__ wts) {
+    pdl_begin();
+    __shared__ float kv[32];
+    __shared__ int ki[32];
+    __shared__ int chosen[kExpertsPerToken];
+    __shared__ float score[kExperts];
+    const int r = blockIdx.x, e = threadIdx.x;
+    const float sc = 1.f / (1.f + expf(-z[static_cast<size_t>(r) * kExperts + e]));
+    score[e] = sc;
+    float key = sc + bias[e];
+    for (int k = 0; k < kExpertsPerToken; ++k) {
+        float bv = key;
+        int bi = e;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+        }
+        if ((e & 31) == 0) kv[e >> 5] = bv, ki[e >> 5] = bi;
+        __syncthreads();
+        if (e == 0) {
+            float v = kv[0];
+            int i = ki[0];
+            for (int w = 1; w < kExperts / 32; ++w)
+                if (kv[w] > v || (kv[w] == v && ki[w] < i)) v = kv[w], i = ki[w];
+            chosen[k] = i;
+        }
+        __syncthreads();
+        if (e == chosen[k]) key = -INFINITY;
+    }
+    if (e == 0) {
+        float sum = 0.f;
+        for (int k = 0; k < kExpertsPerToken; ++k) sum += score[chosen[k]];
+        for (int k = 0; k < kExpertsPerToken; ++k) {
+            ids[r * kExpertsPerToken + k] = chosen[k];
+            wts[r * kExpertsPerToken + k] = score[chosen[k]] / sum * kRoutedScale;
+        }
+    }
+}
+
+__global__ void gather_kernel(const float* __restrict__ x, int ldx, int cols, const int32_t* __restrict__ rows,
+                              uint16_t* __restrict__ out) {
+    pdl_begin();
+    const int pr = blockIdx.x;
+    const float* s = x + static_cast<size_t>(rows ? rows[pr] : pr) * ldx;
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) out[static_cast<size_t>(pr) * cols + c] = to_h(rbf(s[c]));
+}
+
+constexpr int kCombThreads = 256;
+
+// Y16: y holds bf16(y) already (the value read below), so both forms give the same bits.
+// G32 (prompt_a8 2, lever 29): out's rows also as kern/prod k8.cu's group quantization of them (quant_g32_step): value
+// c = 32 w + lane + 256 j is lane `lane` of warp w, so a group of 32 is one warp's values of one j.
+template <bool Y16, bool G32 = false>
+__global__ void __launch_bounds__(kCombThreads) combine_kernel(const void* __restrict__ yv, const int32_t* __restrict__ slot,
+                                                                const float* __restrict__ wts, const uint16_t* __restrict__ lnorm,
+                                                                uint16_t* __restrict__ out, int8_t* __restrict__ q8,
+                                                                float* __restrict__ xs8) {
+    pdl_begin();
+    __shared__ float red[32];
+    const int r = blockIdx.x;
+    constexpr int per = kLatent / kCombThreads;   // 3
+    float x[per];
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < per; ++j) {
+        const int c = threadIdx.x + j * kCombThreads;
+        float acc = 0.f;
+        for (int k = 0; k < kExpertsPerToken; ++k) {
+            const int p = r * kExpertsPerToken + k;
+            const size_t i = static_cast<size_t>(slot ? slot[p] : p) * kLatent + c;
+            const float y = Y16 ? bf(static_cast<const uint16_t*>(yv)[i]) : rbf(static_cast<const float*>(yv)[i]);
+            acc = fmaf(wts[p], y, acc);
+        }
+        x[j] = rbf(acc);
+        ss = fmaf(x[j], x[j], ss);
+    }
+    const float var = block_sum(ss, red) / static_cast<float>(kLatent);
+    const float rs = rsqrtf(var + kNormEps);
+#pragma unroll
+    for (int j = 0; j < per; ++j) {
+        const int c = threadIdx.x + j * kCombThreads;
+        const uint16_t b = to_bf(rbf(x[j] * rs) * bf(lnorm[c]));
+        out[static_cast<size_t>(r) * kLatent + c] = b;
+        if constexpr (G32) {
+            const float f = bf(b);
+            float a = fabsf(f);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+            const float p = a > 0.f ? act::pow2_at_least(__fdiv_rn(a, 127.0f)) : 0.f;
+            if ((threadIdx.x & 31) == 0) xs8[static_cast<size_t>(r) * (kLatent / 32) + (c >> 5)] = p;
+            // f / p as f (1 / p) while p is normal (1 / p exact), else a division (quant_g32_step)
+            const bool normal = p >= 1.17549435e-38f;
+            const int k = __float2int_rn(normal ? __fmul_rn(f, __frcp_rn(p)) : p > 0.f ? __fdiv_rn(f, p) : 0.f);
+            // group order within a 64-value step: value 32 i + 8 tt + b at byte 16 tt + 8 i + b
+            const int wc = c & 63;
+            q8[static_cast<size_t>(r) * kLatent + (c & ~63) + 16 * ((wc >> 3) & 3) + 8 * (wc >> 5) + (wc & 7)] =
+                static_cast<int8_t>(max(-127, min(127, k)));
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ argmax
+
+constexpr int kArgThreads = 1024;
+
+__global__ void __launch_bounds__(kArgThreads) argmax_kernel(const float* __restrict__ logits, int ld, int V, int32_t* __restrict__ out) {
+    pdl_begin();
+    __shared__ float bv_s[32];
+    __shared__ int bi_s[32];
+    const float* l = logits + static_cast<size_t>(blockIdx.x) * ld;
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int i = threadIdx.x; i < V; i += kArgThreads) {
+        const float v = l[i];
+        if (v > bv) bv = v, bi = i;   // ascending i per thread: the first of equal values stays
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+    }
+    if ((threadIdx.x & 31) == 0) bv_s[threadIdx.x >> 5] = bv, bi_s[threadIdx.x >> 5] = bi;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w = 1; w < kArgThreads / 32; ++w)
+            if (bv_s[w] > bv_s[0] || (bv_s[w] == bv_s[0] && bi_s[w] < bi_s[0])) bv_s[0] = bv_s[w], bi_s[0] = bi_s[w];
+        out[blockIdx.x] = bi_s[0];
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ hot rows
+
+__global__ void gather16_kernel(const uint4* __restrict__ src, int k16, const int32_t* __restrict__ rows, uint4* __restrict__ dst) {
+    const uint4* a = src + static_cast<size_t>(rows[blockIdx.x]) * k16;
+    uint4* b = dst + static_cast<size_t>(blockIdx.x) * k16;
+    for (int i = threadIdx.x; i < k16; i += blockDim.x) b[i] = a[i];
+}
+
+// K8 fragment order keeps 16 values of one row together (k8_offset: b = c & 15 contiguous): move them as one uint4.
+__global__ void gather8_kernel(const uint8_t* __restrict__ src, const float* __restrict__ ssrc, int K, const int32_t* __restrict__ rows,
+                               uint8_t* __restrict__ dst, float* __restrict__ sdst) {
+    const int r = blockIdx.x, from = rows[r];
+    for (int c = threadIdx.x * 16; c < K; c += blockDim.x * 16)
+        *reinterpret_cast<uint4*>(dst + kern::k8_offset(r, c, K)) = *reinterpret_cast<const uint4*>(src + kern::k8_offset(from, c, K));
+    if (threadIdx.x == 0) sdst[r] = ssrc[from];
+}
+
+int grid_for(long long work, int threads) {
+    const long long g = (work + threads - 1) / threads;
+    return static_cast<int>(g < 48 * 32 ? (g < 1 ? 1 : g) : 48 * 32);
+}
+
+}  // namespace
+
+bool pdl_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("NIBBLER_NANO_PDL");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
+namespace {
+
+// NIBBLER_NANO_RWFUSE=0 (read once): reads and write_read run every read as a kernel of its own (the same bits), for
+// A B runs of one binary.
+bool fuse_rw() {
+    static const bool on = [] {
+        const char* e = std::getenv("NIBBLER_NANO_RWFUSE");
+        return !(e && e[0] == '0');
+    }();
+    return on;
+}
+
+}  // namespace
+
+cudaError_t embed(const uint16_t* table, const int32_t* ids, int n, uint16_t* R, cudaStream_t s) {
+    if (n <= 0) return cudaSuccess;
+    go(embed_kernel, n, kRowThreads, 0, s, table, ids, R);
+    return cudaGetLastError();
+}
+
+cudaError_t read(const uint16_t* R, int n, Read3 r, uint16_t* out, cudaStream_t s) {
+    const ReadTo q{r, out};
+    return reads(R, n, &q, 1, s);
+}
+
+cudaError_t reads(const uint16_t* R, int n, const ReadTo* q, int nr, cudaStream_t s, const A4To* a4) {
+    if (n <= 0 || nr <= 0) return cudaSuccess;
+    if (nr > 2 || (a4 && (!a4->q || !a4->u || a4->ldq % 16 || a4->ldq < kern::a4_row_bytes(kDim)))) return cudaErrorInvalidValue;
+    uint16_t* const r = const_cast<uint16_t*>(R);   // not written (kWrite false)
+    if (a4) {   // prompt chunks (q[0] with its A4 rows)
+        if (nr == 2 && !fuse_rw()) {
+            go(rw_kernel<false, 1, true>, n, kRowThreads, 0, s, r, nullptr, 0, nullptr, 0, Write3{}, q[0], ReadTo{}, *a4);
+            go(rw_kernel<false, 1>, n, kRowThreads, 0, s, r, nullptr, 0, nullptr, 0, Write3{}, q[1], ReadTo{}, A4To{});
+        } else if (nr == 1) go(rw_kernel<false, 1, true>, n, kRowThreads, 0, s, r, nullptr, 0, nullptr, 0, Write3{}, q[0], ReadTo{}, *a4);
+        else go(rw_kernel<false, 2, true>, n, kRowThreads, 0, s, r, nullptr, 0, nullptr, 0, Write3{}, q[0], q[1], *a4);
+    } else if (nr == 2 && !fuse_rw()) {
+        go(rw_kernel<false, 1>, n, kRowThreads, 0, s, r, nullptr, 0, nullptr, 0, Write3{}, q[0], ReadTo{}, A4To{});
+        go(rw_kernel<false, 1>, n, kRowThreads, 0, s, r, nullptr, 0, nullptr, 0, Write3{}, q[1], ReadTo{}, A4To{});
+    } else if (nr == 1) go(rw_kernel<false, 1>, n, kRowThreads, 0, s, r, nullptr, 0, nullptr, 0, Write3{}, q[0], ReadTo{}, A4To{});
+    else go(rw_kernel<false, 2>, n, kRowThreads, 0, s, r, nullptr, 0, nullptr, 0, Write3{}, q[0], q[1], A4To{});
+    return cudaGetLastError();
+}
+
+cudaError_t norm_rows(const NormRows& j, int n, cudaStream_t s) {
+    if (n <= 0) return cudaSuccess;
+    go(norm_rows_kernel, n, kRowThreads, 0, s, j);
+    return cudaGetLastError();
+}
+
+cudaError_t write(uint16_t* R, int n, const float* u1, int ld1, const float* u2, int ld2, Write3 w, cudaStream_t s) {
+    return write_read(R, n, u1, ld1, u2, ld2, w, nullptr, 0, s);
+}
+
+cudaError_t write_read(uint16_t* R, int n, const float* u1, int ld1, const float* u2, int ld2, Write3 w, const ReadTo* q,
+                       int nr, cudaStream_t s, const A4To* a4) {
+    if (n <= 0) return cudaSuccess;
+    if (nr < 0 || nr > 2) return cudaErrorInvalidValue;
+    if (a4 && nr > 0) {
+        if (!a4->q || !a4->u || a4->ldq % 16 || a4->ldq < kern::a4_row_bytes(kDim)) return cudaErrorInvalidValue;
+        if (!fuse_rw()) {
+            go(rw_kernel<true, 0>, n, kRowThreads, 0, s, R, u1, ld1, u2, ld2, w, ReadTo{}, ReadTo{}, A4To{});
+            return reads(R, n, q, nr, s, a4);
+        }
+        if (nr == 1) go(rw_kernel<true, 1, true>, n, kRowThreads, 0, s, R, u1, ld1, u2, ld2, w, q[0], ReadTo{}, *a4);
+        else go(rw_kernel<true, 2, true>, n, kRowThreads, 0, s, R, u1, ld1, u2, ld2, w, q[0], q[1], *a4);
+    } else if (nr > 0 && !fuse_rw()) {
+        go(rw_kernel<true, 0>, n, kRowThreads, 0, s, R, u1, ld1, u2, ld2, w, ReadTo{}, ReadTo{}, A4To{});
+        for (int i = 0; i < nr; ++i)
+            go(rw_kernel<false, 1>, n, kRowThreads, 0, s, R, nullptr, 0, nullptr, 0, Write3{}, q[i], ReadTo{}, A4To{});
+    } else if (nr == 0) go(rw_kernel<true, 0>, n, kRowThreads, 0, s, R, u1, ld1, u2, ld2, w, ReadTo{}, ReadTo{}, A4To{});
+    else if (nr == 1) go(rw_kernel<true, 1>, n, kRowThreads, 0, s, R, u1, ld1, u2, ld2, w, q[0], ReadTo{}, A4To{});
+    else go(rw_kernel<true, 2>, n, kRowThreads, 0, s, R, u1, ld1, u2, ld2, w, q[0], q[1], A4To{});
+    return cudaGetLastError();
+}
+
+cudaError_t sqrelu(const float* h, int ldh, int n, int cols, uint16_t* out, int ldo, bool f16, cudaStream_t s) {
+    if (n <= 0) return cudaSuccess;
+    go(sqrelu_kernel, grid_for(static_cast<long long>(n) * cols, 256), 256, 0, s, h, ldh, n, cols, out, ldo, f16);
+    return cudaGetLastError();
+}
+
+cudaError_t route(const float* z, int n, const float* bias, int32_t* ids, float* wts, cudaStream_t s) {
+    if (n <= 0) return cudaSuccess;
+    go(route_kernel, n, kExperts, 0, s, z, bias, ids, wts);
+    return cudaGetLastError();
+}
+
+cudaError_t gather_f16(const float* x, int ldx, int cols, const int32_t* rows, int npairs, uint16_t* out, cudaStream_t s) {
+    if (npairs <= 0) return cudaSuccess;
+    go(gather_kernel, npairs, 256, 0, s, x, ldx, cols, rows, out);
+    return cudaGetLastError();
+}
+
+cudaError_t moe_combine(const float* y, const int32_t* slot, const float* wts, int n, const uint16_t* lnorm, uint16_t* out, cudaStream_t s) {
+    if (n <= 0) return cudaSuccess;
+    go(combine_kernel<false>, n, kCombThreads, 0, s, y, slot, wts, lnorm, out, nullptr, nullptr);
+    return cudaGetLastError();
+}
+
+cudaError_t moe_combine16(const uint16_t* y16, const float* wts, int n, const uint16_t* lnorm, uint16_t* out, cudaStream_t s) {
+    if (n <= 0) return cudaSuccess;
+    go(combine_kernel<true>, n, kCombThreads, 0, s, y16, nullptr, wts, lnorm, out, nullptr, nullptr);
+    return cudaGetLastError();
+}
+
+cudaError_t moe_combine16_g32(const uint16_t* y16, const float* wts, int n, const uint16_t* lnorm, uint16_t* out, int8_t* q,
+                              float* xs, cudaStream_t s) {
+    if (n <= 0) return cudaSuccess;
+    if (!q || !xs) return cudaErrorInvalidValue;
+    go(combine_kernel<true, true>, n, kCombThreads, 0, s, y16, nullptr, wts, lnorm, out, q, xs);
+    return cudaGetLastError();
+}
+
+cudaError_t gather_rows16(const uint16_t* src, int K, const int32_t* rows, int n, uint16_t* dst, cudaStream_t s) {
+    if (n <= 0) return cudaSuccess;
+    if (K % 8 != 0) return cudaErrorInvalidValue;
+    gather16_kernel<<<n, 256, 0, s>>>(reinterpret_cast<const uint4*>(src), K / 8, rows, reinterpret_cast<uint4*>(dst));
+    return cudaGetLastError();
+}
+
+cudaError_t gather_rows8(const kern::K8Matrix& src, const int32_t* rows, int n, uint8_t* dst_w, float* dst_scale, cudaStream_t s) {
+    if (n <= 0) return cudaSuccess;
+    if (n % 16 != 0 || src.K % 256 != 0) return cudaErrorInvalidValue;
+    gather8_kernel<<<n, 192, 0, s>>>(src.w, src.scale, src.K, rows, dst_w, dst_scale);
+    return cudaGetLastError();
+}
+
+namespace {
+__global__ void round_bf16_kernel(const float* __restrict__ x, size_t count, uint16_t* __restrict__ out) {
+    pdl_begin();
+    for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < count; i += static_cast<size_t>(gridDim.x) * blockDim.x)
+        out[i] = to_bf(x[i]);
+}
+}  // namespace
+
+cudaError_t round_bf16(const float* x, size_t count, uint16_t* out, cudaStream_t s) {
+    if (count == 0) return cudaSuccess;
+    const size_t blocks = std::min<size_t>((count + 255) / 256, 96 * 8);
+    go(round_bf16_kernel, static_cast<unsigned>(blocks), 256, 0, s, x, count, out);
+    return cudaGetLastError();
+}
+
+cudaError_t argmax(const float* logits, int ld, int n, int V, int32_t* out, cudaStream_t s) {
+    if (n <= 0) return cudaSuccess;
+    go(argmax_kernel, n, kArgThreads, 0, s, logits, ld, V, out);
+    return cudaGetLastError();
+}
+
+}  // namespace fp4::nano::k

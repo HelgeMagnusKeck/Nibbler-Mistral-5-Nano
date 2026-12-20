@@ -1,0 +1,149 @@
+{
+ "name": "07_high_call",
+ "kind": "agent chat completion",
+ "about": "Turn 1: system prompt, two tools, user request. The reply is a tool call.",
+ "request": {
+  "method": "POST",
+  "path": "/v1/chat/completions",
+  "body": {
+   "model": "qwen4-basalt-nvfp4",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a coding agent working in a software repository on behalf of a developer. Use the tools to read files and run commands when you need information from the repository. When you have the information, answer in one or two short sentences."
+    },
+    {"role": "user", "content": "What port number is set in config/server.toml?"}
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "read_file",
+      "description": "Read a text file from the repository and return its contents.",
+      "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Path of the file, relative to the repository root."}}, "required": ["path"]}
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "run_command",
+      "description": "Run a shell command in the repository root and return its output.",
+      "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "The command line to run."}, "timeout_s": {"type": "integer", "description": "Seconds to wait before the command is stopped."}}, "required": ["command"]}
+     }
+    }
+   ],
+   "tool_choice": "auto",
+   "reasoning_effort": "high",
+   "temperature": 0,
+   "max_tokens": 2048
+  }
+ },
+ "response": {
+  "status": 200,
+  "http_version": "HTTP/1.0",
+  "headers": [["Server", "BaseHTTP/0.6 Python/3.13.17"], ["Date", "Mon, 07 Dec 2026 20:44:53 GMT"], ["Content-Type", "application/json"], ["Content-Length", "905"], ["X-Request-Id", "chatcmpl-edafc53491cf4a029b84b50a"]],
+  "seconds": 0.644,
+  "sha256": "d258e0f478a165565f2063a2a277ba1d90669fc5ca17a2208823268996531810",
+  "text": "{\"id\": \"chatcmpl-edafc53491cf4a029b84b50a\", \"object\": \"chat.completion\", \"created\": 1796676293, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": null, \"reasoning_content\": \"The user is asking about the port number set in config/server.toml. Let's read the file.\", \"tool_calls\": [{\"id\": \"call_85da7211acd34cc492cac90e\", \"type\": \"function\", \"function\": {\"name\": \"read_file\", \"arguments\": \"{\\\"path\\\": \\\"config/server.toml\\\"}\"}}]}, \"finish_reason\": \"tool_calls\"}], \"usage\": {\"prompt_tokens\": 346, \"completion_tokens\": 50, \"total_tokens\": 396, \"prompt_tokens_details\": {\"cached_tokens\": 0}}, \"timings\": {\"cache_n\": 0, \"prompt_n\": 346, \"prompt_ms\": 268.0, \"prompt_per_token_ms\": 0.775, \"prompt_per_second\": 1291.0, \"predicted_n\": 50, \"predicted_ms\": 322.7, \"predicted_per_token_ms\": 6.454, \"predicted_per_second\": 154.9, \"draft_n\": 48, \"draft_n_accepted\": 37}}",
+  "body": {
+   "id": "chatcmpl-edafc53491cf4a029b84b50a",
+   "object": "chat.completion",
+   "created": 1796676293,
+   "model": "qwen4-basalt-nvfp4",
+   "choices": [
+    {
+     "index": 0,
+     "message": {
+      "role": "assistant",
+      "content": null,
+      "reasoning_content": "The user is asking about the port number set in config/server.toml. Let's read the file.",
+      "tool_calls": [{"id": "call_85da7211acd34cc492cac90e", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"config/server.toml\"}"}}]
+     },
+     "finish_reason": "tool_calls"
+    }
+   ],
+   "usage": {"prompt_tokens": 346, "completion_tokens": 50, "total_tokens": 396, "prompt_tokens_details": {"cached_tokens": 0}},
+   "timings": {"cache_n": 0, "prompt_n": 346, "prompt_ms": 268.0, "prompt_per_token_ms": 0.775, "prompt_per_second": 1291.0, "predicted_n": 50, "predicted_ms": 322.7, "predicted_per_token_ms": 6.454, "predicted_per_second": 154.9, "draft_n": 48, "draft_n_accepted": 37}
+  }
+ },
+ "prompt": {
+  "text": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"read_file\", \"description\": \"Read a text file from the repository and return its contents.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Path of the file, relative to the repository root.\"}}, \"required\": [\"path\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"run_command\", \"description\": \"Run a shell command in the repository root and return its output.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command line to run.\"}, \"timeout_s\": {\"type\": \"integer\", \"description\": \"Seconds to wait before the command is stopped.\"}}, \"required\": [\"command\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nYou are a coding agent working in a software repository on behalf of a developer. Use the tools to read files and run commands when you need information from the repository. When you have the information, answer in one or two short sentences.<|im_end|>\n<|im_start|>user\nWhat port number is set in config/server.toml?<|im_end|>\n<|im_start|>assistant\n<think>",
+  "same_text_from_apply_template": true,
+  "token_count": 346,
+  "token_ids": [
+   248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 271, 2, 13455, 271, 2523, 1189, 1562, 799, 466, 777, 5568, 310, 7543, 440, 279, 1156, 3134, 13, 271, 2523, 513, 3766, 440, 709, 31548, 2785, 361, 15449, 1419, 15449, 29, 11535, 9212, 25, 198, 27,
+   15449, 29, 198, 4754, 1267, 763, 328, 1628, 487, 328, 1628, 763, 5046, 591, 763, 328, 851, 2378, 487, 328, 4532, 763, 328, 4274, 264, 1414, 999, 494, 279, 12182, 321, 460, 1141, 8529, 10152, 328, 13390, 763, 5046, 1267, 763, 328, 1640, 487, 328, 12811, 763,
+   5046, 2267, 763, 5046, 1267, 763, 328, 889, 487, 328, 4532, 763, 328, 1757, 314, 279, 999, 11, 8410, 310, 279, 12182, 3578, 1149, 36892, 328, 6081, 763, 4241, 2267, 1293, 72964, 198, 4754, 1267, 763, 328, 1628, 487, 328, 1628, 763, 5046, 591, 763, 328,
+   5917, 10494, 487, 328, 4532, 763, 328, 6516, 264, 12168, 3108, 303, 279, 12182, 3578, 321, 460, 1141, 2468, 10152, 328, 13390, 763, 5046, 1267, 763, 328, 1640, 487, 328, 12811, 763, 5046, 5454, 763, 5046, 1267, 763, 328, 889, 487, 328, 4532, 763, 328, 760,
+   3108, 1500, 310, 1542, 1149, 2069, 328, 13745, 625, 763, 5046, 1267, 763, 328, 11326, 487, 328, 4532, 763, 328, 14897, 310, 3655, 1518, 279, 3108, 369, 10184, 1149, 36892, 328, 6081, 763, 4241, 5454, 1293, 72964, 198, 510, 15449, 29, 271, 2592, 488, 4992,
+   310, 1562, 264, 709, 11, 958, 6681, 411, 3443, 25, 198, 248058, 198, 27, 1628, 1126, 1628, 11163, 13118, 198, 27, 15704, 1126, 15704, 11163, 13118, 198, 90, 15704, 18509, 92, 198, 510, 15704, 29, 198, 510, 1628, 29, 198, 248059, 248046, 198, 248045, 8678,
+   198, 2523, 513, 264, 10505, 8057, 3133, 303, 264, 3061, 12182, 383, 17002, 314, 264, 15291, 13, 5272, 279, 7141, 310, 1301, 3425, 321, 1542, 10966, 948, 488, 1144, 1928, 494, 279, 12182, 13, 3095, 488, 599, 279, 1928, 11, 4087, 303, 799, 466, 1330, 2716,
+   22157, 13, 248046, 198, 248045, 846, 198, 3710, 2548, 1324, 369, 716, 303, 2124, 36022, 70996, 75, 30, 248046, 198, 248045, 74455, 198, 248068
+  ],
+  "segments": [
+   {"special": true, "text": "<|im_start|>system\n", "token_ids": [248045, 8678, 198]},
+   {"special": false, "text": "Reasoning effort is set to high.", "token_ids": [24342, 286, 4879, 369, 716, 310, 1496, 13]},
+   {"special": true, "text": "\n\n", "token_ids": [271]},
+   {
+    "special": true,
+    "text": "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    "token_ids": [2, 13455, 271, 2523, 1189, 1562, 799, 466, 777, 5568, 310, 7543, 440, 279, 1156, 3134, 13, 271, 2523, 513, 3766, 440, 709, 31548, 2785, 361, 15449, 1419, 15449, 29, 11535, 9212, 25, 198, 27, 15449, 29, 198]
+   },
+   {
+    "special": false,
+    "text": "{\"type\": \"function\", \"function\": {\"name\": \"read_file\", \"description\": \"Read a text file from the repository and return its contents.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\", \"description\": \"Path of the file, relative to the repository root.\"}}, \"required\": [\"path\"]}}}",
+    "token_ids": [
+     4754, 1267, 763, 328, 1628, 487, 328, 1628, 763, 5046, 591, 763, 328, 851, 2378, 487, 328, 4532, 763, 328, 4274, 264, 1414, 999, 494, 279, 12182, 321, 460, 1141, 8529, 10152, 328, 13390, 763, 5046, 1267, 763, 328, 1640, 487, 328, 12811, 763, 5046, 2267,
+     763, 5046, 1267, 763, 328, 889, 487, 328, 4532, 763, 328, 1757, 314, 279, 999, 11, 8410, 310, 279, 12182, 3578, 1149, 36892, 328, 6081, 763, 4241, 2267, 1293, 72964
+    ]
+   },
+   {"special": true, "text": "\n", "token_ids": [198]},
+   {
+    "special": false,
+    "text": "{\"type\": \"function\", \"function\": {\"name\": \"run_command\", \"description\": \"Run a shell command in the repository root and return its output.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"command\": {\"type\": \"string\", \"description\": \"The command line to run.\"}, \"timeout_s\": {\"type\": \"integer\", \"description\": \"Seconds to wait before the command is stopped.\"}}, \"required\": [\"command\"]}}}",
+    "token_ids": [
+     4754, 1267, 763, 328, 1628, 487, 328, 1628, 763, 5046, 591, 763, 328, 5917, 10494, 487, 328, 4532, 763, 328, 6516, 264, 12168, 3108, 303, 279, 12182, 3578, 321, 460, 1141, 2468, 10152, 328, 13390, 763, 5046, 1267, 763, 328, 1640, 487, 328, 12811, 763,
+     5046, 5454, 763, 5046, 1267, 763, 328, 889, 487, 328, 4532, 763, 328, 760, 3108, 1500, 310, 1542, 1149, 2069, 328, 13745, 625, 763, 5046, 1267, 763, 328, 11326, 487, 328, 4532, 763, 328, 14897, 310, 3655, 1518, 279, 3108, 369, 10184, 1149, 36892, 328,
+     6081, 763, 4241, 5454, 1293, 72964
+    ]
+   },
+   {"special": true, "text": "\n", "token_ids": [198]},
+   {"special": true, "text": "</tools>\n\nIf you choose to call a function, use exactly this format:\n", "token_ids": [510, 15449, 29, 271, 2592, 488, 4992, 310, 1562, 264, 709, 11, 958, 6681, 411, 3443, 25, 198]},
+   {"special": true, "text": "<tool_call>\n", "token_ids": [248058, 198]},
+   {
+    "special": false,
+    "text": "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+    "token_ids": [27, 1628, 1126, 1628, 11163, 13118, 198, 27, 15704, 1126, 15704, 11163, 13118, 198, 90, 15704, 18509, 92, 198, 510, 15704, 29, 198, 510, 1628, 29, 198]
+   },
+   {"special": true, "text": "</tool_call>", "token_ids": [248059]},
+   {"special": true, "text": "<|im_end|>\n", "token_ids": [248046, 198]},
+   {"special": true, "text": "<|im_start|>system\n", "token_ids": [248045, 8678, 198]},
+   {
+    "special": false,
+    "text": "You are a coding agent working in a software repository on behalf of a developer. Use the tools to read files and run commands when you need information from the repository. When you have the information, answer in one or two short sentences.",
+    "token_ids": [
+     2523, 513, 264, 10505, 8057, 3133, 303, 264, 3061, 12182, 383, 17002, 314, 264, 15291, 13, 5272, 279, 7141, 310, 1301, 3425, 321, 1542, 10966, 948, 488, 1144, 1928, 494, 279, 12182, 13, 3095, 488, 599, 279, 1928, 11, 4087, 303, 799, 466, 1330, 2716,
+     22157, 13
+    ]
+   },
+   {"special": true, "text": "<|im_end|>\n", "token_ids": [248046, 198]},
+   {"special": true, "text": "<|im_start|>user\n", "token_ids": [248045, 846, 198]},
+   {"special": false, "text": "What port number is set in config/server.toml?", "token_ids": [3710, 2548, 1324, 369, 716, 303, 2124, 36022, 70996, 75, 30]},
+   {"special": true, "text": "<|im_end|>\n", "token_ids": [248046, 198]},
+   {"special": true, "text": "<|im_start|>assistant\n", "token_ids": [248045, 74455, 198]},
+   {"special": true, "text": "<think>", "token_ids": [248068]}
+  ],
+  "count_matches_usage": true
+ },
+ "reply": {
+  "message": {
+   "role": "assistant",
+   "content": null,
+   "reasoning_content": "The user is asking about the port number set in config/server.toml. Let's read the file.",
+   "tool_calls": [{"id": "call_85da7211acd34cc492cac90e", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\": \"config/server.toml\"}"}}]
+  },
+  "finish_reason": "tool_calls",
+  "usage": {"prompt_tokens": 346, "completion_tokens": 50, "total_tokens": 396, "prompt_tokens_details": {"cached_tokens": 0}}
+ },
+ "server_side": {"other_requests_running_at_start": 0, "other_requests_meanwhile": 0, "request_record": {"finish": "stop", "prompt_tokens": 346, "reused": 0, "output_tokens": 50, "drafts_offered": 48, "drafts_accepted": 37}}
+}

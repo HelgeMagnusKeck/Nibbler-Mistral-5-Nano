@@ -1,0 +1,76 @@
+Nibbler for Linux - a fast server for Qwen4-35B-A3B (4-bit NVFP4) on the NVIDIA DGX Spark
+=========================================================================================
+https://github.com/HelgeMagnusKeck/Nibbler
+
+What it needs
+  - An NVIDIA DGX Spark (the GB10 chip, aarch64) with DGX OS 7 (Ubuntu 24.04); nvidia-smi must work
+  - NVIDIA driver 580 or newer (CUDA 13.0): DGX OS 7 ships it, so the stock system is enough. Nibbler is built
+    with CUDA 13.0 and does not start on a driver for an older CUDA; a newer driver runs it too. nvidia-smi shows
+    the driver and its CUDA version
+  - Its 128 GB of memory. Linux and the GPU share them, so there is no GPU memory share to set; the memory has to
+    be free when the server starts (other model servers hold a lot of it)
+  - 50 GB of free disk space, and the internet for the 45 GB model download from Hugging Face
+  - bash, curl, sha256sum, python3 and ss, which DGX OS has (a minimal container may need "sudo apt install
+    iproute2" for ss). Nothing is installed system-wide; no sudo, no Docker
+  - For video: FFmpeg (ffmpeg and ffprobe) on the PATH, for example "sudo apt install ffmpeg". Optional, and not
+    included: Nibbler runs it as a separate program when it finds it.
+
+Install
+  1. Unpack the archive:   tar -xzf Nibbler-<version>-linux-arm64.tar.gz
+  2. Run the installer:    cd Nibbler-<version>-linux-arm64 && ./install.sh
+     It checks this machine first and says how to fix anything that is missing, then copies Nibbler to
+     ~/.local/share/nibbler and downloads the model files (every file is checked by its sha256). A download that
+     stops resumes when you run the installer again. At the end the installed server says what a start would take
+     of the memory (nibbler --plan).
+  Options:
+     --target /data/nibbler     install somewhere else
+     --source /mnt/usb --link   take the model files from a folder instead of downloading them (found by file
+                                name, also in a Hugging Face cache); --link makes hard links instead of copies
+                                when the folder is on the same file system
+     --model-dir /data/qwen4    keep the checkpoint (43.7 GB of the 45) in a folder of your own instead of the
+                                install folder. Files it already holds are checked and used where they are (nothing
+                                is copied), missing ones are downloaded into it, and a copy in the install folder
+                                is removed. A folder with other *.safetensors files is refused.
+                                --no-model-dir: back to the install folder
+     --checkpoint radixark      the other quantized checkpoint (default: nvidia)
+     --port 8086                another port for the server
+     --autostart                start Nibbler with your user session (the installer asks; no by default);
+                                --no-autostart turns it off again
+     --unattended               ask nothing;  --verify: check every model file again;  --force: skip failed checks
+  Running the installer again repairs or updates an installation; model files that are already right are kept.
+
+Use
+  In a terminal:        ~/.local/share/nibbler/start-nibbler.sh           (Ctrl+C stops it)
+  In the background:    ~/.local/share/nibbler/start-nibbler.sh --service
+                        ~/.local/share/nibbler/stop-nibbler.sh
+  The server listens on http://127.0.0.1:8085 with an OpenAI-style API (/v1/chat/completions, /v1/completions,
+  /v1/responses), an Anthropic-style API (/v1/messages), and a dashboard at http://127.0.0.1:8085/.
+  The model id is qwen4-35b-a3b-nibbler. Stopping it gives the memory back.
+  --service runs it as a systemd service of your user (nibbler.service); its output is in the journal:
+  journalctl --user -u nibbler.service -f. With --autostart the service starts when you log in.
+  A user's services stop when the user's last session ends, an SSH session too. On a machine nobody logs in to,
+  lingering makes systemd start your services when the machine starts and keep them running after you log out:
+      sudo loginctl enable-linger $USER
+  The installer says so and leaves that setting to you.
+
+First run on a DGX Spark
+  Nibbler's Linux version has not yet been run on a real DGX Spark. With the server running, spark-check.py (in
+  this folder) checks it and prints a report:  python3 -I spark-check.py
+  What to look at and what to send back: docs/linux-spark-tests.md on the GitHub page above.
+
+Settings
+  settings.json in the install folder, the same keys as on Windows: port, ctx (context length in tokens), slots
+  (requests at once), listen (127.0.0.1; 0.0.0.0 for the local network, then also set apiKey; start-nibbler.sh
+  then also prints the address other machines use: "From other machines: http://<address>:8085/") and apiKey. More
+  keys, each optional (absent means the server's default): kvGib (conversation cache, GiB), modelDir (the
+  checkpoint's folder when it is not in the install folder; --model-dir above sets it), w4File, promptK8
+  ("on"/"off"), alias, thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists),
+  snapshots (resume points of the conversation cache, 74.4 MiB each; absent: automatic) and buildInfo; the comment at the top of start-nibbler.sh lists all of them. They apply at the next start.
+
+Uninstall
+  ~/.local/share/nibbler/uninstall.sh. It stops the server, removes the service and the program, and asks whether
+  to keep the model files (kept by default). A model folder of your own (--model-dir) is never touched.
+
+Licenses
+  Nibbler: MIT (LICENSE). Not Nibbler's work, each under its own license (see THIRD-PARTY-NOTICES.md): stb_image
+  (built into nibbler; MIT) and the model files. nibbler uses the system's libcurl; it is not part of this package.

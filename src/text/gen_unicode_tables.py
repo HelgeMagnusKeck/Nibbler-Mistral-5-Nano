@@ -1,0 +1,112 @@
+r"""Writes src/text/unicode_tables.inc: the class of every code point that tekken's pre-split pattern asks about.
+
+    python -I src/text/gen_unicode_tables.py          (re)write the table, print what was checked, exit 0 or 1
+
+Classes (docs/nano/10-tokenizer.md section 4): O other, U upper (Lu Lt), L lower (Ll), B both (Lm Lo), M mark (Mn Mc
+Me), N number (Nd Nl No), R line end (U+000A, U+000D), W the other white space (\s). The pattern is run by the `regex`
+module in the reference tokenizer (tools/nano/tekken_ref.py), so the table follows the `regex` module's view of every
+code point. Python's unicodedata (an older Unicode version) is the cross-check: each code point where the two
+disagree must be one that unicodedata calls unassigned (Cn), i.e. a character added by a later Unicode version, and
+\s must be exactly the White_Space property (str.isspace adds U+001C..U+001F, which \s does not match). The pattern's
+own character sets, asked of the `regex` module for every code point, must be the unions of classes the scanner uses.
+The table is stage1[cp >> 7] -> block, stage2[block * 128 + (cp & 127)] -> class.
+
+(This belongs in tools/; it lives here because the tokenizer task may change only src/text and tests/text.)
+"""
+from __future__ import annotations
+
+import sys
+import unicodedata
+from pathlib import Path
+
+import regex
+
+OUT = Path(__file__).resolve().parent / "unicode_tables.inc"
+O, U, L, B, M, N, R, W = range(8)
+NAMES = "OULBMNRW"
+BLOCK = 128
+WHITE_SPACE = [0x9, 0xA, 0xB, 0xC, 0xD, 0x20, 0x85, 0xA0, 0x1680, *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F,
+               0x205F, 0x3000]  # PropList.txt White_Space, unchanged since Unicode 6.3
+UCD = {"Lu": U, "Lt": U, "Ll": L, "Lm": B, "Lo": B, "Mn": M, "Mc": M, "Me": M, "Nd": N, "Nl": N, "No": N}
+# Assigned code points whose category changed after unicodedata's version: U+0295 LATIN LETTER PHARYNGEAL VOICED
+# FRICATIVE, Ll -> Lo in Unicode 16. With tekken's case-aware pattern this one matters (Qwen's did not tell Ll from Lo).
+CHANGED = {0x0295: ("Ll", B)}
+
+
+def main() -> int:
+    fails = 0
+    rx = [(R, regex.compile(r"[\r\n]")), (W, regex.compile(r"\s")), (U, regex.compile(r"[\p{Lu}\p{Lt}]")),
+          (L, regex.compile(r"\p{Ll}")), (B, regex.compile(r"[\p{Lm}\p{Lo}]")), (M, regex.compile(r"\p{M}")),
+          (N, regex.compile(r"\p{N}"))]
+    cls = bytearray(0x110000)
+    later = [0] * 8
+    for c in range(0x110000):
+        ch = chr(c)
+        hits = [k for k, p in rx if p.match(ch)]
+        if R in hits:
+            hits.remove(W)   # \r and \n are white space too; R is the finer class
+        if len(hits) > 1:
+            print(f"FAIL U+{c:04X} is in two classes {[NAMES[k] for k in hits]}")
+            fails += 1
+        cls[c] = hits[0] if hits else O
+        if cls[c] in (R, W):
+            continue
+        cat = unicodedata.category(ch)
+        if UCD.get(cat, O) != cls[c]:
+            if CHANGED.get(c) == (cat, cls[c]):
+                print(f"U+{c:04X}: unicodedata says {cat}, regex says {NAMES[cls[c]]} (a known category change)")
+            elif cat != "Cn":
+                print(f"FAIL U+{c:04X}: unicodedata says {cat}, regex says {NAMES[cls[c]]}")
+                fails += 1
+            else:
+                later[cls[c]] += 1
+    if [c for c in range(0x110000) if cls[c] in (R, W)] != WHITE_SPACE:
+        print(r"FAIL \s is not the White_Space property")
+        fails += 1
+    if [c for c in range(0x110000) if cls[c] == R] != [0xA, 0xD]:
+        print("FAIL R is not exactly U+000A and U+000D")
+        fails += 1
+    # the pattern's own sets, asked of the regex module, against the unions of classes the scanner uses
+    sets = {"upper": (r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]", {U, B, M}), "lower": (r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]", {L, B, M}),
+            "prefix": (r"[^\r\n\p{L}\p{N}]", {M, W, O}), "punct": (r"[^\s\p{L}\p{N}]", {M, O}),
+            "number": (r"\p{N}", {N}), "space": (r"\s", {R, W})}
+    for name, (pat, members) in sets.items():
+        p = regex.compile(pat)
+        bad = [c for c in range(0x110000) if bool(p.match(chr(c))) != (cls[c] in members)]
+        if bad:
+            print(f"FAIL set {name}: {len(bad)} code points differ, e.g. {[hex(c) for c in bad[:5]]}")
+            fails += 1
+    print(f"Python {sys.version.split()[0]}, unicodedata {unicodedata.unidata_version}, regex {regex.__version__}")
+    print("code points per class:", {NAMES[k]: cls.count(k) for k in range(8)})
+    print("assigned only after unicodedata's version (regex wins):", {NAMES[k]: v for k, v in enumerate(later) if v})
+    print("the pattern's sets = unions of the classes: checked for all code points")
+
+    blocks: dict[bytes, int] = {}
+    stage1 = []
+    for b in range(0x110000 // BLOCK):
+        blk = bytes(cls[b * BLOCK:(b + 1) * BLOCK])
+        stage1.append(blocks.setdefault(blk, len(blocks)))
+    s1type = "unsigned char" if len(blocks) <= 256 else "unsigned short"
+    lines = ["// Generated by src/text/gen_unicode_tables.py from the regex module " + regex.__version__ +
+             f" (checked against unicodedata {unicodedata.unidata_version}). Do not edit.",
+             "// Class of a code point: 0 other, 1 upper (Lu Lt), 2 lower (Ll), 3 both (Lm Lo), 4 mark, 5 number,",
+             "// 6 line end (\\r \\n), 7 other white space.",
+             f"// class(cp) = kStage2[kStage1[cp >> 7] * 128 + (cp & 127)]; {len(blocks)} distinct blocks of 128.",
+             f"inline constexpr {s1type} kStage1[{len(stage1)}] = {{"]
+    for i in range(0, len(stage1), 32):
+        lines.append("    " + ",".join(str(x) for x in stage1[i:i + 32]) + ",")
+    lines.append("};")
+    lines.append(f"inline constexpr unsigned char kStage2[{len(blocks) * BLOCK}] = {{")
+    for blk in blocks:
+        for i in range(0, BLOCK, 64):
+            lines.append("    " + ",".join(str(x) for x in blk[i:i + 64]) + ",")
+    lines.append("};")
+    OUT.write_text("\n".join(lines) + "\n", encoding="ascii", newline="\n")
+    size1 = len(stage1) * (1 if s1type == "unsigned char" else 2)
+    print(f"wrote {OUT.name}: {size1} + {len(blocks) * BLOCK} bytes ({len(blocks)} blocks, stage 1 {s1type})")
+    print("PASS" if fails == 0 else f"FAIL ({fails})")
+    return 0 if fails == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

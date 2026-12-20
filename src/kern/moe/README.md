@@ -1,0 +1,693 @@
+# moe - the mixture-of-experts block (spec 04, design A4, A8)
+
+`out[i] = sum_r w_ir y_ir + sigmoid(z_i) s_i` for 1..32 rows: router and top-8, the routed NVFP4 experts gathered
+by index (W4A16: f16 activations, design A8), the shared expert with its sigmoid gate, and the rank-order combine.
+Rows that chose the same expert are computed together, but no row's order of summation changes: every row's bits
+are those of the row alone (A4), whatever n and whatever the other rows.
+
+Interface: `moe.h` - `moe(layer, x, ldx, out, ldo, ncap, n_live, scratch, stream, pdl)`, `moe_scratch_bytes()`,
+`moe_scratch(base)`, `moe_plans()`, `moe_interleave_gate_up()`; for prompt chunks `moe_prompt(...)` (below; f32 or x16 rows). Built on `src/kern/prod` (`prod_core.cuh`).
+
+## Kernels (six PDL launches per call, all graph-capturable, no allocation)
+
+| # | Kernel | Matrix (K-plan C) | Output |
+| --- | --- | --- | --- |
+| 1 | router | `mlp.gate` 256x2048 BF16 + `shared_expert_gate` as a 17th tile of one row (C 8) | f32 logits l[256], z |
+| 2 | top-k, one CTA | - | idx[8], w[8] per row; jobs: per used expert its (row, rank) pairs, experts ascending; nexp |
+| 3 | shared gate+up | 1024x2048 BF16, rows interleaved (C 8) | hs = bf16(silu(g) u); xh = f16(x) for kernel 4 |
+| 4 | routed gate+up | 1024x2048 NVFP4 per job (C 4) | h = f16(silu(c g) (c u)), c = gate's weight_scale_2 |
+| 5 | routed down | 2048x512 NVFP4 per job (C 2) | y = c_d (W_d h) per (row, rank) |
+| 6 | shared down + combine | 2048x512 BF16 (C 4) | out = fma chain below |
+
+Kernels 1, 3 and 6 have static weights: they stream their first weights before the PDL wait (3 streams while the
+top-k kernel runs). Kernels 4 and 5 read the jobs of kernel 2 and wait first; their grid is capped at 768 CTAs and
+loops over `njobs * tiles` items, so the graph serves every routing.
+
+- The top-k kernel groups the (row, rank) pairs by expert with `__match_any_sync` per warp of 32 pairs, a count
+  table per warp and a scan over the experts (no loop over all pairs per expert); a job holds up to `kMoeJobRows`
+  (32) pairs, so every expert is one job. It also writes `nexp`, the distinct experts (`Core::last_experts`).
+- Kernel 3 writes x rounded once to f16 (`xh`, RN as the mma input rounds f32 rows, so the bits do not change) after
+  its PDL wait; kernel 4 reads those rows: half the bytes and fewer dependent loads per pass than the f32 rows.
+- Kernels 4, 5 and 6 (routed gate+up, routed down, shared down) run with constant barrier ids (`prod_core.cuh`
+  `group_bar<RB>`, src/kern/prod README): 2 CTAs per SM instead of 1. Kernels 1 and 3 keep one CTA per SM
+  (`kOwnSm`): they run side by side at the start of the call, and the router's x loads should not queue behind the
+  shared expert's weight prefetch. NVFP4 loads 4 steps per pass (G = 4, fewer registers).
+
+## Arithmetic per row (fixed; spec 04 4.1-4.6)
+
+1. l = Wr x and z = wsg . x: canonical BF16 products (x rounded to bf16 at the mma input).
+2. Softmax in f32: max, `expf(l - max)`, sum by a 32-lane butterfly (every lane the same bits), divide.
+3. Top-8: 8 rounds of argmax by (p desc, expert asc) - the lower expert wins a tie (spec 04).
+4. Weights `w_r = v_r / (v_0 + v_1 + ... + v_7)`, the sum in rank order, f32.
+5. Expert e of rank r: h = f16(silu(c g) (c u)) with g, u the raw f32 sums (x rounded to f16), then
+   y = c_d (W_d h) in f32 (stage 2 `moe_y`, `MoeLayer::yfmt = kMoeYf16`: y rounded once (RN) to f16 when stored,
+   see "y as f16" below).
+6. Shared: hs = bf16(silu(g) u); s = W_sd hs.
+7. `acc = w_0 y_0`, then `acc = fmaf(w_r, y_r, acc)` for r = 1..7, then `out = fmaf(sigmoid(z), s, acc)`.
+
+Built with `--fmad=false`; the fma steps are explicit `__fmaf_rn`.
+
+## Layouts (made at load; the loader's job)
+
+- Router, gate vector, shared down: BF16 as shipped.
+- Shared gate+up: one BF16 [1024][2048] matrix, `moe_interleave_gate_up(gate, up, 4096, fused)`: fused row
+  16 i + j = gate row 8 i + j, fused row 16 i + 8 + j = up row 8 i + j. One lane of the product then holds gate
+  and up of the same unit, so the activation is done in the product's epilogue.
+- Routed experts: for each expert the same interleave on the code rows (1024 B) and scale rows (128 B) of
+  gate_proj/up_proj, then `prod_nvfp4_layout(M = 1024, K = 2048)`; down_proj `prod_nvfp4_layout(2048, 512)`.
+  The 256 experts contiguous (`kMoeGuCodeBytes` etc. per expert), plus `gu_scale2[256]`, `dn_scale2[256]` as f32
+  on the device. gate_proj and up_proj share weight_scale_2 in this checkpoint (spec 04 3.2; the test checks all
+  256 experts of the layers it loads).
+
+## Scratch
+
+`moe_scratch_bytes()` (2.58 MB) for 32 rows: logits, idx, w, jobs, njobs, nexp, h (f16), y (f32 per (row, rank)),
+hs, xh (f16 x).
+Calls on one stream may share it (the PDL waits order them); concurrent calls need their own. `idx`, `w` and the
+router logits stay readable after the call (for tests and for the drafter, which may want the routing).
+
+## Debug input: forced routing (`MoeLayer::force`)
+
+`MoeLayer::force` (default null) points to device memory `int[ncap][8]`. Where a row's first entry is >= 0, the top-k
+kernel takes that row's 8 experts from it, in that rank order, instead of choosing them; their weights are still
+computed from this call's own router probabilities (step 4). A row with -1 first chooses as usual. Only for tests:
+tests/forward ref_match forces the reference's expert choices, so A1 rounding cannot flip a near-tied choice and the
+streams can be compared with tight bounds. The engine's normal graphs pass null; the kernel then runs as before
+(`kern_moe_tests check` passes unchanged).
+
+## Route copy (`MoeLayer::route`, the model view, 2026-12-14)
+
+`MoeLayer::route` (default null; `moe()` only) points to bytes, usually pinned mapped host memory: beside its `idx`
+store the top-k body writes row r's 8 experts in rank order to `route[r * route_ld + 0..7]`. The engine gives each of
+the 40 layers its own column of one [rows][40][8] buffer, so after a round the host has every row's routing without
+a copy node (src/engine/README.md "Model view"). One byte store per (row, rank) that no thread waits on; nothing else
+changes (the arithmetic and every other output keep their bits).
+
+## Tests (`tests/kern/moe`, `kern_moe_tests [all|check|speed|real|prompt|prompt16]`)
+
+`gen_moe.py` (numpy, float64, `python -I`) first reproduces the spec 04 4.7 check values of layers 0 and 20, then
+writes 32 rows per layer in the engine's form (`data/moe_L0.bin`, `moe_L20.bin`, 0.86 MB each; identical and
+near-identical rows included, so experts are shared by several rows).
+
+- Layer 0 and 20, 32 rows: routing identical to numpy (no near ties occurred), |w - ref| <= 3.4e-7, router
+  logits <= 4.6e-6, out max error 1.4e-4 (layer 0) and 1.8e-4 (layer 20) of the row's rms (bound 2e-4; the
+  reference sums in float64, the engine in f32 with f16 h).
+- Rows identical to the row alone: n = 1..32, permuted, n_live 7 of 32, one row 16 times (one expert group of 16
+  columns): out, w, idx, logits of 137 rows, 0 differences.
+- Two calls sharing the scratch in a graph with PDL, without PDL and on a stream: equal to plain launches.
+
+## Speed (layer 0, graph of 40 calls with distinct dense weights and distinct rows)
+
+Byte model: 7.34 MB dense (router, gate vector, shared expert) + 1.769 MB per distinct expert of the call.
+
+| N | us / layer (before, master c66bc1b) | experts | MB | GB/s | at 280 GB/s |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 80.9 (84.2) | 8.0 | 21.5 | 266 | 76.8 us |
+| 2 | 129.5 (131.5) | 15.6 | 34.9 | 270 | 124.5 us |
+| 4 | 208.9 (215.4) | 28.8 | 58.3 | 279 | 208.1 us |
+| 8 | 348.9 (357.8) | 51.7 | 98.8 | 283 | 353.0 us |
+| 16 | 563.1 (568.6) | 84.3 | 156.5 | 278 | 559.0 us |
+| 32 | 840.2 (864.6) | 126.2 | 230.6 | 274 | 823.4 us |
+
+2026-12-08, the two binaries alternated three times, median. The GB/s of the byte model can pass the memory's
+272-280 GB/s: probably experts that consecutive calls share are partly still in L2. `real` rows (below): N = 4 135.6,
+8 194.7, 16 283.8, 32 402.1 us per layer.
+
+(Random rows choose more distinct experts than real text does.) Every kernel uses CTAs of 8 warps at every n (4
+warps up to 8 rows made the routed experts' CTAs too short to keep the memory busy). Tried without gain: the
+shared down product before the routed experts with a separate combine kernel (N = 1 87.7 vs 86.3); 4-step loads
+while every kernel ran one CTA per SM (they pay since the routed kernels run two, below).
+
+`kern_moe_tests real` (in `speed` and `all`) times rows like the engine's: the rows of a call share one random vector
+and come in groups of 4 around a second (a decode round's slots of up to 4 draft rows), so N = 32 uses about 55
+experts per layer (the engine at 8 at once: 50 at 27 rows), not the 126 of random rows.
+
+### Decode against the memory bound (2026-12-08, branch moe-decode)
+
+In the engine (nsys of `batch_probe same N tokens=512`, stage set `gdn,hc,head,attn_q,attn_k,attn_o,shared`, the
+call log of an instrumented build for rows and distinct experts per call; exclusive kernel time on the critical
+path; bound = the call's bytes at 272 GB/s: router 1 MiB, gate vector, the shared expert 6 MiB BF16 or 3 MiB K8,
+1.77 MB per distinct expert):
+
+| at once | rows / call | experts / call | bound ms / round | MoE before | MoE after | of the bound | routed GB/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 5.5 | 23.6 | 6.98 | 7.72 | 7.37 | 91 -> 94 % | 261 -> 265 |
+| 2 | 10.1 | 24.5 | 7.22 | 8.37 | 8.02 | 86 -> 90 % | 253 -> 258 |
+| 4 | 17.1 | 30.5 | 8.77 | 10.93 | 10.07 | 80 -> 87 % | 237 -> 254 |
+| 8 | 27.4 | 50.5 | 13.99 | 17.52 | 15.78 | 80 -> 89 % | 234 -> 258 |
+
+What held it back, and what changed:
+- One CTA per SM for every kernel: the register barrier id reserved all 16 named barriers. The routed gate+up and
+  down CTAs (146-170 registers at G = 8) then had no second CTA to cover the gaps between tiles, worst with many
+  rows per expert. Constant barrier ids and G = 4 (95-128 registers): 2 CTAs per SM; routed 234-237 -> 254-258 GB/s
+  at 4-8 at once. Shared down + combine 5.3-5.9 -> 2.5-3.5 us per call.
+- The routed gate+up read x as f32 rows (two dependent 16-byte loads per 8 values, per tile pass): now the f16 rows
+  `xh` written once per call by kernel 3.
+- The top-k kernel looped over all (row, rank) pairs for each of the 256 experts: 7.2 / 9.9 us per call at 4 / 8 at
+  once, now 5.6 / 6.6 (`__match_any_sync` grouping).
+- Left: the dense start of each call (router 8-16 us for 1 MiB: 17 CTAs, each bound by the latency of its x loads;
+  top-k 5-7 us; the shared gate+up behind them) costs about 18-27 us per call at 4-8 at once over its bytes, and
+  each of the 6 kernels loses a few us at its start and tail (PDL overlaps only part of it).
+
+Tried and not kept: jobs of 8 pairs (one n8 tile each; 1.5-5 % slower, moe.h); the router as 8 one-chain products of
+K = 256 whose partial sums the top-k kernel adds in the K-plan's tree (same bits; the router 3.6 -> 2.9 us at N = 1,
+but the top-k kernel 4.2 -> 7.9 us reading 8 partial rows: 0.2-3.7 % slower); loading the activations of several
+n8 tiles together in `prod_core.cuh` (not faster); the router and shared gate+up with 2 CTAs per SM too (the router
+waits longer for its x).
+
+### Decode start in one launch (2026-12-09, branch pr-dfuse)
+
+The start of a call (router 17 CTAs -> top-k 1 CTA -> shared gate+up 64 CTAs) ran as three kernels one after the
+other, each waiting for the one before, although the shared gate+up needs only x. `start_kernel` now runs them in one
+launch: CTAs 0..16 are the router stage, the others the shared gate+up stage (K8 or BF16), each with its own
+stage's launch shape, chains and tree (`prodcore::run` / `k8core::run` take the CTA's place among its stage's CTAs,
+`vblock` / `vgrid`; so does `XHalf::write`). The last router CTA to finish (a counter in `MoeScratch::start_cnt`,
+atomicInc back to 0, zeroed once by `moe_scratch`) routes every row with the top-k kernel's body (`topk_body`, 256
+threads, logits read from L2). Same bits: `kern_moe_tests check` (rows equal the row alone, PDL graph = plain
+launches, moe_prompt = moe() per row) and `prompta8q` pass; the identity tests of the engine pass unchanged. With the
+dense_a8 shared expert (`NIBBLER_A8_SHARED=1`) the three kernels stay as they were.
+
+nsys (`batch_probe same N`, serving set, us per call, exclusive time): 1 at once router 7.4-11 + top-k 5.2 + shared
+gate+up 9-12 = 22-24 -> start 15-17; 4 at once 12-15 + 5.7 + 21 = 38-41 -> 26-31. Per 1-request round -0.33 ms
+(router + top-k + shared 1.17 -> start + shared down 0.84 ms), 80 kernels fewer (730 -> 650). The start is now close to
+its bytes (router 1 MiB + shared 2.1 MB K8 / 4.2 MB BF16: 13-21 us at 250 GB/s).
+
+Tried and dropped: the start kernel with a constant barrier id (several CTAs per SM, so the 81 CTAs fit in one wave):
+start + quantization 0.81 -> 0.92 ms per round.
+
+## Prompt chunks: `moe_prompt` (design A16)
+
+`moe_prompt(layer, x, ldx, out, ldo, ncap, n_live, scratch, stream, pdl)` for any ncap <= `scratch.nmax`, with
+`moe_prompt_scratch_bytes(nmax)` (about 148 KB per row) and `moe_prompt_scratch(base, nmax)`. Row i has exactly
+the bits of `moe()` for that row (out, idx, w, logits). Eight PDL kernels: round x once to bf16 and f16; router
+(tile, the gate vector as a 1-row tile); routing (one warp per row, the decode `route_row`) and expert counts; plan
+(per expert its 32-row column tiles, their counters `qdone` cleared) and scatter (rows grouped by expert, all 256
+experts); shared gate+up (tile); routed gate+up AND down in one persistent kernel (NVFP4 tiles of 128 weight rows x
+32 rows, 2 CTAs per SM, empty n8 tiles skipped); shared down + rank-order combine (tile epilogue). The K-plans are
+fixed: router 8, shared 8/4, routed 4/2.
+
+The routed kernel (M7) runs a job list in which the down jobs of column tile k follow the gate+up jobs of tile
+k + L, so the down products' y stores overlap gate+up tensor work. A down job waits until the 8 gate+up jobs of
+its tile have counted `qdone` up: one thread spins (`ld.acquire`), a barrier passes the order on to the CTA; a
+gate+up job counts (`red.release`, one thread) after the barrier that starts the CTA's next job, which follows all
+its stores (the release is cumulative: no fence, no extra barrier). This cannot deadlock: the grid is
+what the occupancy query allows (all CTAs resident), each round's positions rotate over the CTAs, and every
+dependency lies at least two rounds earlier (L = 3 G / 8 + 2 for G CTAs). The products and the epilogues are the
+same as before, so the bits are. In one process at 4,096 rows: separate kernels 6.81 ms per layer, one kernel 6.57;
+tiles of 128 x 64 (1 CTA per SM) were slower (6.96 one kernel, 7.39 separate).
+
+Tests (`kern_moe_tests prompt`; `all` runs layer 0 at 1,024): layers 0 and 20, n = 33, 300, 4,096 and n_live in
+a PDL graph against `moe()` in batches of 32: 0 differing values. Speed (layer 0, median of 10):
+
+| N | us / layer | us / token (40 layers) | TFLOPS |
+| --- | --- | --- | --- |
+| 256 | 1,716 (was 3,500) | 268 | 8.6 |
+| 1,024 | 2,714 (was 4,900) | 106 | 21.8 |
+| 4,096 | 6,567 (M7; 7,375 at M6, 10,100 before) | 64 | 36 |
+
+Routed kernel main loop (2026-12-09, branch pr-moe; tile_core's new copy plan and loop, src/kern/prod README):
+`ExpCfg` = 4 stages, 2 K steps per barrier (U = 2), the single-thread wait and the deferred finish above; empty
+padding jobs now take 8 K steps (tile_core needs at least ST per job; they load nothing and skip their mma). ncu at
+4,096 rows (kern_moe_tests prompt, the 5th call): 9.70 -> 8.72 M cycles (4.31 -> 3.92 ms), 15.2 -> 11.7
+instructions per HMMA, 4,730 -> about 2,000 SASS instructions, 120 -> 121-123 registers, no spills. The barrier
+stall (warps of a CTA out of step, about 20-25 % of the samples) and the data wait are what is left; spinning and
+fences are gone. Block, x16 rows, 3 interleaved rounds, medians: us per layer at 256 / 1,024 / 4,096 rows 1,744 / 2,713 / 6,520 -> 1,699 / 2,631 / 6,065 (-7 % at 4,096). Tried: 5 stages with U = 1 (8.78-8.89
+M cycles) or U = 2 (8.86): no better than 4 stages and U = 2 (5 stages hold 4 loads in flight, the data wait drops
+from 28-35 K to 8.5 K samples, but the barrier stall grows); loading the epilogue's per-column values before the
+last K step: no gain (12.8 instructions per HMMA).
+
+mbarrier pipelines instead of the CTA barrier (2026-12-09, same bits, kern_moe_tests prompt passed; not kept, the
+producer-warp version is on the local branch pr-moe-pipe):
+- Every thread copies as before; per stage a `full` mbarrier (each thread's `cp.async.mbarrier.arrive.noinc`) and an
+  `empty` one (each warp or thread after computing the stage), loads 2 steps ahead: 8.9-9.7 M cycles against 8.72.
+  Steps one at a time cost the U = 2 savings, the per-thread `try_wait` loops make the loop non-uniform (counters
+  leave the uniform datapath: 16.7-17.5 instructions per HMMA), and job descriptions read by every thread from the
+  policy (no prep in shared memory) cost about 100 instructions per job and warp.
+- A producer warp (warp 8 of 9 makes every copy, 8 compute warps only wait for `full`, compute and arrive on
+  `empty`; jobs through a 4-entry shared ring; the last compute warp done with a job releases its counter through
+  a shared acq_rel counter, one release per job instead of one per warp, which removed a 1.3 % membar stall):
+  14.0 instructions per HMMA, about 2 % fewer counted SM cycles (8.42-8.65 M), but slower in time: ncu 3.91-3.98 ->
+  4.02-4.11 ms (the SM clock it reports drops to 2.02-2.14 GHz: the cycle count seems to leave out the time the
+  warps sleep in `try_wait`), block at 4,096 rows 6,238 -> 6,441 us (3 interleaved rounds, medians). The compute
+  warps now wait for data instead of the barrier (sleep in `try_wait` about 20 % of the samples, 7 % at a job's
+  first stage, which includes the down jobs' wait for their gate+up tiles). 9 warps per CTA at 2 CTAs per SM give
+  each warp only 96 registers (the register file is per sub-partition: 5 warps on one of them), and 5 stages
+  (45 KB per CTA) were much slower (11.5 M cycles, not understood). Without a suspend-time hint in `try_wait` the
+  producer's retries took a quarter of all issue slots (47 instructions per HMMA).
+- A larger lag between gate+up and down (L = 3 G / 4 + 2 instead of 3 G / 8 + 2) with the producer warp: no gain.
+So the barrier stall of the CTA-barrier loop is mostly waiting for data under another name: loads are 2-3 steps
+ahead with 2 CTAs per SM, and shared memory (100 KB per SM) allows no more than 5 stages of 8 KB per CTA.
+
+At 4,096 rows (nsys, M6): round 0.29 ms, router 0.17, routing 0.09, shared gate+up 0.37, routed gate+up 2.45
+(56 TFLOPS), routed down 2.15, shared down + combine 1.46 (M7: the routed kernel 4.3 ms in ncu). Up to about 1,000 rows the routed weights' read
+(453 MB per layer, 1.7 ms) bounds the block. Above, the f32 y of every (row, rank) (64 KB per row, written and read
+once: 537 MB per layer at 4,096 rows, about 2 ms) is the largest fixed cost; the rank-order combine (A4) needs all
+8 exact values of a row, so it stays.
+
+### x16 form (M8)
+
+`moe_prompt(layer, xb, xh, ldx, out, ldo, ncap, n_live, scratch, stream, pdl)` takes x already rounded once by its
+producer: `xb` = bf16(x) for the router and the shared expert, `xh` = f16(x) for the routed experts (row stride ldx,
+16-byte aligned rows; the engine passes hc's `read_chunk` outputs `Read::mixed_bf16` / `mixed_f16`, which write
+straight into `scratch.xb` / `scratch.xh`). It skips the rounding kernel (seven kernels instead of eight); the bits
+are those of the f32 form for the same x (RN once, as `prod_round_rows`). The expert counters `scratch.cnt` used to
+be cleared by the rounding kernel: the scatter kernel now clears them after the plan has read them, so every call of
+either form leaves them zero; zero them once after `moe_prompt_scratch()` before the first x16 call (the engine
+does). Tests: both forms, n = 33, 300, 4,096 and twice in a PDL graph with n_live: 0 differing values; the counters
+are zero after each call. Speed at 4,096 rows (same process, best of 5): 6,540 -> 6,470 us per layer (median 6,697
+-> 6,485).
+
+Tried and not kept (M8, nsys at 4,096 rows): bulk L2 prefetches of the next job's y spans from the shared-down
+tile's `wait()` hook (1,024 prefetches of 256 B per job): shared down + combine 1.55 -> 2.56 ms. Loading a column's
+8 weights and sigmoid(z) once per column (hoisted epilogue) instead of per value: 1.55 -> 1.55 ms (the epilogue is
+bound by the y reads, about 173 GB/s, not by instructions).
+
+### y as f16 (stage 2 `moe_y`, 2026-12-09, branch pr-moe)
+
+Where shared down + combine's time goes (ncu, 4,096 rows, layer 0): 1.47 ms, of which 1.28 ms are the y reads (a
+build that skips them: 0.19 ms); about 283 MB of L2 read misses per layer, the y written by the routed kernel just
+before and evicted from the 24 MiB L2. Same bits cannot avoid them: the combine needs all 8 exact y of a row, in
+rank order. So `MoeLayer::yfmt` (stage group `moe_y`, core.h) stores y as f16, rounded once (RN) by the routed down
+product's store (`ExpertDnP` in `moe()`, `ExpertFusedT` in `moe_prompt()`), and both combines (`SharedDnP`,
+`SharedDn8P`, `SharedDnT`) read it back exactly: half the bytes, and the decode and prompt paths still give equal
+rows (A1). `moe_prompt_scratch_bytes(nmax, kMoeYf16)` / `moe_prompt_scratch(base, nmax, kMoeYf16)` size y for
+f16 (115.6 instead of 147.6 KiB per row; the engine does so when moe_y is on); a scratch sized that way refuses a
+kMoeYf32 layer. The default (kMoeYf32) keeps the f32 size, which serves either format (f16 in the front half). f16 rather than bf16: half the gate's KLD
+(tests/gate/README.md "moe_y"; |y| < 159 on the gate's text, far from f16's 65,504). `ExpertFusedT` is a template on
+the format (`YF`): a runtime choice in its epilogue made it spill (168 bytes of stack at 128 registers, ncu
+4.18-4.31 ms instead of 3.92-3.98); the two instances have 123 registers and no stack, as before.
+
+Tests (`kern_moe_tests prompt16`: `prompt` with y as f16, layers 0 and 20): moe_prompt (f32 and x16 rows, n = 33,
+300, 4,096, n_live in a PDL graph) equals moe() per row: ok. Speed (ncu, 4,096 rows, layer 0, 4 launches each, same
+binary): shared down + combine 1.44-1.48 -> 0.81-0.83 ms; the routed kernel 3.92-3.95 -> 3.77-3.92 ms (its y stores
+overlap the mma work). Block (`kern_moe_tests prompt` vs `prompt16`, x16 rows, best of 5 (median)): 256 rows 1,701
+(1,705) -> 1,637 (1,641) us, 1,024 2,640 (2,641) -> 2,301 (2,303), 4,096 6,057 (6,077) -> 5,234 (5,289): -13.6 % at
+4,096 rows. End to end (`forward_tests prompt speed 4096 32768`, NIBBLER_STAGE2 = the M9 serving set without and
+with moe_y, same binary, 6 runs each in A B B A order, medians (best)): 4,096 tokens 808.8 (795.4) -> 772.3 (764.9)
+ms, 5,064 -> 5,304 tok/s (-4.5 %); 32,768 tokens 7,113 (6,759) -> 6,956 (6,774) ms, 4,607 -> 4,711 tok/s (-2.2 %;
+the run-to-run spread is 5 % and more there, one run of each fell by 15 %). Decode (`forward_tests drafted m5`, one
+run each): drafting off 77.5 / 77.4 tok/s, equal (y is 64 KB per decode call).
+
+### The combine inside the next hc read: not done (2026-12-16, analysis only)
+
+Plan item 6 (docs/research basalt-0.8-plan, hc-dense H4) would sum the 8 routed rows and the gated shared row in
+hc's `read_chunk` prep instead of in shared down's epilogue, so the combined row `out` (f32, 8 KB) never goes to
+DRAM. With the same bits it saves no bytes: the combine's last step is fma(sigmoid(z), s, acc) on the shared
+expert's f32 value s, so shared down would have to store s as f32 (8 KB per row) where it stores `out` today, and
+prep would read s where it reads `out`. Per row and MoE read: today y 32 KB (f16 y) + out written 8 + read 8; fused
+s written 8 + y 32 + s read 8. Equal. Basalt saves the round trip because its shared row and block output are BF16
+(not our bits). The fused form would also move the y reads (8 MB per 256-row sub-chunk) into hc's prep, whose
+sub-chunk plan (R 8 MB, y 2 MB, xg 4 MB, 5 MB prefetched for the next sub-chunk, hc README) already fills the 24 MiB
+L2 and whose down and up already carry DRAM time; up re-folds R' from y, so the combined row would need another
+2 MB per sub-chunk in the workspace. Layer 0's output is read by `ple::mix_rows`, not by an hc read. An exact way to
+keep `out` out of DRAM is running shared down per hc sub-chunk (out stays in L2, discarded after up), a change
+of both APIs and of the shared down's grid (64 tiles on 48 SMs per sub-chunk); not attempted.
+
+## Shared expert as K8 (stage 2, design A6; M9)
+
+`MoeLayer::sh_gu8` / `sh_dn8` (`K8Matrix`, src/kern/prod k8.h): when `sh_gu8.w` is set, the shared expert's gate+up
+(the interleaved [1024][2048]) and down ([2048][512]) run as int8 rows + f32 row scale, both forms:
+
+- decode (`moe()`): kernels 3 and 6 on `k8core::run` (k8_core.cuh: K0's mma sequence on the exactly decoded int8
+  weights, 8 warps per CTA, 2 steps per load); the stores apply the row scales: hs = bf16(silu(s_g g) (s_u u)) with
+  s_g, s_u the scales of the gate and up rows, then s = s_d (W_d hs) into the same combine.
+- prompt (`moe_prompt()`): kernels shared gate+up and shared down + combine run on the int8 tiles of tile_core.cuh
+  (`TileCfg<kInt8, 8>` / `<kInt8, 4>`, as `prod8_rows`: the codes decoded to q as bf16 in shared memory, the same mma
+  operands and K-plan as the BF16 tiles on the expanded weights), with the row scales in their stores
+  (`SharedGuT<FMT>::scale`, `SharedDnT<FMT>::scale`; null for BF16 weights, bits unchanged). No expansion, no
+  scratch for it. Until M9b both matrices were first expanded to bf16 (`prod8_expand`) into a 6 MiB
+  `MoePromptScratch::w16` and run on the BF16 tiles; that path stays as the tests' reference: a caller that sets
+  `w16` to its own 6 MiB buffer gets it (`moe_prompt_scratch()` leaves it null and its bytes no longer include it).
+- The K-plans must be the BF16 ones of `moe_plans()` (sh_gu 8, sh_down 4: the prompt tiles are built for them);
+  `moe()` and `moe_prompt()` return cudaErrorInvalidValue otherwise. The gate vector (4 KB) stays BF16 with the router.
+- The engine converts in place (`convert_stage2`, kStageShared): `prod8_quantize` of the two BF16 matrices, codes and
+  scales over the front of their bytes, chains set to `moe_plans()`.
+
+Tests (`tests/gate/moe8_tests [check|speed]`, layer 0): integer shared weights times 2^-6 (row scale exactly 2^-6)
+give the BF16 block's bits in `moe()` (1,024 rows) and `moe_prompt()` (300 rows); with the real weights quantized,
+every row of `moe()` n = 1..32 equals the row alone and `moe_prompt` (f32 and x16 rows, n = 33, 300, 1,024, n_live in a
+PDL graph twice) equals `moe()` per row, and the int8 tiles equal the expansion path (`w16`) in 7 cases (n = 33,
+300, 1,024, f32 and x16 rows; both paths alternating twice in a PDL graph with n_live): 0 differing values. Block
+output error against BF16 (1,024 random rows): rel. rms 1.4e-2.
+
+Speed (moe8_tests speed, 2026-12-08, graph of 40 calls with their own dense weights): decode N = 1 84.0 -> 76.1 us
+per layer, N = 8 356 -> 349, N = 32 861 -> 854 (3.15 MB fewer bytes per layer: 0.32 ms per 40-layer pass at N = 1).
+Prompt (x16 rows, best of 5): N = 256 1,790 -> 1,825 us, 1,024 2,666 -> 2,698, 4,096 6,336 -> 6,497 (the expansion
+and the scale loads in the tile stores).
+
+M9b (int8 tiles instead of the expansion; moe8_tests speed, three processes, median of their medians, us per layer):
+
+| N | BF16 shared | K8 int8 tiles | K8 expanded (M9) |
+| --- | --- | --- | --- |
+| 256 | 1,800 | 1,793 | 1,828 |
+| 1,024 | 2,663 | 2,671 | 2,695 |
+| 4,096 | 6,405 | 6,406 | 6,468 |
+
+nsys at 4,096 rows (kernel durations, PDL overlap included): the two expansion kernels 91 us; shared gate+up int8
+tiles 318-322 us vs 300-302 on BF16 tiles (the decode before the barrier weighs more with 8 chains of 4 steps
+and little mma work per step), shared down + combine equal (1,535-1,554 vs 1,542-1,569: bound by the y reads).
+Tried for the int8 tiles, bits equal, not kept: gate+up as 128 x 64 (339 us: all 256 threads decode one unit each,
+so not a load imbalance) and 128 x 128 (352, spills with 8 chains); down as 128 x 64 (1,528, noise) and 128 x 128
+(1,770). End to end (forward_tests prompt speed 4096 11738, stage 2 with and without shared, old and new binary,
+6 interleaved rounds): the medians within 2 % (4,096) and 4.3 % (11,738) of each other in no consistent order, the
+run-to-run spread 5 % and more (one round fell to 3,300 tok/s for every binary), so the
+expected gain (about 60 us x 20 layers per 4,096-row chunk, 0.1-0.2 %) is not visible there.
+
+## Shared expert as NVFP4 (stage 2 modifier `dense_w4`, 2026-12-09, branch pr-w4dec)
+
+`MoeLayer::sh_gu4` / `sh_dn4` (`ProdMatrix`, WFmt::nvfp4, K3 fragment order): with `dense_w4` the engine makes the
+shared expert NVFP4 instead of K8 (layers 0..19, the kStageShared layers): gate+up [1024][2048] (rows interleaved by
+8 as `moe_interleave_gate_up`; the side file's gate_proj / up_proj share one weight_scale_2 c) and down [2048][512]
+(c_d). K-plans: gate+up 8 chains of 4 steps, down 2 chains of 4 steps (`prod_chains`). `sh_gu8` must be unset.
+
+- Arithmetic (one form for every path): hs = f16(silu(c g) (c u)) (as the routed experts' h), s = c_d (W_d hs) into
+  the same combine; x as f16 at the mma input (the routed experts' `xh`).
+- decode (`moe()`): kernel 3 is `start_kernel<..., kSfNvfp4>` (prod_core's K3 loop, 4 steps per load, `SharedGu4P`:
+  f32 rows rounded to f16 in the tile, XHalf still writes `xh`), kernel 6 `stage<kNVFP4, uint16_t>` on the f16 hs
+  (`SharedDn4P`).
+- prompt (`moe_prompt()`): tile_core's NVFP4 tiles (`TileCfg<kNVFP4, 8>` / `<kNVFP4, 2>`, `shared_tile<kNVFP4>`) on
+  `xh` and hs, scale2 in the stores of `SharedGuT` / `SharedDnT`.
+- `shared4_ok`: the shapes and K-plans above, else cudaErrorInvalidValue. The router and gate vector stay BF16.
+
+Bytes (20 layers): 3.15 M weights per layer, K8 3.16 MB -> NVFP4 1.77 MB; 63.2 -> 35.4 MB per pass.
+
+Quality (branch pr-w4def, own GPTQ values from the shared expert's own Hessians, src/kern/prod README "W4
+defaults"): on top of the other dense_w4 matrices the shared expert adds +0.004 forced output dNLL and +0.0044 KLD
+(about as much as the whole GDN in_proj), and with attn_v and the index q/k the free gate fails. It is in the
+default skip list: the served shared expert stays K8 (`NIBBLER_W4_SKIP` without `shared` makes it NVFP4).
+
+## Measurement M-A: activation forms of the routed experts (design A8, 2026-12-09)
+
+The measurement code of this section (the emulation `MoeLayer::afake`, the A4 prototype, tile_core `kFP4x2`,
+kern_moe_tests `prompta4` / `prompta4n`) is not on master: it lives on branch pr-moe8 (commit 12aaa64). Below, as
+it is there.
+
+`MoeLayer::afake` (debug, engine `NIBBLER_GATE_AFAKE`, tests/gate README "M-A"): `moe_prompt()` rounds x (after the
+shared gate+up, into `xh` of the scratch) and h (between a gate+up-only and a down-only run of the routed kernel,
+`ExpertFusedT` MODE 1 and 2) to an emulated form, quantised and dequantised to f16 (`p_afake_kernel`). `moe()` ignores
+it. Result: A16 stays (the table and the reasons are in tests/gate/README.md).
+
+### A4 prototype (two NVFP4 terms on mxf4nvf4; not a stage-2 group)
+
+`MoeLayer::a4` (engine: `NIBBLER_GATE_AFAKE=k4x2`, prompt path only; `moe()` has no A4 form, so prompt and decode
+rows differ and the identity tests do not hold with it): the a4x2c form on the tensor cores.
+- x: `p_a4x_kernel` writes each row in the A4 row form (moe.h `moe_a4_row_bytes`: per K step 64 code bytes in the
+  mxf4nvf4 B fragment order, lane t's 16 bytes = term 0 values 8t..8t+7 and 32+8t..39+8t, then term 1; per 4 steps 32
+  bytes of E4M3 block scales) into `MoePromptScratch::xq` (a scratch sized with `a4`).
+- Routed kernel: `ExpertFusedT<YF, 0, true>` on `ExpA4Cfg` (tile_core `kFP4x2`: the NVFP4 weight tiles as for K3,
+  the A scale word of each lane from the K3 scale order by one `prmt`, `fp4_sfa`; per K step and n8 tile two
+  mxf4nvf4, term 0 then term 1, into the same accumulator; same chains and tree as K3). The gate+up epilogue writes
+  the job's h (f16, 64 values per column = one K step of down) into the policy's shared memory (tile_core
+  `kXSmem`, `epilogue(job, xs)`), and `tile_out` quantises it into the A4 rows of h (in the h buffer, 576 bytes per
+  slot). The scales: weight_scale_2 times the unit (input_scale of gate/up, down) per product.
+- The quantiser (`a4_term`, `a4_put`): spec 04 4.4 in the producer's order, twice; the emulation's arithmetic, so the
+  kernel and the emulation differ only by the emulation's f16 rounding and the products' order (kern_moe_tests
+  prompta4: out vs emulation rel. rms 0.0022 at layers 0 and 20, A16 vs emulation 0.0126; gate: k4x2 = a4x2c).
+
+Speed (ncu, layer 0, 4,096 rows, y f16; the clock 2.2-2.3 GHz in all runs):
+
+| Routed stage | ms | SASS instructions | mma |
+| --- | --- | --- | --- |
+| A16 (K3, `ExpCfg`) | 3.67-3.82 | 658 M | 50.9 M HMMA |
+| A4, two terms (`ExpA4Cfg`) + x quantisation 0.077 ms | 3.08-3.12 + 0.08 | 534 M | 25.4 M OMMA |
+| A4, one term (speed probe: term 1's mma left out) | 2.86 + 0.08 | 520 M | 12.7 M |
+
+So two terms make the stage 1.17-1.22x faster, one term about 1.3x. The block (kern_moe_tests prompta4, x16 rows,
+best of 5): 256 rows 1,075 -> 1,070 us, 1,024 rows 1,600 -> 1,556, 4,096 rows 5,284-5,394 -> 4,708-4,721 (-11 %).
+Read speed (forward_tests prompt speed 4096 32768, the serving set, master build int22 (A) against k4x2 (B), A B B A
+A B, medians): 4,096 tokens 5,664 -> 5,766 tok/s (+1.8 %), 32,768 tokens 5,216 -> 5,235 (+0.4 %; best 5,252 ->
+5,289, +0.7 %; the last B run fell to 4,270 at both lengths, a slow GPU state).
+
+Why so little: the mma and the FP4 decode were not what set the pace. Per 2 K steps a warp runs about 184 SASS
+instructions besides the compute block (cp.async address arithmetic, the shared window base rematerialised with
+S2R in every step, reconvergence, the barrier), in both kernels; A4 removes the 32 decode instructions and half the
+mma per step, i.e. 20 % of the instructions. Issue slots are 39 % busy, the tensor pipe 30 %; stalls per issued
+instruction: wait 2.4, barrier 1.9, long scoreboard 1.0. Tried, not better: tiles of 128 x 64 (8 x 2 warps, 512
+threads, 1 CTA per SM: block 4.80 against 4.72 ms); warps of 32 x 32, 4 per CTA, 3 CTAs per SM (168 registers;
+2.4x fewer instructions but 3.22 ms); 5 stages (3.12 ms). Before A4 could pay, the tile loop itself needs fewer
+instructions per K step (that would also speed up A16).
+
+## W4A8: routed experts on the 8-bit tensor rate (stage 2 `moe_a8`, 2026-12-09, branch pr-ea8)
+
+A budgeted quality loss for speed (the user's decision of 2026-12-09; quality is judged by the emulation run
+elsewhere, not here). `MoeLayer::a8` (engine: stage-2 group `moe_a8`, `NIBBLER_STAGE2=...,moe_a8`; in
+`kStageAvailable`, in `kStageServe` since int28) runs the routed experts as W4A8, decode and prompt alike: `moe()` in calls
+of 1..32 rows gives every row the bits of `moe_prompt()` (A1). Code: `moe_a8.cuh` (arithmetic, x quantiser, decode
+kernels), `moe_a8_prompt.cuh` (prompt kernel).
+
+Three forms (`MoeLayer::a8form`, engine `NIBBLER_MOE_A8` next to the stage-2 group). The routed gate+up is W4A8
+(MXFP8 x, transcoded weights) in all three; they differ in h and the down product:
+- H4, the default since the later 2026-12-09 section below: h as int8 with a power of two per 32 values, the down
+  weights as int8 with a power of two per 32 values (transcoded in registers), s8 x s8 mma with the block scales
+  applied in f32. Inside the budget (emulation, branch pr-q8emu ed30a80, tests/gate/README.md "h forms for the down
+  product": forced output dNLL +0.0001; with the dense W8A8 (D2) and E2 it passes the cumulative gate).
+- E2 (`NIBBLER_MOE_A8=gu`): h is stored as f16, as in A16, and down runs on the A16 kernels (NVFP4 weights x f16 h).
+  Inside the quality budget on every measure (pr-q8emu, tests/gate/README.md "W8A8 / W4A8 emulation": forced output
+  dNLL -0.0024, free -0.0055).
+- E1 (`NIBBLER_MOE_A8=full`; for comparison): down W4A8 as well, h as MXFP8. Over the budget in free generation
+  (output dNLL +0.0124, KLD 0.0138), mostly from h in MXFP8.
+
+Arithmetic (`moe_a8.cuh` header; the form of the leading engine Flux, MXFP8 activations and transcoded weights):
+- x (the f16 rows) and, in E1, h (silu(c g) (c u) in f32) as MXFP8: per 32 values k = ceil(log2(amax / 448))
+  (frexp of amax / 448 in f32, as Flux / b12x), UE8M0 byte k + 127, each value E4M3(v 2^-k) RN satfinite. E1's h is
+  not rounded to f16; E2's h is f16(silu(c g) (c u)) as in A16.
+- Weights: NVFP4 as stored, transcoded in registers per K step: e = floor(log2(max(s_a, s_b))) of the two E4M3
+  block scales of a 32-value block, r = E4M3(s 2^-e) per 16-value block, weight = E4M3(code r) RN (a 64-entry LUT of
+  `prmt` byte selects, sign by a second `prmt`). The mma gets 2^e (A) and 2^k (B) as UE8M0 block scales.
+- mma `kind::mxf8f6f4.block_scale.scale_vec::1X` e4m3 x e4m3 m16n8k32, ONE chain over K (per 64-value step the
+  values 0..31, then 32..63, steps ascending; no K-plan tree). Inside an mma the K slots are permuted (lane t holds
+  values 8t..8t+7 of the half step for A and B alike), so the code words load as stored in fragment order.
+- 8-bit rows in "lane order": per 64-value step 64 bytes, chunk t = values 8t..8t+7 and 32+8t..39+8t, so a lane's
+  B fragments of a step's two mma are one 16-byte load. x: `MoePromptScratch::xq` / `MoeScratch::xq` (2,048 + 64 B
+  per row; written by `a8::xq_kernel` in prompt chunks, by kernel 3's `XHalf` in decode); h: 512 + 16 B per slot
+  (prompt) or pair (decode) inside the h buffer.
+
+Kernels:
+- Prompt: one persistent kernel with the job list, lag and `qdone` waits of `ExpertFusedT` (column tiles of 64 from
+  the plan kernel, `p_plan_kernel(bn)`), a 4-stage cp.async ring (2 steps per barrier), the A scales in a ring per 4
+  steps and the x/h scales per 8. Warp tile 32 rows x 64 columns (4 warps x 2 m16 tiles, 208 registers, 2 CTAs per
+  SM; `a8 = 2`, the engine's). The gate+up epilogue reduces the block maxima of h over the 4 m16 tiles of a block
+  through shared memory and writes the 8-bit h rows directly. In E2 (template `FULL = false`) the list holds only
+  the gate+up jobs (tile-major, the same rotation), the epilogue stores f16 h by slot, and the down product follows
+  as `ExpertDnGatedT`: `ExpertFusedT`'s down jobs (`dn_only`, each 64-column plan tile as 2 jobs of 32 columns) in a
+  kernel without PDL wait. Its CTAs take the SMs as the gate+up kernel's CTAs leave; its plan reads wait for a go
+  word that the gate+up kernel sets after its PDL wait (`tilecore::Gate`, the last two words of `qdone`, zeroed by
+  the plan kernel), its down jobs wait per tile for `qdone` as before, and its last CTA waits for the gate+up kernel
+  (`Gate::exit`) so the PDL chain stays transitive. No deadlock: the gate+up CTAs are all resident and wait for
+  nothing.
+- Decode: `a8::dec_kernel<NI, DOWN, FULL>`, items of 4 m16 tiles of a job (one 32-unit h block), each warp its 16 rows
+  over the whole K; the weights in double-buffered groups of 4 steps (`ld.global.nc`), the 8-bit x/h from L2. E2:
+  the gate+up kernel stores f16 h by pair and the A16 down stage (`ExpertDnP`) follows, as in A16.
+
+Tests (`kern_moe_tests prompta8q`, `prompta8`, `reala8`; first written for E1, the E2 numbers below): y of the 128 pairs of 16 rows against a host emulation
+(float64 sums of the emulated operands): rel. rms 2.1e-4 (layers 0 and 20; the f16 y and h flips); `moe()` in 61
+calls of 1..32 rows equals `moe_prompt` per row for 1,024 rows (0 differing values, every tile shape). Block output
+vs A16 (random and fixture rows): rel. rms 0.047. The A16 paths are unchanged (`check`, `prompt16` pass).
+Engine with the serving set + moe_a8: `forward_tests window` (17,968 checks) and `prompt identity short long` (27):
+pass.
+
+mma rate first (lab/mma `mma_rate fp8`): every 8-bit spelling issues 0.24-0.25 mma/clk/SM like f16, so k32 is 2x the
+f16 FLOPs: f16 122-125 TFLOPS, e4m3 without kind 221-242, kind::f8f6f4 e4m3 221-229, mxf8f6f4.block_scale unit scale
+215-228. Flux's claim that the block-scaled form runs at 2x plain e4m3 does not hold here.
+
+Speed, routed stage alone (`moe_prompt_routed`: x quantisation + the kernel, layer 0, y f16, two interleaved rounds,
+round medians):
+
+| Rows | A16 | A8 8 x 16 (a8 = 1) | A8 4 x 32 (a8 = 2) | A8 2 x 64 (a8 = 3) |
+| --- | --- | --- | --- | --- |
+| 4,096 | 4,539 / 4,436 us | 3,255 / 3,103 (1.43x) | 3,035 / 3,039 (1.46x) | 3,285 / 3,287 (1.35x) |
+| 8,192 | 7,771 / 8,911 | 5,683 / 6,123 (1.37x) | 5,792 / 5,483 (1.42x) | 6,357 / 6,153 (1.26x) |
+
+Block (moe_prompt, x f32): 4,096 rows 5,863 / 5,680 -> 4,536 / 4,541 us (1.25x), 8,192 rows 10,691 / 12,164 ->
+8,983 / 8,609 (1.24x). ncu at 4,096 rows (8 x 16 shape): 4.05 -> 2.79 ms, 601 M -> 434 M instructions, tensor pipe
+35 % busy; the stalls are the CTA barrier (2.25 per issue), wait (2.1) and the cp.async data (1.9).
+Decode (`kern_moe_tests reala8`, y f16 both, two rounds): us per layer at N = 4 / 8 / 16 / 32 A16 134.0-135.9 /
+193.7-194.1 / 287.2-289.4 / 397.9-402.4, A8 137.0-137.7 / 197.7-199.5 / 286.9-287.6 / 402.4-403.1 (0 to +3 %; the
+x quantisation in kernel 3 and the transcode cost a little where the weight stream bounds the block).
+End to end (`forward_tests prompt speed 4096 32768`, master int25 with the serving set (A) against this branch with
+moe_a8 added (B), A B B A): 4,096 tokens 5,883 / 5,735 -> 6,315 / 6,195 tok/s (+7.7 %), 32,768 tokens 5,319 /
+5,219 -> 5,994 / 5,742 tok/s (+11 %).
+
+Tried, not kept:
+- Warp tile 16 x 64 (8 warps, the first version) and 64 x 64 (2 warps x 4 m16 tiles, 255 registers): see the table.
+- The first decode kernel (items of 8 m16 tiles, 256 threads, loads not prefetched): 3-8 % slower than A16 (N = 4
+  146 vs 135 us); items of 4 tiles and loads double-buffered per 4 steps brought it to 0-3 %.
+- E2 with the down kernel launched plainly after the gate+up kernel (PDL wait, no gate): routed stage about
+  4.0 ms at 4,096 rows (one noisy run, A16 4.9); the gated start (above) gave 3.7.
+- Not tried yet: warp specialization (Flux V31: producer warps transcoding into shared memory, consumer warps with
+  large register tiles); a faster silu in the h epilogue; a larger column tile (128) for long prompts.
+
+### E2 as the default (2026-12-09, later)
+
+Tests with E2: y vs the host emulation (gate+up as E1, h rounded to f16, down with the NVFP4 weights exact) rel. rms
+2.07e-4 (layers 0 and 20, every tile shape; worst pair 2.2e-4); `moe()` in 61 calls equals `moe_prompt` per row
+(1,024 rows, 0 differing values, every shape, E1 too). Block output vs A16: rel. rms 0.0375 (E1 0.047).
+`forward_tests window` (17,968 checks) and `prompt identity short long` (27) pass with E2; `check`, `prompt16` pass.
+
+Routed stage alone (`moe_prompt_routed`, now launched with PDL as in the engine; two interleaved rounds):
+
+| Rows | A16 | E2 8 x 16 | E2 4 x 32 (engine) | E2 2 x 64 | E1 4 x 32 |
+| --- | --- | --- | --- | --- | --- |
+| 4,096 | 4,790 / 4,798 us | 3,766 / 3,737 (1.28x) | 3,679 / 3,709 (1.30x) | 3,894 / 3,923 (1.23x) | 3,006 / 3,017 (1.59x) |
+| 8,192 | 9,476 / 8,609 | 6,684 / 6,698 (1.29x) | 6,459 / 6,477 (1.33x) | 7,120 / 7,149 (1.21x) | 5,042 / 5,041 (1.71x) |
+
+Block (moe_prompt): 4,096 rows 6,067 / 6,074 -> E2 5,144 / 5,213 us (1.18x), E1 4,499 / 4,519 (1.35x); 8,192 rows
+11,493 / 11,541 -> E2 9,432 / 9,463 (1.22x), E1 8,002 / 8,034 (1.44x).
+Decode (`reala8`, us per layer at N = 4 / 8 / 16 / 32, two rounds): A16 134.0-134.3 / 193.6-193.7 / 281.1-281.6 /
+398.0 (one 454 outlier), E2 134.9 (one 143 outlier) / 196.1-196.5 / 286.0-286.3 / 402.2-403.3, E1 136.7-136.9 /
+197.6-197.7 / 286.7-286.8 / 402.3-408.8.
+End to end (`forward_tests prompt speed 4096 32768`, master int25 with the serving set (A) against this branch with
+moe_a8 (E2), alternating A B B A twice; median of 3 inside each run): A 5,926 / 5,892 / 5,848 / 5,859 tok/s at
+4,096 tokens, E2 6,045 / 5,500 (outlier) / 6,042 / 6,047 (+3 %); 32,768 tokens A 5,804 / 5,406 / 5,491 / 5,447, E2
+5,656 / 5,665 / 5,591 / 5,582 (+2 %). E1 in the same session: 6,331 / 6,029 (+8 % / +10 %).
+E2 keeps about a third of E1's prompt gain: the A16 down costs E2 0.7 ms of routed stage at 4,096 rows over E1's
+W4A8 down (3.7 vs 3.0 ms; 1.4 ms at 8,192).
+
+### H4 as the default (2026-12-09, later)
+
+The quality emulation (pr-q8emu ed30a80, tests/gate/README.md "h forms for the down product") lets the down product
+run on 8 bits if h is int8, not E4M3. H4 (`a8::kH4`, the moe_a8.cuh header):
+- h: the gate+up epilogue rounds silu(c g) (c u) to f16, then takes per 32 units the smallest 2^k >= amax / 127 and
+  code = RN(h 2^-k) clamped to +-127 (the emulation's kAfI8G). k comes from the bits of amax (`i8_k`); for values with
+  at most 11 significant bits this equals pow2_at_least(RN(amax / 127)). Scale byte k + 127 (127 for a zero block).
+  Same h rows as E1 (512 code bytes + 16 scale bytes per slot / pair).
+- Down weights: transcoded in registers per K step (`tc_i8`; nothing stored). The 32-value block of a row lies in a
+  quad: each lane takes the largest code magnitude of its 8 codes (`cvt` E2M1 -> f16, `max`), times its E4M3 scale
+  (exact in f16), max over the quad (2 shuffles, both rows in one f16x2): amax; 2^e = the smallest power of two
+  >= amax / 127 (the emulation's wfake_i8). Codes RN(code s 2^-e) through a 97-entry LUT indexed by the residual
+  s 2^-e (3 mantissa bits, exponent -4..7; below that every code rounds to 0); the sign by two `prmt` (the code of
+  positive nibbles, the code of negative ones) and -q per byte = (0x80 - q) ^ 0x80.
+- Product: s8 x s8 m16n8k32 per 32-value block with C = 0x4B400000, so the s32 sum reads as the f32 1.5 2^23 + sum
+  (|sum| < 2^22); acc = fma(fma(that, 2^e, -1.5 2^23 2^e), 2^k, acc): the first fma is exact, one rounding per block,
+  blocks ascending. Decode (`dec_kernel<NI, true, kH4>`) the same per element (A1). The prompt kernel issues the
+  mma of an n8 tile first, then their scaling (1-2 % faster than mma and scaling interleaved).
+
+Rate first (lab/mma `mma_rate fp8`, now with s8): s8 k32 issues 0.249-0.250 mma/clk/SM like every 8-bit spelling
+(229-241 TOPS).
+
+Tests (`prompta8q`, `prompta8`): y of 128 pairs vs the host emulation (gate+up as E1, h f16 then kAfI8G, the down
+weights by wfake_i8's rule, float64 sums): rel. rms 2.08e-4 (worst pair 2.25e-4; layers 0 and 20, every tile shape;
+the f16 y); `moe()` in 61 calls equals `moe_prompt` per row (1,024 rows, 0 differing values, H4 / E2 / E1). Block
+output vs A16: rel. rms 0.0397. Engine with the serving set + moe_a8 (H4): `forward_tests window` (17,968 checks)
+and `prompt identity short long` (27) pass.
+
+Routed stage alone (`storea8`, one run at 60 C after a quiet GPU, two interleaved rounds, us):
+
+| Rows | A16 | H4 (transcode) | H4, down stored int8 | H4, gate+up stored E4M3 | H4, both stored | E1 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4,096 | 4,791 / 4,804 | 3,429 / 3,443 (1.40x) | 3,155 / 3,130 (1.53x) | 3,176 / 3,188 (1.51x) | 2,998 / 3,004 (1.60x) | 3,011 / 3,023 (1.59x) |
+| 8,192 | 8,564 / 8,630 | 6,136 / 6,161 (1.40x) | 5,424 / 5,458 (1.58x) | 5,639 / 5,633 (1.52x) | 4,979 / 4,983 (1.72x) | 5,036 / 5,042 (1.70x) |
+
+Block (moe_prompt) at 4,096 / 8,192 rows: A16 6,038 / 11,482 us, H4 4,920 / 9,184 (1.23x / 1.25x), down stored
+4,610 / 8,488, gate+up stored 4,685 / 8,634, both 4,502 / 7,961. Earlier runs with E2 in the same table: E2 at
+1.32x / 1.36x (routed stage), so H4 gains 5-8 % of stage over E2.
+The stored variants are simulations (`MoeLayer::a8sim`, expert_kernel SIM, tests only): every A chunk is loaded twice
+(2x the code bytes, the second copy from the neighbouring step), a lane reads two 16-byte fragments, no transcode;
+the values are garbage. Extra memory over the 10,240 routed experts (40 layers x 256), computed: down as int8 +
+exponent bytes 1,081,344 B per expert vs 589,824 NVFP4: +4.7 GiB if it replaces the NVFP4 down, +10.3 GiB beside it
+(decode or other forms still reading NVFP4); gate+up as E4M3 + UE8M0 2,162,688 B vs 1,179,648: +9.4 GiB replacing,
++20.6 GiB beside it. Not wired into the engine.
+Why H4's transcode costs that much (ncu, 4,096 rows, 4 x 2): 255 registers (8-byte spill), 497 M instructions (E1
+8 x 1: 434 M), issue slots 30-38 % busy, tensor pipe 31 %: latency-bound with 2 warps per scheduler; per mma the
+down path adds 8 FFMA (the block scaling) and about 9 instructions of transcode (per K step and row block: the code
+maximum, the exponent, the LUT index, 2 x 4 `prmt`).
+Decode (`reala8`, us per layer at N = 4 / 8 / 16 / 32, two rounds): A16 134 / 193-194 / 282-285 / 398-399, H4
+137.8-137.9 / 198-200 / 285.5-285.9 / 414-416 (+1.5 to +4.5 %), E2 134.7-135.2 / 196.4-196.6 / 286-292 / 403-404,
+E1 136.6-137.6 / 197.6 / 286.8-287.1 / 401.8-402.7.
+End to end (`forward_tests prompt speed 4096 32768`, master int25 with the serving set (A) vs H4, A B B A twice,
+30 s pauses, 50-53 C before every run, median of 3 inside each run): 4,096 tokens A 5,972 / 5,311 / 5,843 / 5,935,
+H4 5,703 / 5,544 / 6,121 / 6,232 tok/s (medians 5,889 vs 5,912: no clear gain); 32,768 tokens A 4,997 / 5,386 /
+4,900 / 5,786, H4 5,546 / 5,714 / 5,953 / 6,034 (medians 5,192 vs 5,834: +12 %). The spread between runs of the
+same build (up to 15 %) is larger than the 4,096-token difference.
+Not tried yet for H4: 128-column tiles (half the transcode per mma), a cheaper code maximum (integer max over the
+nibbles instead of the conversions), fewer registers for the down path.
+
+## Memory access of the prompt path (2026-12-16, built in 09588c7; tested exact, no speed number of its own)
+
+W4A8 down epilogue (`a8::expert_kernel`, f16 y = stage 2 moe_y): a lane holds rows g and g + 8 of two columns, so
+each 2-byte store instruction wrote 16 of a column's 32 bytes (every y sector asked for twice: about 2,048 store
+requests per row and layer for 32 KB of y). Now each lane packs its two f16 values (to_f16 as `y_store`), takes rows
+2 g, 2 g + 1 of one column from two lanes by `__shfl_sync` and stores one 4-byte word: an instruction writes 4 whole
+column sectors (1,024 requests per row and layer, half the store instructions, 4 shuffles per tile pair more). f32 y
+keeps the old stores (already whole sectors). Covered by `kern_moe_tests` (prompt against decode bits, moe_a8 forms)
+and `forward_tests prompt` identity.
+
+Checked, not changed: the x quantiser (`quant_x8`) writes 8-byte codes, 8 lanes fill a 64-byte step block. The H4 h
+codes (4-byte words, 8 bytes per warp and pair of a 64-byte block, filled by 8 warps: 4 requests per sector, ~0.5K
+extra requests per row and layer; fixing it needs a CTA exchange). Shared expert and ExpertFusedT stores go through
+tile_core's epilogue: f32 outputs fill whole sectors (8 rows of a column per instruction), 16-bit h rows half
+sectors completed by the next m16 tile. The combine reads y as 8 adjacent values per column (L1 serves the second
+half).
+
+## k4x2 routed experts in K8 prompt chunks (`MoeLayer::a4`, engine `prompt_k4x2`, 2026-12-16; option, on by default since 2026-12-17)
+
+docs/research/basalt-0.8-experts.md change 1, prompt side only. `moe_prompt()` with `MoeLayer::a4` set runs the routed
+experts with x and h as two NVFP4 terms each, both products on `kind::mxf4nvf4` m16n8k64 with the weights exactly as
+stored (codes and E4M3 scales of the checkpoint, K3 fragment order: no transcode, no LUT). `moe()` ignores it: the
+engine sets it only in its K8 prompt chunks (`CoreOptions::prompt_k4x2`), whose numerics already differ from decode,
+so no decode kernel exists. It takes precedence over `a8` in `moe_prompt()`.
+
+- Arithmetic (moe_a8.cuh "k4x2"): per 16-value block with largest magnitude m and the layer's input_scale s (sx for
+  x, sh for h; one value for all 256 experts, checked at load), r6 = RN(1 / (6 s)) on the host: k = E4M3(m r6) (RN,
+  satfinite), q = k s, inv = RN(1 / q), code = E2M1(v inv) (RN, satfinite), residual RN(v - value(code) q) (one fma);
+  term 1 is the same on term 0's residual. x is the f16 row; h = f16(silu(c g) (c u)) as A16 rounds it. Per K step
+  term 0's mma, then term 1's, one chain over K; the epilogue multiplies by weight_scale_2 s. This is the pr-moe8
+  prototype's a4x2c form except r6 (a product instead of the division m / 6s; ties may round differently).
+- Row form (moe.h `moe_a4_row_bytes`): K code bytes (per step 64 bytes, lane t's 16: term 0 values 8t.., 32+8t..,
+  then term 1), then K / 8 scale bytes (per step term 0's 4 blocks, term 1's 4). x: 2,304 B per row in `s.xq`
+  (`xq4_kernel`, one CTA per row); h: 576 B per slot in `s.h`. The scratch's `xq` is now sized for the larger of the
+  W4A8 and k4x2 rows (2,304 instead of 2,112 B per row).
+- Kernel: `a8::expert_kernel` in form `kK4` (moe_a8_prompt.cuh; same job list, lag, `qdone` waits, 4 warps x 32 rows,
+  64-column tiles, 2 CTAs per SM, 202-204 registers, no stack, 43 KB of shared memory). The activations' block scales
+  (64 columns x 32 B per 4 steps) ride in the A scale ring's cadence. h is quantised in the gate+up epilogue inside the
+  warp: its two m16 tiles are one 16-unit block of down's K step, so the block maximum is 3 shuffles; each lane packs
+  its 8 nibbles of an n8 tile (4 term + 2 pp + mi) and an 8 x 8 nibble transpose among the lanes of one t (3
+  shuffles) gives every lane one 4-byte word of the row. No shared memory, no CTA barrier in the epilogue.
+
+Tests (`kern_moe_tests promptk4`, layers 0 and 20, 1,024 rows): y of the 128 pairs of 16 rows against a host
+emulation of the same arithmetic (float64 sums of the exact operands): rel. rms 2.08e-4 / 2.07e-4 (worst pair 2.2e-4:
+the f16 y rounding, as H4's 2.08e-4); a second call gives the same bits. Block output against A16: rel. rms 0.0126 /
+0.0120 (H4: 0.0402 / 0.0393). `check`, `prompt16`, `prompta8q` pass unchanged (the scratch change).
+
+Speed (`kern_moe_tests speedk4`, layer 0, y f16, H4 and k4x2 in A B B A order twice, best of each run's 5; the routed
+stage = x quantiser + kernel):
+
+| Rows | routed stage H4 | k4x2 | block H4 | k4x2 |
+| --- | --- | --- | --- | --- |
+| 4,096 | 3,112-3,755 us | 3,011-3,046 (-3 % to -19 %) | 5,298-5,384 | 4,608-4,722 (-13 %) |
+| 8,192 | 6,110-7,070 | 4,702-5,170 (-23 %) | 9,209-10,105 | 7,708-8,325 (-16 %) |
+| 16,384 | 12,994-13,069 | 9,812-10,843 (-24.5 %) | 19,009-19,296 | 16,100-16,416 (-15 %) |
+
+(H4's first run at 4,096 rows, on a cool GPU, was 3,112; its other three 3,658-3,755.) In the engine (nsys of
+`forward_tests prompt speed 32768 chunk=16384` with the serving set, kv8, `prompt_r16`, `prompt_gdnc`; exclusive time,
+two reads each): `expert_kernel` 29.7 -> 20.2 us per token, the x quantiser 1.0 in both; the other stages also ran
+5-7 % faster in the k4x2 profile (GPU clock), so about -8 us per token from k4x2.
+
+Engine (`CoreOptions::prompt_k4x2` 1 / 0 / -1 = `NIBBLER_PROMPT_K4X2=1`; server `--prompt-k4x2`, Settings::prompt_k4x2;
+not yet in start-nibbler.ps1 or the app): the K8 chunk graphs (`pk8` in `record_chunk`, reads of `prompt_k8_min`
+tokens and more; score graphs with `NIBBLER_SCORE_FORM=prompt`) pass `moe_prompt` a copy of the layer with `a4` set;
+`describe_layers` fills `sx`, `sh` from the experts' input_scale (the start fails with the option on if a layer's
+experts do not share them). Rows are quantised one by one, so a K8 read does not depend on where its chunks are cut:
+`forward_tests cache k8` passes 59/59 with it on and off (with `NIBBLER_PROMPT_K8_MIN=0`, so the reads are K8).
+
+Reads (`forward_tests prompt speed 4096 32768 chunk=16384`, serving set + kv8, `prompt_r16` and `prompt_gdnc` on,
+median of 3 per run; three series, other agents' GPU jobs ran between the runs, so the spread is 5-10 %):
+
+| Series | H4 (k4x2 off) 4K / 32K tok/s | k4x2 4K / 32K tok/s |
+| --- | --- | --- |
+| A B B A | 7,197 / 6,715 (57 C), 4,670 / 5,884 (outlier) | 7,598 / 6,954, 7,394 / 6,785 (73-76 C) |
+| A B B A B A A B | 7,361 / 7,337 (53 C), 6,968 / 6,485, 7,050 / 6,653, 6,839 / 6,595 | 6,575 / 7,033, 7,203 / 6,950, 7,293 / 6,720, 6,783 / 6,815 |
+| B A A B | 7,165 / 6,782, 6,586 / 6,936 | 7,649 / 7,566 (56 C), 7,610 / 7,254 |
+
+Runs at the same temperature (64-67 C): 32K H4 6,485-6,936, k4x2 6,720-7,254, about +4-5 %; 4K from no gain to
++10 %. The first run of a series is cooler and faster whichever form it is.
+
+Gate (`NIBBLER_SCORE_FORM=prompt`, serving set without kv8, against F, cumulative bounds):
+
+| | forced KLD < 2048 (95 %) | p99 | top-1 decided | forced dNLL (95 %) | free dNLL output (95 %) | safe steps lost |
+| --- | --- | --- | --- | --- | --- | --- |
+| S (k4x2 off) | 0.0185 (0.0221: over 0.02) | 0.182 | 0.99721 | -0.0230 (-0.0191) | -0.0064 (+0.0045) | 0.43 % |
+| k4x2 | 0.0115 (0.0144) | 0.104 | 0.99842 | -0.0127 (-0.0093) | -0.0104 (-0.0010) | 0.36 % |
+| k4x2 + prompt_r16 + prompt_gdnc | 0.0108 (0.0131) | 0.099 | 0.99821 | -0.0111 (-0.0078) | -0.0018 (+0.0065) | 0.41 % |
+
+k4x2 moves the K8 prompt form towards F (KLD -38 %, dNLL nearer 0), as the M-A measurement predicted.

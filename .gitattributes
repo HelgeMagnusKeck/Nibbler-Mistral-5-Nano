@@ -1,0 +1,9 @@
+# One line ending for every text file (agents work in several worktrees; mixed endings made whole-file conflicts)
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bin binary
+*.safetensors binary
+*.experts binary
+*.tsv text eol=lf
+*.ico binary
+*.png binary

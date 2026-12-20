@@ -1,0 +1,175 @@
+// parser_tests.cpp - the reply parser's streaming behaviour that the non-streaming reference cannot show
+// (docs/nano/11-chat.md 6.4): when tool_start and tool_end come, held white space, cut calls and their raw text,
+// characters cut by markers or dropped control tokens, the forced opening, reuse after reset.
+#include <cstdio>
+#include <string>
+
+#include "tests/chat/check.h"
+
+namespace fp4::chat::test {
+
+namespace {
+
+namespace tk = text::tekken;
+
+Reply run(Parser& parser, const std::vector<TokenId>& ids, bool cap = false) {
+    parser.reset(false, {});
+    Reply r;
+    feed(parser, ids, r, cap);
+    return r;
+}
+
+}  // namespace
+
+void test_parser(const text::Tokenizer& tok) {
+    const long long before = g_tally.fails, checks = g_tally.checks;
+    Parser parser(tok);
+    std::vector<Event> ev;
+    const auto ids = [&](std::string_view s) { return reply_ids(tok, s); };
+
+    // tool_start comes with [ARGS] and the stripped name; tool_end as soon as the JSON value is complete
+    {
+        parser.reset(false, {});
+        bool start_at_args = false, end_at_brace = false;
+        std::string name;
+        for (TokenId id : ids("[TOOL_CALLS] get_weather \n[ARGS]  {\"city\": \"Paris\"}")) {
+            parser.push(id, ev);
+            for (const Event& e : ev) {
+                if (e.kind == EventKind::tool_start) {
+                    start_at_args = id == tk::kArgs;
+                    name = e.text;
+                }
+                if (e.kind == EventKind::tool_end) end_at_brace = e.complete && e.text == "{\"city\": \"Paris\"}";
+            }
+        }
+        expect(start_at_args && name == "get_weather", "parser: tool_start at [ARGS] with the stripped name ('%s')",
+               name.c_str());
+        expect(end_at_brace && parser.calls_complete() == 1, "parser: tool_end when the value closes, before </s>");
+        parser.push(tk::kEos, ev);
+        expect(parser.ended() && parser.finish_reason() == "tool_calls", "parser: finish_reason tool_calls");
+        expect(!parser.push(1200, ev) && ev.empty(), "parser: nothing after the end");
+    }
+    // in_thinking follows the markers
+    {
+        parser.reset(true, {});
+        expect(!parser.in_thinking(), "parser: a reply starts as answer text");
+        parser.push(tk::kThink, ev);
+        expect(parser.in_thinking(), "parser: [THINK] opens the thinking");
+        parser.push(tk::kThinkEnd, ev);
+        expect(!parser.in_thinking(), "parser: [/THINK] closes it");
+        parser.push(tk::kThink, ev);
+        parser.push(tk::kToolCalls, ev);
+        expect(!parser.in_thinking(), "parser: [TOOL_CALLS] ends the thinking");
+    }
+    // a call cut by the token cap: tool_end incomplete, raw text, finish length
+    {
+        const Reply r = run(parser, ids("[TOOL_CALLS]write[ARGS]{\"path\": \"a\", \"text\": \"unfinished  "), true);
+        expect(r.calls.size() == 1 && !r.calls[0].complete && r.calls[0].args == "{\"path\": \"a\", \"text\": \"unfinished" &&
+                   r.calls[0].raw == "[TOOL_CALLS]write[ARGS]{\"path\": \"a\", \"text\": \"unfinished  " &&
+                   r.calls[0].streamed == r.calls[0].args && r.finish == "length" && parser.call_cut(),
+               "parser: a cut call (args '%s', raw '%s')", r.calls.empty() ? "" : r.calls[0].args.c_str(),
+               r.calls.empty() ? "" : r.calls[0].raw.c_str());
+        const Reply done = run(parser, ids("[TOOL_CALLS]write[ARGS]{\"a\": 1} and more"), true);
+        expect(done.calls.size() == 1 && done.calls[0].complete && done.finish == "length" && !parser.call_cut(),
+               "parser: a call whose value was complete is not cut by the cap");
+        const Reply stop = run(parser, ids("[TOOL_CALLS]write[ARGS]{\"a\": [1, 2</s>"));
+        expect(stop.calls.size() == 1 && stop.calls[0].complete && stop.calls[0].args == "{\"a\": [1, 2" &&
+                   stop.finish == "tool_calls",
+               "parser: an unfinished value at </s> is the stripped text");
+    }
+    // the arguments: scalars as raw_decode reads them, empty as {}, no JSON as text
+    {
+        const struct {
+            const char* reply;
+            const char* args;
+        } cases[] = {{"[TOOL_CALLS]f[ARGS]123abc</s>", "123"},
+                     {"[TOOL_CALLS]f[ARGS] -1.5e3x</s>", "-1.5e3"},
+                     {"[TOOL_CALLS]f[ARGS]0012</s>", "0"},
+                     {"[TOOL_CALLS]f[ARGS]tru</s>", "tru"},
+                     {"[TOOL_CALLS]f[ARGS]  \n </s>", "{}"},
+                     {"[TOOL_CALLS]f</s>", "{}"},
+                     {"[TOOL_CALLS]f[ARGS]\"s\\\"}\" tail</s>", "\"s\\\"}\""},
+                     {"[TOOL_CALLS]f[ARGS]{\"a\" 1} {\"b\": 2}</s>", "{\"a\" 1} {\"b\": 2}"},
+                     {"[TOOL_CALLS]f[ARGS][[1], {\"x\": \"]\"}]]]</s>", "[[1], {\"x\": \"]\"}]"},
+                     {"[TOOL_CALLS]f[ARGS]{\"a\": 1}[TOOL_CALLS]g[ARGS]{}</s>", "{\"a\": 1}"}};
+        for (const auto& c : cases) {
+            const Reply r = run(parser, ids(c.reply));
+            expect(!r.calls.empty() && r.calls[0].args == c.args && r.calls[0].streamed == c.args,
+                   "parser: %s gives arguments '%s', not '%s'", c.reply, c.args, r.calls.empty() ? "-" : r.calls[0].args.c_str());
+        }
+        const Reply two = run(parser, ids("[TOOL_CALLS]f[ARGS]{\"a\": 1}[TOOL_CALLS]g[ARGS]{}</s>"));
+        expect(two.calls.size() == 2 && two.calls[1].name == "g" && two.calls[1].args == "{}", "parser: two calls");
+    }
+    // white space: content held before a call and dropped; reasoning's trailing white space dropped; content's sent
+    {
+        Reply r = run(parser, ids("  \n[TOOL_CALLS]f[ARGS]{}</s>"));
+        expect(r.content.empty() && r.calls.size() == 1, "parser: white space before a call is no content");
+        r = run(parser, ids("Done.  \n</s>"));
+        expect(r.content == "Done.  \n", "parser: content keeps trailing white space without calls ('%s')", r.content.c_str());
+        r = run(parser, ids("[THINK] a \n[/THINK]\n\nB</s>"));
+        expect(r.reasoning == " a" && r.content == "\n\nB", "parser: reasoning '%s', content '%s'", r.reasoning.c_str(),
+               r.content.c_str());
+        r = run(parser, ids("x [ARGS] y</s>"));
+        expect(r.content == "x [ARGS] y", "parser: [ARGS] outside a call is text");
+        r = run(parser, ids("[TOOL_CALLS]f[ARGS]{\"a\": \"[THINK]\"[THINK]}</s>"));
+        expect(r.calls.size() == 1 && r.calls[0].args == "{\"a\": \"[THINK]\"[THINK]}",
+               "parser: markers inside arguments are text ('%s')", r.calls.empty() ? "" : r.calls[0].args.c_str());
+        r = run(parser, ids("[TOOL_CALLS]get_weather{\"city\": \"Nice\"} x</s>"));
+        expect(r.calls.size() == 1 && r.calls[0].name == "get_weather" && r.calls[0].args == "{\"city\": \"Nice\"}",
+               "parser: name{...} without [ARGS]");
+        // white space at the end of a piece is held until text follows: no streamed piece ends with it here
+        r = run(parser, ids("A  B   [THINK]t  [/THINK]C</s>"));
+        bool held = true;
+        for (const auto& [kind, piece] : r.pieces)
+            if ((kind == EventKind::content || kind == EventKind::reasoning) && piece.ends_with(' ')) held = false;
+        expect(held && r.content == "A  B   C" && r.reasoning == "t", "parser: held white space goes out before the next text");
+    }
+    // characters: a marker cuts one (U+FFFD); a dropped control token does not; ids out of range are dropped
+    {
+        const std::string euro = "\xE2\x82\xAC";
+        std::vector<TokenId> v = {1000 + 0xE2, 1000 + 0x82, tk::kThink, 1000 + 0xAC, tk::kEos};
+        Reply r = run(parser, v);
+        expect(r.content == "\xEF\xBF\xBD" && r.reasoning == "\xEF\xBF\xBD", "parser: a marker cuts a character");
+        v = {1000 + 0xE2, tk::kInst, 1000 + 0x82, 17, 999, 1000 + 0xAC, tk::kEos};
+        r = run(parser, v);
+        expect(r.content == euro, "parser: dropped control tokens do not cut a character ('%s')", r.content.c_str());
+        v = {1000 + 'a', 300000, -5, 1000 + 'b', tk::kEos};
+        r = run(parser, v);
+        expect(r.content == "ab", "parser: ids outside the vocabulary are dropped");
+        v = {tk::kToolCalls, 1000 + 'f', tk::kArgs, 1000 + '"', 1000 + 0xE2, 1000 + 0x82, tk::kToolCalls, 1000 + 'g',
+             tk::kEos};
+        r = run(parser, v);
+        expect(r.calls.size() == 2 && r.calls[0].args == "\"\xEF\xBF\xBD", "parser: a call ended inside a character");
+    }
+    // the forced opening: the server feeds [TOOL_CALLS]name[ARGS], the model goes on with the arguments
+    {
+        std::vector<TokenId> v;
+        Encoder::forced_opening_ids(tok, "get_weather", v);
+        const std::vector<TokenId> rest = ids("{\"city\": \"Rome\"}</s>");
+        v.insert(v.end(), rest.begin(), rest.end());
+        const Reply r = run(parser, v);
+        expect(r.calls.size() == 1 && r.calls[0].name == "get_weather" && r.calls[0].args == "{\"city\": \"Rome\"}",
+               "parser: a forced call");
+    }
+    // finish(): length, cancelled; reset() makes a used parser new
+    {
+        parser.reset(false, {});
+        for (TokenId id : ids("Hello")) parser.push(id, ev);
+        parser.finish(EndReason::cancelled, ev);
+        bool end = false;
+        for (const Event& e : ev) end |= e.kind == EventKind::end && e.reason == EndReason::cancelled;
+        expect(end && parser.ended() && parser.finish_reason() == "stop", "parser: a cancelled reply");
+        parser.finish(EndReason::length, ev);
+        expect(ev.empty() && parser.finish_reason() == "stop", "parser: finish after the end changes nothing");
+        const std::vector<TokenId> v = ids("[THINK]r[/THINK]a[TOOL_CALLS]f[ARGS]{\"x\": 1}</s>");
+        const Reply a = run(parser, v), b = run(parser, v);
+        expect(a.reasoning == b.reasoning && a.content == b.content && a.calls.size() == 1 && b.calls.size() == 1 &&
+                   a.calls[0].args == b.calls[0].args && a.pieces == b.pieces,
+               "parser: the same reply twice after reset");
+    }
+    std::printf("parser: %lld checks of event timing, held white space, cut calls, arguments, characters, the forced "
+                "opening and reset, %lld failed\n",
+                g_tally.checks - checks, g_tally.fails - before);
+}
+
+}  // namespace fp4::chat::test

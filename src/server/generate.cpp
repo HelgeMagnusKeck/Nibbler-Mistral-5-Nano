@@ -1,0 +1,1447 @@
+// generate.cpp - the generating routes (S14 2.4-2.10): POST /v1/chat/completions, /v1/completions, /v1/messages and
+// /v1/responses, and /v1/messages/count_tokens. Every check before the engine is asked (so every refusal is a plain
+// HTTP error), the Mistral 5 Nano prompt from fp4_chat (the other two families are first rewritten as chat requests,
+// dialects.h), the request handed to the engine, the ends of the thinking the model opens with [THINK] (answer room,
+// budget, loop, S14 2.8, docs/nano/11-chat.md 6.5) either by the engine (ThinkControl) or by further passes, and the
+// reply turned into each family's answer: one JSON body, or an event stream. Text only: src/chat refuses images and
+// video. The connection thread does all of this; the launch thread only fills the Job.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "src/chat/parser.h"
+#include "src/json/json.h"
+#include "src/server/api.h"
+#include "src/server/job.h"
+#include "src/server/util.h"
+#include "src/server/writers.h"
+#include "src/text/tokenizer.h"
+#include "src/text/utf8.h"
+
+namespace fp4::server {
+
+namespace {
+
+constexpr int32_t kEos = text::tekken::kEos;            // </s>: the only end token
+constexpr int32_t kThink = text::tekken::kThink;        // [THINK]: the model opens its thinking
+constexpr int32_t kThinkEnd = text::tekken::kThinkEnd;  // [/THINK]
+constexpr int kMaxStops = 4;
+constexpr int64_t kAnswerRoomMinCap = 32;
+constexpr int64_t kAnswerReserveMin = 512;
+// The wrap-up (S14 2.8), Basalt's sentence closed with [/THINK]: written when the thinking reaches its budget.
+constexpr std::string_view kWrapUp = "\n\nI have thought about this long enough; time to give my answer.[/THINK]";
+constexpr const char* kTextOnly = "this model is served for text only: images and videos are not supported yet";
+
+struct Fail {
+    int status = 400;
+    std::string type = "invalid_request_error";
+    std::string message;
+    std::string code;
+    std::string param;
+};
+
+std::string show(const json::Value& v) {
+    std::string s;
+    json::dump(v, s, {.ensure_ascii = false});
+    if (s.size() > 80) s = s.substr(0, 77) + "...";
+    return s;
+}
+
+struct Params {
+    bool stream = false, include_usage = false, return_progress = false, timings_per_token = false;
+    int64_t max_tokens = -1;   // -1: all the room the context leaves
+    Sampling sampling = kDefaultSampling;   // a field the request does not set keeps Mistral's recommendation
+    bool seeded = false;
+    bool logprobs = false;
+    int32_t top_logprobs = 0;
+    std::vector<std::string> stops;
+    int64_t budget = 0;            // the request's own thinking budget (> 0), 0 none
+    bool budget_explicit = false;  // a budget field was sent (a value <= 0 opts out of the answer room)
+    std::string cache_salt;        // the conversation cache shares cells only between requests with the same salt
+    bool cache_prompt = true;      // llama.cpp's cache_prompt: false reads the whole prompt cold and keeps nothing
+    std::string prediction;        // OpenAI's prediction content (empty: none or unreadable)
+};
+
+// OpenAI's predicted outputs: {"type": "content", "content": "<text>" | [{"type": "text", "text": "..."}, ...]}. Only
+// a speed hint (copy drafts), so a shape this does not know is ignored rather than refused; text parts are joined.
+std::string read_prediction(const json::Value& r) {
+    const json::Value* pr = r.find("prediction");
+    if (!pr || !pr->is_object()) return {};
+    if (const json::Value* t = pr->find("type"); t && !t->is_null() && !(t->is_string() && t->as_string() == "content")) return {};
+    const json::Value& c = (*pr)["content"];
+    if (c.is_string()) return std::string(c.as_string());
+    std::string s;
+    if (c.is_array())
+        for (const json::Value& part : c.items())
+            if (part.is_object() && part["text"].is_string() &&
+                (!part.find("type") || (part["type"].is_string() && part["type"].as_string() == "text")))
+                s += part["text"].as_string();
+    return s;
+}
+
+bool fail(Fail& f, std::string message, std::string param = {}) {
+    f.message = std::move(message);
+    f.param = std::move(param);
+    return false;
+}
+
+// The fields every generating route shares, checked in Basalt's spirit: a bad value is a 400 before anything runs.
+bool read_params(const json::Value& r, Params& p, Fail& f, Api api) {
+    if (const json::Value* n = r.find("n"); n && !n->is_null()) {
+        if (!n->is_int64() || n->as_int64() != 1) return fail(f, "n: only 1 choice per request, not " + show(*n));
+    }
+    p.stream = truthy_json(r["stream"]);
+    if (const json::Value* so = r.find("stream_options"); so && !so->is_null()) {
+        if (!so->is_object()) return fail(f, "stream_options: expected an object, not " + show(*so));
+        const json::Value& iu = (*so)["include_usage"];
+        if (!iu.is_null() && !iu.is_bool()) return fail(f, "stream_options.include_usage: expected a boolean");
+        p.include_usage = iu.as_bool();
+    }
+    if (const json::Value* rp = r.find("return_progress"); rp && !rp->is_null()) {
+        if (!rp->is_bool()) return fail(f, "return_progress: expected a boolean, not " + show(*rp));
+        p.return_progress = rp->as_bool();
+    }
+    p.timings_per_token = truthy_json(r["timings_per_token"]);
+    for (std::string_view key : {std::string_view("max_completion_tokens"), std::string_view("max_tokens")}) {
+        const json::Value* v = r.find(key);
+        if (!v || v->is_null()) continue;
+        const std::string_view shown = api == Api::responses ? std::string_view("max_output_tokens") : key;
+        if (!v->is_integer()) return fail(f, std::string(shown) + ": expected a whole number, not " + show(*v), std::string(shown));
+        const int64_t n = v->is_int64() ? v->as_int64() : (v->integer_text().starts_with('-') ? INT64_MIN : INT64_MAX);
+        if (n < -1) return fail(f, std::string(shown) + ": expected a whole number >= -1, not " + show(*v), std::string(shown));
+        if (n != 0) {
+            p.max_tokens = n;
+            break;
+        }
+    }
+    struct Rule {
+        std::string_view key, expected;
+        int kind;   // 0 number >= 0, 1 (0,1], 2 [0,1], 3 whole >= -1, 4 any number, 5 number > 0
+    };
+    static constexpr Rule kRules[] = {
+        {"temperature", "a number >= 0 (0 = greedy)", 0},
+        {"top_p", "0 < top_p <= 1", 1},
+        {"min_p", "0 <= min_p <= 1", 2},
+        {"top_k", "an integer >= 0 (0 or -1 = off: every token)", 3},
+        {"presence_penalty", "a number", 4},
+        {"frequency_penalty", "a number", 4},
+        {"repetition_penalty", "a number > 0 (1 = off)", 5},
+    };
+    for (const Rule& rule : kRules) {
+        const json::Value* v = r.find(rule.key);
+        if (!v || v->is_null()) continue;
+        const double x = v->as_double();
+        bool ok = v->is_number();
+        if (ok) {
+            switch (rule.kind) {
+                case 0: ok = x >= 0; break;
+                case 1: ok = x > 0 && x <= 1; break;
+                case 2: ok = x >= 0 && x <= 1; break;
+                case 3: ok = v->is_int64() && v->as_int64() >= -1; break;
+                case 5: ok = x > 0; break;
+                default: break;
+            }
+        }
+        if (!ok)
+            return fail(f, std::string(rule.key) + ": expected " + std::string(rule.expected) + ", not " + show(*v),
+                        std::string(rule.key));
+        if (rule.key == "temperature") p.sampling.temperature = static_cast<float>(x);
+        if (rule.key == "top_p") p.sampling.top_p = static_cast<float>(x);
+        if (rule.key == "min_p") p.sampling.min_p = static_cast<float>(x);
+        if (rule.key == "top_k") p.sampling.top_k = static_cast<int32_t>(std::max<int64_t>(0, v->as_int64()));
+        if (rule.key == "presence_penalty") p.sampling.pen.presence = static_cast<float>(x);
+        if (rule.key == "frequency_penalty") p.sampling.pen.frequency = static_cast<float>(x);
+        if (rule.key == "repetition_penalty") p.sampling.pen.repetition = static_cast<float>(x);
+    }
+    if (const json::Value* s = r.find("seed"); s && !s->is_null()) {
+        if (s->is_int64()) {
+            p.sampling.seed = static_cast<uint64_t>(s->as_int64());
+        } else if (s->is_integer() && !s->integer_text().starts_with('-') && s->integer_text().size() <= 20) {
+            const std::string digits(s->integer_text());
+            p.sampling.seed = std::strtoull(digits.c_str(), nullptr, 10);
+            if (digits.size() == 20 && digits > "18446744073709551615") return fail(f, "seed: expected an integer, not " + show(*s), "seed");
+        } else {
+            return fail(f, "seed: expected an integer, not " + show(*s), "seed");
+        }
+        p.seeded = true;
+    }
+    if (const json::Value* lp = r.find("logprobs"); lp && !lp->is_null()) {
+        if (!lp->is_bool()) return fail(f, "logprobs: expected a boolean, not " + show(*lp));
+        p.logprobs = lp->as_bool();
+    }
+    if (const json::Value* t = r.find("top_logprobs"); t && !t->is_null()) {
+        if (!t->is_int64() || t->as_int64() < 0 || t->as_int64() > kMaxTopLogprobs)
+            return fail(f, "top_logprobs: expected an integer 0..20, not " + show(*t));
+        p.top_logprobs = static_cast<int32_t>(t->as_int64());
+    }
+    if (const json::Value* st = r.find("stop"); st && !st->is_null()) {
+        if (st->is_string()) {
+            if (!st->as_string().empty()) p.stops.emplace_back(st->as_string());
+        } else if (st->is_array()) {
+            if (st->size() > kMaxStops) return fail(f, "stop takes at most 4 strings", "stop");
+            for (const json::Value& x : st->items()) {
+                if (!x.is_string()) return fail(f, "stop must be a string or a list of strings", "stop");
+                if (!x.as_string().empty()) p.stops.emplace_back(x.as_string());
+            }
+        } else {
+            return fail(f, "stop must be a string or a list of strings", "stop");
+        }
+    } else if (const json::Value* ss = r.find("stop_sequences"); ss && !ss->is_null()) {   // Anthropic, no limit
+        for (const json::Value& x : ss->items())
+            if (!x.as_string().empty()) p.stops.emplace_back(x.as_string());
+    }
+    if (const json::Value* lb = r.find("logit_bias"); lb && !lb->is_null() && truthy_json(*lb))
+        return fail(f, "logit_bias: not supported by this server");
+    // response_format: src/chat writes json_object and json_schema into the prompt's settings (a request to the model;
+    // no grammar enforces it) and refuses what it cannot read.
+    // The thinking budget (S14 2.8): the first of these fields that is set; a whole number, <= 0 means none.
+    const json::Value* b = nullptr;
+    for (std::string_view key : {"reasoning_budget_tokens", "thinking_budget_tokens", "reasoning_budget"})
+        if (const json::Value* v = r.find(key); v && !v->is_null()) {
+            b = v;
+            break;
+        }
+    if (!b)
+        if (const json::Value* v = r["thinking"].find("budget_tokens"); v && !v->is_null()) b = v;
+    if (b) {
+        p.budget_explicit = true;
+        const double x = b->as_double();
+        if (!b->is_number() || (b->is_real() && x != std::floor(x)) || (!b->is_int64() && !b->is_real()))
+            return fail(f, "reasoning_budget_tokens: expected a whole number (0 = none), not " + show(*b),
+                        "reasoning_budget_tokens");
+        p.budget = x > 0 ? static_cast<int64_t>(x) : 0;
+    }
+    // vLLM's cache_salt: requests with different salts never share cached prompt cells (cold reads for benchmarks,
+    // users kept apart). An empty string is no salt.
+    if (const json::Value* cs = r.find("cache_salt"); cs && !cs->is_null()) {
+        if (!cs->is_string()) return fail(f, "cache_salt: expected a string, not " + show(*cs), "cache_salt");
+        p.cache_salt = cs->as_string();
+    }
+    // llama.cpp's cache_prompt: false reads the prompt cold (no match in the conversation cache) and leaves nothing in
+    // the caches, so a benchmark's reads cannot push real conversations out. Missing or null: true.
+    if (const json::Value* cp = r.find("cache_prompt"); cp && !cp->is_null()) {
+        if (!cp->is_bool()) return fail(f, "cache_prompt: expected a boolean, not " + show(*cp), "cache_prompt");
+        p.cache_prompt = cp->as_bool();
+    }
+    p.prediction = read_prediction(r);
+    return true;
+}
+
+// Cuts the answer text at the first stop string, holding back only a tail that could still start one.
+class StopMatcher {
+public:
+    explicit StopMatcher(const std::vector<std::string>& stops) : stops_(stops) {}
+    bool active() const { return !stops_.empty(); }
+    bool hit() const { return hit_ != nullptr; }
+    std::string_view which() const { return hit_ ? std::string_view(*hit_) : std::string_view(); }
+
+    std::string push(std::string_view text) {
+        if (stops_.empty()) return std::string(text);
+        if (hit_) return {};
+        held_ += text;
+        size_t first = std::string::npos;
+        for (const std::string& s : stops_) {
+            const size_t at = held_.find(s);
+            if (at < first) {
+                first = at;
+                hit_ = &s;
+            }
+        }
+        if (first != std::string::npos) {
+            std::string out = held_.substr(0, first);
+            held_.clear();
+            return out;
+        }
+        size_t keep = 0;
+        for (const std::string& s : stops_) {
+            for (size_t k = std::min(s.size() - 1, held_.size()); k > keep; --k) {
+                if (held_.compare(held_.size() - k, k, s, 0, k) == 0) {
+                    keep = k;
+                    break;
+                }
+            }
+        }
+        std::string out = held_.substr(0, held_.size() - keep);
+        held_.erase(0, held_.size() - keep);
+        return out;
+    }
+
+    std::string flush() {
+        std::string out;
+        out.swap(held_);
+        return out;
+    }
+
+private:
+    const std::vector<std::string>& stops_;
+    std::string held_;
+    const std::string* hit_ = nullptr;
+};
+
+// The tools as the monitor shows them: name, description and parameters, shortened (Basalt's form).
+std::string monitor_tools(std::span<const chat::ToolSpec> tools) {
+    std::string s;
+    JsonOut j(s);
+    j.arr();
+    size_t n = 0;
+    for (const chat::ToolSpec& t : tools) {
+        if (++n > kMonitorTools) break;
+        std::string desc(t.function["description"].as_string());
+        cut_chars(desc, 500);
+        j.obj().kv("name", t.name).kv("description", desc).key("params").arr();
+        const json::Value& params = t.function["parameters"];
+        const json::Value& req = params["required"];
+        for (const json::Member& m : params["properties"].members()) {
+            bool required = false;
+            for (const json::Value& x : req.items()) required = required || x.as_string() == m.key;
+            std::string pd(m.value["description"].as_string());
+            cut_chars(pd, 200);
+            j.obj().kv("name", m.key);
+            if (m.value["type"].is_string())
+                j.kv("type", m.value["type"].as_string());
+            else
+                j.kv_null("type");
+            j.kv_bool("required", required).kv("description", pd).end_obj();
+        }
+        j.end_arr().end_obj();
+    }
+    j.end_arr();
+    return s;
+}
+
+enum class Cat : uint8_t { content, reasoning, call };
+
+// How the thinking of a request ends besides the model's own [/THINK] (S14 2.8), worked out before the first pass.
+// The model opens the thinking itself with [THINK] (or not), so all of this counts from there (11-chat.md 6.5).
+struct ThinkPlan {
+    bool active = false;             // a chat request the model may think in (every one but a forced call)
+    int64_t budget = 0;              // > 0: thinking tokens before the wrap-up
+    std::vector<int32_t> wrap;       // the wrap-up, or a bare [/THINK] when the cap has no room for it
+    std::vector<int32_t> close;      // a bare [/THINK]
+    int32_t loop_tokens = 0;
+};
+
+// What the first submit needs and the later passes reuse.
+struct PassBase {
+    std::vector<int32_t> ids;                  // the prompt (a forced call's opening included)
+    std::vector<chat::Segment> segments;
+    Sampling sampling;
+    int32_t top_logprobs = -1;
+    std::string cache_salt;                    // Params::cache_salt, for every pass
+    bool cache_prompt = true;                  // Params::cache_prompt, for every pass
+    std::vector<int32_t> prediction;           // Params::prediction tokenized, for every pass (empty: none)
+};
+
+// One request from its submission to its last byte.
+class Generation {
+public:
+    Generation(ApiServer::Impl& s, net::Response& res, MonitorRecord& rec, const Params& p, Api api, std::string id,
+               std::string_view model, std::string_view asked, std::string_view path, PassBase base, int64_t cap,
+               ThinkPlan think, bool forced, std::unique_ptr<Writer> writer)
+        : s_(s), res_(res), rec_(rec), p_(p), api_(api), chat_(api != Api::completions), id_(std::move(id)),
+          asked_(asked), path_(path), base_(std::move(base)), prompt_tokens_(base_.ids.size()), cap_(cap),
+          think_(std::move(think)), forced_(forced), engine_ctl_(s.engine.think_control()), writer_(std::move(writer)),
+          stops_(p.stops), parser_(s.tok), utf_(s.tok) {
+        created_ = static_cast<int64_t>(unix_now());
+        JsonOut j(head_);
+        head_ = "data: ";
+        j.obj().kv("id", id_).kv("object", api == Api::chat ? "chat.completion.chunk" : "text_completion.chunk");
+        j.kv_int("created", created_).kv("model", model).key("choices");
+        head_ += '[';
+        model_ = model;
+    }
+
+    // `opening`: a forced call's opening at the end of the prompt. The parser must read it as if the model wrote it;
+    // run() feeds it once the stream has begun, since [ARGS] starts the call (its first chunk goes to the client).
+    void start_parser(std::span<const chat::ToolSpec> tools, std::span<const int32_t> opening) {
+        parser_.reset(false, tools);
+        opening_.assign(opening.begin(), opening.end());
+    }
+
+    // The first pass: what the engine is asked first (the caller refuses the request if the engine does not take it).
+    RequestSpec first_spec() {
+        RequestSpec spec;
+        spec.ids = base_.ids;
+        spec.segments = base_.segments;
+        spec.sampling = base_.sampling;
+        spec.max_tokens = static_cast<int32_t>(cap_);
+        spec.top_logprobs = base_.top_logprobs;
+        spec.cache_salt = base_.cache_salt;
+        spec.cache_prompt = base_.cache_prompt;
+        spec.prediction = base_.prediction;
+        if (engine_ctl_ && think_.active) {
+            spec.think.thinking = true;
+            spec.think.budget = static_cast<int32_t>(think_.budget);
+            spec.think.wrap = think_.wrap;
+            spec.think.close = think_.close;
+            spec.think.loop_tokens = think_.loop_tokens;
+        }
+        return spec;
+    }
+
+    // Runs until the engine is done with the request (all passes). Returns after the answer has been sent.
+    void run(std::unique_ptr<Job> job, SlotId sid) {
+        started_ = unix_now();
+        enlist(sid);
+        {
+            std::lock_guard lock(rec_.mu);
+            rec_.prompt_tokens = static_cast<int32_t>(prompt_tokens_);
+        }
+        if (p_.stream) {
+            res_.header("Cache-Control", "no-cache");
+            res_.header("X-Accel-Buffering", "no");
+            res_.header("X-Request-Id", writer_ ? writer_->id() : std::string_view(id_));
+            if (!res_.begin(200, "text/event-stream")) gone_ = true;
+            out_.clear();
+            if (writer_) {
+                writer_->begin(out_);
+            } else if (chat_) {
+                chunk_begin();
+                out_ += "{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": \"\"}, \"finish_reason\": null}";
+                out_ += "]}\n\n";
+            }
+            flush_out();
+        }
+        if (!opening_.empty()) {
+            std::vector<chat::Event> events;
+            out_.clear();
+            for (int32_t id : opening_) {
+                parser_.push(id, events);
+                for (const chat::Event& e : events) on_event(e);
+            }
+            flush_out();
+        }
+        last_write_ = mono_ms();
+        for (;;) {
+            const bool more = run_pass(*job, sid);
+            delist(sid);
+            if (!more) return;
+            // The next pass: the prompt, everything kept so far, and what the server wrote itself.
+            std::vector<int32_t> ids = base_.ids;
+            ids.insert(ids.end(), kept_.begin(), kept_.end());
+            std::vector<chat::Segment> segments = base_.segments;
+            if (!segments.empty()) {   // the kept ids as one segment, so the segments still cover the prompt
+                chat::Segment tail;
+                tail.token_begin = static_cast<uint32_t>(base_.ids.size());
+                tail.token_end = static_cast<uint32_t>(ids.size());
+                tail.text_begin = tail.text_end = segments.back().text_end;
+                segments.push_back(tail);
+            }
+            RequestSpec spec;
+            spec.ids = ids;
+            spec.segments = segments;
+            spec.sampling = base_.sampling;
+            spec.max_tokens = static_cast<int32_t>(cap_ - generated_);
+            spec.top_logprobs = base_.top_logprobs;
+            spec.cache_salt = base_.cache_salt;
+            spec.cache_prompt = base_.cache_prompt;
+            spec.prediction = base_.prediction;
+            ++passes_;
+            job = std::make_unique<Job>();
+            Result<SlotId> next = s_.engine.submit(spec, job.get());
+            if (!next) {
+                Finish f = total_;
+                f.reason = FinishReason::error;
+                f.error = "the engine did not take the request's next pass";
+                out_.clear();
+                finish(f);
+                return;
+            }
+            sid = *next;
+            enlist(sid);
+        }
+    }
+
+private:
+    struct Pending {
+        int32_t id;
+        TokenInfo info;
+    };
+    struct Call {
+        std::string id, name, args;
+        bool complete = false, ended = false;
+    };
+
+    void enlist(SlotId sid) {
+        std::lock_guard lock(s_.active_mu);
+        s_.active[sid] = ActiveRequest{started_, std::string(path_), std::string(asked_), static_cast<int32_t>(cap_),
+                                       api_ == Api::messages ? "anthropic" : api_ == Api::responses ? "responses" : "openai"};
+    }
+    void delist(SlotId sid) {
+        std::lock_guard lock(s_.active_mu);
+        s_.active.erase(sid);
+    }
+
+    // One engine pass. True when another pass follows (the server ended the thinking and wrote ids itself).
+    bool run_pass(Job& job, SlotId sid) {
+        Job::Batch b;
+        bool cancel_sent = false;
+        std::vector<chat::Event> events;
+        for (;;) {
+            job.wait_take(b, 10);
+            if (slot_of_ != sid && (b.has_progress || !b.ids.empty())) note_slot(sid);
+            if (!gone_ && res_.cancelled()) gone_ = true;
+            if ((gone_ || stops_.hit() || cut_) && !cancel_sent) {
+                s_.engine.cancel(sid);
+                cancel_sent = true;
+            }
+            out_.clear();
+            if (b.has_progress) on_progress(b.progress);
+            if (!b.ids.empty()) {
+                if (first_token_s_ < 0) {
+                    first_token_s_ = unix_now() - rec_.started_at;
+                    first_token_ms_ = mono_ms();
+                    std::lock_guard lock(rec_.mu);
+                    rec_.first_token_s = first_token_s_;
+                    rec_.state = "generating";
+                }
+                if (p_.return_progress && progress_sent_ && last_progress_.processed < last_progress_.total) {
+                    last_progress_.processed = last_progress_.total;   // the read is over: the last one says so
+                    progress_chunk(last_progress_);
+                }
+                for (size_t i = 0; i < b.ids.size(); ++i) {
+                    if (ended_ || cut_) break;
+                    const int32_t id = b.ids[i];
+                    if (!chat_) {
+                        ++generated_;
+                        if (!stops_.hit()) raw_token(id);
+                        continue;
+                    }
+                    const bool in_think = parser_.in_thinking();
+                    if (!engine_ctl_ && think_.active && in_think && id == kEos) {
+                        // The turn ended inside the thinking: close it and let the model answer (not counted).
+                        decide(think_.close);
+                        break;
+                    }
+                    ++generated_;
+                    kept_.push_back(id);
+                    if (stops_.hit()) continue;
+                    if (p_.logprobs && i < b.info.size() && id != kThink && id != kThinkEnd && id != kEos)
+                        pending_.push_back({id, b.info[i]});
+                    ended_ = parser_.push(id, events);
+                    if (in_think || parser_.in_thinking()) ++reasoning_tokens_;   // [THINK] .. [/THINK], both counted
+                    for (const chat::Event& e : events) on_event(e);
+                    if (forced_done_) {
+                        cut_ = true;   // no second call after a forced one (Basalt's rule)
+                        break;
+                    }
+                    if (!engine_ctl_ && think_.active) watch_thinking(id, in_think);
+                }
+            }
+            if (b.done) {
+                accumulate(b.finish);
+                if (!inject_.empty() && !gone_ && !stops_.hit() && b.finish.reason != FinishReason::error) {
+                    write_own();
+                    if (generated_ < cap_ && !ended_) {
+                        flush_out();
+                        return true;
+                    }
+                    Finish f = total_;
+                    f.reason = FinishReason::length;
+                    finish(f);
+                    return false;
+                }
+                finish(total_);
+                return false;
+            }
+            if (!b.ids.empty()) live_timings();
+            if (p_.stream && !gone_ && out_.empty() && mono_ms() - last_write_ >= s_.cfg.keepalive_ms) {
+                if (writer_) writer_->keepalive(out_);
+                else out_ = ": keep-alive\n\n";
+            }
+            flush_out();
+        }
+    }
+
+    // The slot this pass runs in, for the agents view: looked up in the engine's snapshot once per pass, at its first
+    // progress or tokens (a snapshot that does not show the row yet is asked again at the next batch).
+    void note_slot(SlotId sid) {
+        const StatusSnapshot st = s_.engine.status();
+        for (int32_t r = 0; r < st.total_slots && r < kMaxSlots; ++r) {
+            if (st.slots[r].request != sid) continue;
+            slot_of_ = sid;
+            std::lock_guard lock(rec_.mu);
+            rec_.slot = r;
+            return;
+        }
+    }
+
+    // The server ends the thinking with `ids`: the rest of this pass is dropped.
+    void decide(const std::vector<int32_t>& ids) {
+        inject_ = ids;
+        cut_ = true;
+    }
+
+    // After a token, without the engine's ThinkControl (engine_api.h): the budget and a loop of one token count the
+    // tokens inside the thinking, from the model's [THINK] to its [/THINK] (or [TOOL_CALLS]), the markers not counted.
+    // Thinking opened again after the wrap-up is closed at once.
+    void watch_thinking(int32_t id, bool was_in) {
+        if (!parser_.in_thinking()) return;   // outside, or the thinking just ended
+        if (budget_spent_) {
+            decide(think_.close);
+            return;
+        }
+        if (!was_in) return;   // the [THINK] itself
+        ++thought_;
+        run_n_ = id == run_id_ ? run_n_ + 1 : 1;
+        run_id_ = id;
+        if (think_.budget > 0 && thought_ >= think_.budget) {
+            budget_spent_ = true;
+            decide(think_.wrap);
+        } else if (think_.loop_tokens > 0 && run_n_ >= think_.loop_tokens) {
+            decide(think_.close);
+        }
+    }
+
+    // The ids the server decided on go to the client and into the next pass's prompt as if the model wrote them.
+    void write_own() {
+        std::vector<chat::Event> events;
+        for (int32_t id : inject_) {
+            if (generated_ >= cap_ || ended_) break;
+            ++generated_;
+            kept_.push_back(id);
+            const bool was_in = parser_.in_thinking();
+            ended_ = parser_.push(id, events);
+            if (was_in || parser_.in_thinking()) ++reasoning_tokens_;
+            for (const chat::Event& e : events) on_event(e);
+        }
+        inject_.clear();
+        cut_ = false;
+    }
+
+    // The clocks of all passes: the first pass's prompt read; decoding and the later passes' reads as decode time.
+    void accumulate(const Finish& f) {
+        if (passes_ == 1) {
+            total_ = f;
+            return;
+        }
+        total_.reason = f.reason;
+        total_.slot = f.slot;
+        total_.error = f.error;
+        total_.predicted_ms += f.prompt_ms + f.predicted_ms;
+        total_.decoded_n += f.decoded_n;
+        total_.predicted_n += f.predicted_n;
+        total_.draft_n += f.draft_n;
+        total_.draft_accepted += f.draft_accepted;
+        total_.prediction_accepted += f.prediction_accepted;
+        total_.clocks = total_.clocks && f.clocks;
+    }
+
+    void chunk_begin() { out_ += head_; }
+    void chunk_end() {
+        out_ += ']';
+        if (p_.timings_per_token && generated_ > 0) out_ += ", \"timings\": " + running_timings();
+        out_ += "}\n\n";
+    }
+
+    void flush_out() {
+        if (out_.empty() || !p_.stream || gone_) {
+            out_.clear();
+            return;
+        }
+        if (!res_.write(out_)) gone_ = true;
+        last_write_ = mono_ms();
+        out_.clear();
+    }
+
+    void on_progress(const Progress& pr) {
+        {
+            std::lock_guard lock(rec_.mu);
+            if (rec_.state == "queued") rec_.state = "generating";
+        }
+        if (passes_ > 1) return;   // a later pass re-reads the kept conversation: not the client's prompt
+        read_ = pr;
+        if (!p_.return_progress || !p_.stream || writer_) return;
+        last_progress_ = pr;
+        progress_chunk(pr);
+    }
+
+    void progress_chunk(const Progress& pr) {
+        progress_sent_ = true;
+        chunk_begin();
+        out_ += "{\"index\": 0, \"delta\": {\"role\": \"assistant\", \"content\": null}, \"finish_reason\": null}], ";
+        JsonOut j(out_);
+        out_ += "\"prompt_progress\": ";
+        j.obj().kv_int("total", pr.total).kv_int("cache", pr.cached).kv_int("processed", pr.processed);
+        j.kv_int("time_ms", static_cast<int64_t>(pr.ms)).end_obj();
+        out_ += "}\n\n";
+    }
+
+    // timings while the request runs (timings_per_token, and the monitor record): the engine's read of the prompt,
+    // and the writing on the server's clock from the first token on.
+    std::string running_timings() const {
+        std::string s;
+        JsonOut j(s);
+        const int64_t prompt_n = std::max<int64_t>(0, static_cast<int64_t>(prompt_tokens_) - read_.cached);
+        const double pms = read_.ms;
+        const double dms = first_token_ms_ > 0 ? mono_ms() - first_token_ms_ : 0.0;
+        auto per_token = [](double ms, int64_t n) { return n > 0 ? round_to(ms / static_cast<double>(n), 3) : 0.0; };
+        auto per_second = [](double ms, int64_t n) { return ms > 0 ? round_to(static_cast<double>(n) * 1000.0 / ms, 1) : 0.0; };
+        j.obj().kv_int("cache_n", read_.cached).kv_int("prompt_n", prompt_n).kv_num("prompt_ms", round_to(pms, 1));
+        j.kv_num("prompt_per_token_ms", per_token(pms, prompt_n)).kv_num("prompt_per_second", per_second(pms, prompt_n));
+        j.kv_int("predicted_n", generated_).kv_num("predicted_ms", round_to(dms, 1));
+        j.kv_num("predicted_per_token_ms", per_token(dms, generated_)).kv_num("predicted_per_second", per_second(dms, generated_));
+        j.end_obj();
+        return s;
+    }
+
+    void live_timings() {
+        const std::string t = running_timings();
+        std::lock_guard lock(rec_.mu);
+        if (rec_.finished_at < 0) rec_.timings = t;
+        rec_.output_tokens = static_cast<int32_t>(generated_);
+    }
+
+    // ---- logprobs ----------------------------------------------------------------------------------------------
+
+    void lp_entry(std::string& s, int32_t id, float lp) const {
+        const std::string_view bytes = s_.tok.token_bytes(id);
+        std::string text;
+        text::utf8_sanitize(bytes, text);
+        JsonOut j(s);
+        j.obj().kv("token", text).kv_num("logprob", round_to(lp, 6)).key("bytes").arr();
+        for (unsigned char c : bytes) j.integer(c);
+        j.end_arr();
+    }
+
+    std::string entries(const std::vector<Pending>& list) const {
+        std::string s = "[";
+        for (size_t k = 0; k < list.size(); ++k) {
+            if (k) s += ", ";
+            const Pending& e = list[k];
+            lp_entry(s, e.id, e.info.logprob);
+            s += ", \"top_logprobs\": [";
+            for (int t = 0; t < e.info.n_top; ++t) {
+                if (t) s += ", ";
+                lp_entry(s, e.info.top_ids[static_cast<size_t>(t)], e.info.top_logprobs[static_cast<size_t>(t)]);
+                s += '}';
+            }
+            s += "]}";
+        }
+        s += ']';
+        return s;
+    }
+
+    // Gives the entries that wait to the piece of text that now goes out (Basalt attaches them the same way).
+    std::string take_logprobs(Cat cat, uint32_t call) {
+        if (!p_.logprobs) return {};
+        last_cat_ = cat;
+        last_call_ = call;
+        if (pending_.empty()) return {};
+        const std::string list = entries(pending_);
+        pending_.clear();
+        if (!p_.stream) {
+            std::string& into = cat == Cat::content ? lp_content_ : cat == Cat::reasoning ? lp_reasoning_ : lp_call(call);
+            if (into.empty())
+                into = list;
+            else
+                into.insert(into.size() - 1, ", " + list.substr(1, list.size() - 2));
+            return {};
+        }
+        std::string s = ", \"logprobs\": {\"content\": ";
+        if (cat == Cat::content) {
+            s += list;
+        } else if (cat == Cat::reasoning) {
+            s += "[], \"reasoning_content\": " + list;
+        } else {
+            s += "[], \"tool_calls\": [{\"index\": " + std::to_string(call) + ", \"content\": " + list + "}]";
+        }
+        s += '}';
+        return s;
+    }
+
+    std::string& lp_call(uint32_t call) {
+        if (lp_calls_.size() <= call) lp_calls_.resize(call + 1);
+        return lp_calls_[call];
+    }
+
+    // ---- events ----------------------------------------------------------------------------------------------
+
+    void emit_text(Cat cat, std::string_view text) {
+        if (text.empty()) return;
+        {
+            std::lock_guard lock(rec_.mu);
+            (cat == Cat::reasoning ? rec_.reasoning : rec_.output).add(text, kMonitorChars);
+        }
+        if (writer_) {
+            writer_->text(out_, cat == Cat::reasoning, text);
+            return;
+        }
+        const std::string lp = take_logprobs(cat, 0);
+        if (!p_.stream) {
+            (cat == Cat::reasoning ? reasoning_ : content_) += text;
+            return;
+        }
+        chunk_begin();
+        if (chat_) {
+            out_ += cat == Cat::reasoning ? "{\"index\": 0, \"delta\": {\"reasoning_content\": \""
+                                          : "{\"index\": 0, \"delta\": {\"content\": \"";
+            append_escaped(out_, text);
+            out_ += "\"}, \"finish_reason\": null";
+            out_ += lp;
+            out_ += '}';
+        } else {
+            out_ += "{\"index\": 0, \"text\": \"";
+            append_escaped(out_, text);
+            out_ += "\", \"finish_reason\": null}";
+        }
+        chunk_end();
+    }
+
+    void flush_stops() {
+        if (stops_.active()) emit_text(Cat::content, stops_.flush());
+    }
+
+    void on_event(const chat::Event& e) {
+        if (stops_.hit()) return;
+        switch (e.kind) {
+            case chat::EventKind::reasoning:
+                flush_stops();
+                emit_text(Cat::reasoning, e.text);
+                break;
+            case chat::EventKind::content: {
+                const std::string text = stops_.push(e.text);
+                emit_text(Cat::content, text);
+                break;
+            }
+            case chat::EventKind::tool_start: {
+                flush_stops();
+                if (calls_.size() <= e.call) calls_.resize(e.call + 1);
+                Call& c = calls_[e.call];
+                c.id = random_alnum(9);
+                c.name = e.text;
+                {
+                    std::lock_guard lock(rec_.mu);
+                    if (rec_.calls.size() < kMonitorCalls)
+                        rec_.calls.push_back({c.id, c.name, {}});
+                    else
+                        rec_.calls_cut = true;
+                }
+                if (writer_) {
+                    writer_->call_start(out_, e.call, c.id, c.name);
+                    break;
+                }
+                const std::string lp = take_logprobs(Cat::call, e.call);
+                if (!p_.stream) break;
+                chunk_begin();
+                JsonOut j(out_);
+                out_ += "{\"index\": 0, \"delta\": {\"tool_calls\": [";
+                j.obj().kv_int("index", e.call).kv("id", c.id).kv("type", "function").key("function").obj();
+                j.kv("name", c.name).kv("arguments", "").end_obj().end_obj();
+                out_ += "]}, \"finish_reason\": null" + lp + "}";
+                chunk_end();
+                break;
+            }
+            case chat::EventKind::tool_args: {
+                if (calls_.size() <= e.call) break;
+                calls_[e.call].args += e.text;
+                {
+                    std::lock_guard lock(rec_.mu);
+                    if (e.call < rec_.calls.size()) rec_.calls[e.call].arguments.add(e.text, kMonitorChars);
+                }
+                if (writer_) {
+                    writer_->call_args(out_, e.call, e.text);
+                    break;
+                }
+                const std::string lp = take_logprobs(Cat::call, e.call);
+                if (!p_.stream) break;
+                chunk_begin();
+                out_ += "{\"index\": 0, \"delta\": {\"tool_calls\": [{\"index\": " + std::to_string(e.call) +
+                        ", \"function\": {\"arguments\": \"";
+                append_escaped(out_, e.text);
+                out_ += "\"}}]}, \"finish_reason\": null" + lp + "}";
+                chunk_end();
+                break;
+            }
+            case chat::EventKind::tool_end:
+                if (calls_.size() <= e.call) break;
+                calls_[e.call].ended = true;
+                calls_[e.call].complete = e.complete;
+                calls_[e.call].args = e.text;   // the spaced json.dumps form, for the answer without streaming
+                if (writer_) writer_->call_end(out_, e.call, e.complete);
+                if (forced_ && e.complete) forced_done_ = true;
+                break;
+            case chat::EventKind::end:
+                flush_stops();
+                break;
+        }
+    }
+
+    void raw_token(int32_t id) {
+        if (id == kEos) {
+            raw_end_token_ = true;
+            ended_ = true;
+            return;
+        }
+        piece_.clear();
+        utf_.push(id, piece_);
+        const std::string text = stops_.push(piece_);
+        emit_text(Cat::content, text);
+    }
+
+    // ---- the end ---------------------------------------------------------------------------------------------
+
+    std::string usage_json(const Finish& f, int64_t completion) const {
+        std::string s;
+        JsonOut j(s);
+        const auto pt = static_cast<int64_t>(prompt_tokens_);
+        j.obj().kv_int("prompt_tokens", pt).kv_int("completion_tokens", completion).kv_int("total_tokens", pt + completion);
+        if (chat_) j.key("prompt_tokens_details").obj().kv_int("cached_tokens", f.cached_tokens).end_obj();
+        if (!base_.prediction.empty()) {   // OpenAI's counts for predicted outputs: drafts copied from it and kept
+            const auto n = static_cast<int64_t>(base_.prediction.size());
+            const int64_t kept = std::clamp<int64_t>(f.prediction_accepted, 0, n);
+            j.key("completion_tokens_details").obj().kv_int("accepted_prediction_tokens", kept);
+            j.kv_int("rejected_prediction_tokens", n - kept).end_obj();
+        }
+        j.end_obj();
+        return s;
+    }
+
+    std::string timings_json(const Finish& f) const {
+        std::string s;
+        JsonOut j(s);
+        const int64_t prompt_n = std::max<int64_t>(0, static_cast<int64_t>(prompt_tokens_) - f.cached_tokens);
+        auto per_token = [](double ms, int64_t n) { return n > 0 ? round_to(ms / static_cast<double>(n), 3) : 0.0; };
+        auto per_second = [](double ms, int64_t n) { return ms > 0 ? round_to(static_cast<double>(n) * 1000.0 / ms, 1) : 0.0; };
+        j.obj().kv_int("cache_n", f.cached_tokens).kv_int("prompt_n", prompt_n);
+        j.kv_num("prompt_ms", round_to(f.prompt_ms, 1)).kv_num("prompt_per_token_ms", per_token(f.prompt_ms, prompt_n));
+        j.kv_num("prompt_per_second", per_second(f.prompt_ms, prompt_n));
+        j.kv_int("predicted_n", generated_).kv_num("predicted_ms", round_to(f.predicted_ms, 1));
+        j.kv_num("predicted_per_token_ms", per_token(f.predicted_ms, f.decoded_n));
+        j.kv_num("predicted_per_second", per_second(f.predicted_ms, f.decoded_n));
+        j.kv_int("draft_n", f.draft_n).kv_int("draft_n_accepted", f.draft_accepted).end_obj();
+        return s;
+    }
+
+    void send_error_body(int status, std::string_view message) {
+        if (api_ == Api::responses)
+            send_json(res_, status, responses_error_body(message, "server_error", {}, "server_error"));
+        else
+            send_json(res_, status, error_body("server_error", message));
+    }
+
+    void finish(const Finish& f) {   // out_ may hold the chunks of the last batch: they go out with the end
+        std::vector<chat::Event> events;
+        std::string reason;
+        if (f.reason == FinishReason::error) {
+            reason = "error";
+        } else if (chat_) {
+            if (!parser_.ended()) {
+                const chat::EndReason er = f.reason == FinishReason::length ? chat::EndReason::length
+                                           : f.reason == FinishReason::cancelled ? chat::EndReason::cancelled
+                                                                                  : chat::EndReason::stop;
+                parser_.finish(er, events);
+                for (const chat::Event& e : events) on_event(e);
+            }
+            reason = stops_.hit() ? "stop" : forced_done_ ? "tool_calls" : std::string(parser_.finish_reason());
+        } else {
+            piece_.clear();
+            utf_.finish(piece_);
+            emit_text(Cat::content, stops_.push(piece_));
+            flush_stops();
+            reason = f.reason == FinishReason::length && !stops_.hit() ? "length" : "stop";
+        }
+        // Entries that never met text of their own (a held "\n" before [/THINK] or a call) go with the last kind of text.
+        std::string tail_lp;
+        if (p_.logprobs && api_ == Api::chat) {
+            if (!pending_.empty()) {
+                tail_lp = take_logprobs(last_cat_, last_call_);
+            }
+            if (p_.stream && tail_lp.empty()) tail_lp = ", \"logprobs\": {\"content\": []}";
+        }
+        const int64_t completion = generated_ - (!chat_ && raw_end_token_ ? 1 : 0);
+        const std::string usage = usage_json(f, completion);
+        const std::string timings = f.clocks ? timings_json(f) : std::string();
+        int http_status = 200;
+        std::string error;
+        std::string body;
+        EndInfo end;
+        end.reason = reason;
+        end.stop_sequence = stops_.hit();
+        end.stop_text = stops_.which();
+        end.prompt_tokens = static_cast<int64_t>(prompt_tokens_);
+        end.cached_tokens = f.cached_tokens;
+        end.completion_tokens = completion;
+        end.reasoning_tokens = reasoning_tokens_;
+        end.timings = timings;
+
+        if (f.reason == FinishReason::error) {
+            error = f.error ? f.error : "the engine failed";
+            if (p_.stream) {
+                if (writer_) {
+                    writer_->failed(out_, error);
+                } else {
+                    body = error_body("server_error", error);
+                    out_ += "data: " + body + "\n\ndata: [DONE]\n\n";
+                }
+                flush_out();
+            } else if (!gone_) {
+                http_status = 500;
+                send_error_body(500, error);
+            }
+        } else if (writer_) {
+            if (p_.stream) {
+                writer_->finish(out_, end);
+                flush_out();
+            } else {
+                out_.clear();
+                body = writer_->body(end);
+                if (!gone_) send_json(res_, 200, body, writer_->id());
+            }
+        } else if (p_.stream) {
+            chunk_begin();
+            if (chat_)
+                out_ += "{\"index\": 0, \"delta\": {}, \"finish_reason\": \"" + reason + "\"" + tail_lp + "}], ";
+            else
+                out_ += "{\"index\": 0, \"text\": \"\", \"finish_reason\": \"" + reason + "\", \"stop_reason\": null}], ";
+            out_ += "\"usage\": ";
+            out_ += chat_ && p_.include_usage ? "null" : usage;
+            if (chat_ && !timings.empty()) out_ += ", \"timings\": " + timings;
+            out_ += "}\n\n";
+            if (chat_ && p_.include_usage) {
+                chunk_begin();
+                out_ += "], \"usage\": " + usage + "}\n\n";
+            }
+            out_ += "data: [DONE]\n\n";
+            flush_out();
+        } else {
+            JsonOut j(body);
+            j.obj().kv("id", id_).kv("object", chat_ ? "chat.completion" : "text_completion").kv_int("created", created_);
+            j.kv("model", model_).key("choices").arr().obj().kv_int("index", 0);
+            if (chat_) {
+                j.key("message").obj().kv("role", "assistant");
+                if (content_.empty())
+                    j.kv_null("content");
+                else
+                    j.kv("content", content_);
+                if (!reasoning_.empty()) j.kv("reasoning_content", reasoning_);
+                bool any = false;
+                for (const Call& c : calls_) any = any || (c.ended && c.complete);
+                if (any) {
+                    j.key("tool_calls").arr();
+                    for (const Call& c : calls_) {
+                        if (!c.ended || !c.complete) continue;   // a call the cap cut off is left out
+                        j.obj().kv("id", c.id).kv("type", "function").key("function").obj().kv("name", c.name);
+                        j.kv("arguments", c.args).end_obj().end_obj();
+                    }
+                    j.end_arr();
+                }
+                j.end_obj().kv("finish_reason", reason);
+                if (p_.logprobs) {
+                    j.key("logprobs").obj().key("content").raw(lp_content_.empty() ? "[]" : lp_content_);
+                    if (!lp_reasoning_.empty()) j.key("reasoning_content").raw(lp_reasoning_);
+                    if (!lp_calls_.empty()) {
+                        j.key("tool_calls").arr();
+                        for (size_t c = 0; c < lp_calls_.size(); ++c) {
+                            j.obj().kv_int("index", static_cast<int64_t>(c));
+                            j.key("content").raw(lp_calls_[c].empty() ? "[]" : lp_calls_[c]).end_obj();
+                        }
+                        j.end_arr();
+                    }
+                    j.end_obj();
+                }
+            } else {
+                j.kv("text", content_).kv("finish_reason", reason).kv_null("stop_reason");
+            }
+            j.end_obj().end_arr().key("usage").raw(usage);
+            if (chat_ && !timings.empty()) j.key("timings").raw(timings);
+            j.end_obj();
+            if (!gone_) send_json(res_, 200, body, id_);
+        }
+
+        // The monitor record, the /metrics line and the totals.
+        const double now = unix_now();
+        {
+            std::lock_guard lock(rec_.mu);
+            rec_.finished_at = now;
+            rec_.state = f.reason == FinishReason::error ? "error" : "completed";
+            rec_.http_status = http_status;
+            rec_.error = error;
+            rec_.usage = usage;
+            rec_.timings = timings.empty() ? "null" : timings;
+            rec_.output_tokens = static_cast<int32_t>(generated_);
+            if (f.slot >= 0) rec_.slot = f.slot;
+            if (!p_.stream) rec_.response.add(body, kMonitorChars);
+        }
+        FinishedRequest fr;
+        fr.id = rec_.id;
+        fr.path = rec_.path;
+        fr.finish = f.reason == FinishReason::cancelled && !stops_.hit() && !forced_done_ && gone_ ? "cancelled" : reason;
+        fr.slot = f.slot;
+        fr.time = rec_.started_at;
+        fr.duration_s = now - rec_.started_at;
+        fr.prompt_tokens = static_cast<int32_t>(prompt_tokens_);
+        fr.reused = f.cached_tokens;
+        fr.output_tokens = static_cast<int32_t>(generated_);
+        fr.prompt_ms = f.prompt_ms;
+        fr.decode_ms = f.predicted_ms;
+        fr.decode_tok_s = f.predicted_ms > 0 ? f.decoded_n * 1000.0 / f.predicted_ms : 0.0;
+        fr.ttft_s = first_token_s_;
+        fr.drafts_offered = f.draft_n;
+        fr.drafts_accepted = f.draft_accepted;
+        // drafts kept per round: every round after the first token yields its kept drafts + 1, so the rounds are the
+        // tokens after the first less the kept drafts (Qwen's 7 drafts a round and Nano's --mtp N alike)
+        fr.draft_len = f.draft_n > 0 ? static_cast<double>(f.draft_accepted) /
+                                           std::max(1.0, static_cast<double>(f.decoded_n - 1 - f.draft_accepted)) : 0.0;
+        s_.metrics.add(fr);
+    }
+
+    ApiServer::Impl& s_;
+    net::Response& res_;
+    MonitorRecord& rec_;
+    const Params& p_;
+    Api api_;
+    bool chat_;
+    std::string id_, model_, head_, out_, piece_;
+    std::string_view asked_, path_;
+    PassBase base_;
+    size_t prompt_tokens_;
+    int64_t cap_;
+    ThinkPlan think_;
+    bool forced_, engine_ctl_;
+    std::unique_ptr<Writer> writer_;
+    int64_t created_ = 0;
+    StopMatcher stops_;
+    chat::Parser parser_;
+    text::Utf8Stream utf_;
+    bool gone_ = false, ended_ = false, raw_end_token_ = false, progress_sent_ = false;
+    Progress last_progress_, read_;
+    int64_t generated_ = 0, reasoning_tokens_ = 0;
+    SlotId slot_of_ = 0;   // the pass whose slot the monitor record shows
+    double first_token_s_ = -1, first_token_ms_ = -1, last_write_ = 0, started_ = 0;
+    std::string content_, reasoning_;
+    std::vector<Call> calls_;
+    std::vector<Pending> pending_;
+    Cat last_cat_ = Cat::content;
+    uint32_t last_call_ = 0;
+    std::string lp_content_, lp_reasoning_;
+    std::vector<std::string> lp_calls_;
+    // passes and the thinking's end (without the engine's ThinkControl)
+    int passes_ = 1;
+    Finish total_;
+    std::vector<int32_t> kept_, inject_, opening_;
+    bool cut_ = false, forced_done_ = false, budget_spent_ = false;
+    int64_t thought_ = 0, run_n_ = 0;
+    int32_t run_id_ = -1;
+};
+
+std::string_view api_path(Api api) {
+    switch (api) {
+        case Api::completions: return "/v1/completions";
+        case Api::messages: return "/v1/messages";
+        case Api::responses: return "/v1/responses";
+        default: return "/v1/chat/completions";
+    }
+}
+
+}  // namespace
+
+json::Value ApiServer::Impl::arrange_tools(const json::Value& root, std::vector<json::Member>& members,
+                                           std::vector<json::Value>& items) {
+    const json::Value& tools = root["tools"];
+    if (tools.size() < 2) return root;
+    std::vector<std::string_view> names;
+    names.reserve(tools.size());
+    for (const json::Value& t : tools.items()) {
+        const json::Value& fn = t["type"].as_string() == "function" && t["function"].is_object() ? t["function"] : t;
+        if (!fn["name"].is_string() || fn["name"].as_string().empty()) return root;   // the encoder refuses it
+        names.push_back(fn["name"].as_string());
+    }
+    const std::vector<size_t> order = tool_order.arrange(names);
+    bool same = true;
+    for (size_t i = 0; i < order.size(); ++i) same = same && order[i] == i;
+    if (same) return root;
+    items.clear();
+    for (size_t i : order) items.push_back(tools[i]);
+    members.assign(root.members().begin(), root.members().end());
+    for (json::Member& m : members)
+        if (m.key == "tools") m.value = json::Value::array(items);
+    return json::Value::object(members);
+}
+
+void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
+    const double arrived = unix_now();
+    const bool chat = api != Api::completions;
+    const std::string_view path = api_path(api);
+    std::shared_ptr<MonitorRecord> rec = monitor.open(path, arrived);
+    thread_local json::Document doc, translated;
+    thread_local chat::Prompt prompt;
+    thread_local std::string translated_text;
+
+    auto refuse = [&](int status, std::string_view type, std::string_view message, std::string_view code = {},
+                      std::string_view param = {}) {
+        const std::string body = api == Api::responses ? responses_error_body(message, type, param, code)
+                                                       : error_body(type, message, code, {}, !code.empty());
+        send_json(res, status, body);
+        std::lock_guard lock(rec->mu);
+        rec->finished_at = unix_now();
+        rec->state = "error";
+        rec->http_status = status;
+        rec->error = message;
+        rec->response.add(body, kMonitorChars);
+        if (rec->model.empty()) rec->model = cfg.model_id;
+    };
+
+    std::string_view body(req.body.data(), req.body.size());
+    const bool empty = body.find_first_not_of(" \t\r\n") == std::string_view::npos;
+    static const json::Value kEmptyObject = json::Value::object({});
+    if (!empty && !doc.parse(body)) {
+        {
+            std::lock_guard lock(rec->mu);
+            std::string text;
+            text::utf8_sanitize(body.substr(0, std::min<size_t>(body.size(), kMonitorChars * 4)), text);
+            rec->input.add(text, kMonitorChars);
+        }
+        const json::Position at = json::locate(body, doc.error().offset);
+        refuse(400, "invalid_request_error",
+               std::string(json::message(doc.error().code)) + ": line " + std::to_string(at.line) + " column " +
+                   std::to_string(at.column) + " (char " + std::to_string(doc.error().offset) + ")");
+        return;
+    }
+    const json::Value& sent = empty ? kEmptyObject : doc.root();
+    {
+        std::string input;
+        JsonStore elided;   // pictures as a short note: the monitor keeps the conversation, not base64
+        json::dump(elide_media(sent, elided), input, {.ensure_ascii = false, .indent = std::string_view("  ")});
+        std::lock_guard lock(rec->mu);
+        rec->input.add(input, kMonitorChars);
+        rec->stream = truthy_json(sent["stream"]);
+        if (const json::Value* rf = sent.find("response_format")) {
+            rec->response_format.clear();
+            json::dump(*rf, rec->response_format, {.ensure_ascii = false});
+        }
+    }
+    if (!sent.is_object()) {
+        refuse(400, "invalid_request_error", "send a JSON object");
+        return;
+    }
+
+    // The model: any non-blank name is served; the answer names the served model, the monitor the asked one.
+    std::string_view asked = cfg.model_id;
+    if (const json::Value* m = sent.find("model"); m && !m->is_null()) {
+        const std::string_view name = m->as_string();
+        if (!m->is_string() || name.find_first_not_of(" \t\r\n") == std::string_view::npos) {
+            if (api == Api::messages) {
+                const std::string b = R"({"type": "error", "error": {"type": "not_found_error", "message": "model: )" +
+                                      std::string(m->is_string() ? "blank" : "not a string") + "\"}}";
+                send_json(res, 404, b);
+                std::lock_guard lock(rec->mu);
+                rec->finished_at = unix_now();
+                rec->state = "error";
+                rec->http_status = 404;
+                rec->error = "model";
+                return;
+            }
+            refuse(404, "invalid_request_error", "model: send the name of a served model (" + cfg.model_id + ")",
+                   "model_not_found", "model");
+            return;
+        }
+        asked = name;
+    }
+    {
+        std::lock_guard lock(rec->mu);
+        rec->model = asked;
+    }
+
+    // Messages and Responses become chat requests.
+    const json::Value* root = &sent;
+    ResponsesInfo rinfo;
+    if (api == Api::messages || api == Api::responses) {
+        DialectError de;
+        translated_text.clear();
+        const bool ok = api == Api::messages ? anthropic_to_chat(sent, translated_text, de)
+                                             : responses_to_chat(sent, translated_text, rinfo, de);
+        if (!ok) {
+            refuse(400, "invalid_request_error", de.message, de.code, de.param);
+            return;
+        }
+        json::ParseOptions po;
+        po.max_nodes = 1u << 24;
+        if (!translated.parse(translated_text, po)) {
+            refuse(500, "server_error", "the request could not be rewritten for the chat path");
+            return;
+        }
+        root = &translated.root();
+    }
+
+    Params p;
+    Fail f;
+    if (!read_params(*root, p, f, api)) {
+        refuse(f.status, f.type, f.message, f.code, f.param);
+        return;
+    }
+
+    std::vector<int32_t> ids;
+    std::span<const chat::Segment> segments;
+    std::vector<int32_t> opening;
+    bool forced = false;
+    std::vector<json::Member> members;
+    std::vector<json::Value> items;
+    if (chat) {
+        if (api == Api::chat || api == Api::messages) {
+            const json::Value& msgs = (*root)["messages"];
+            if (!msgs.is_array() || msgs.size() == 0) {
+                refuse(400, "invalid_request_error", "messages: send a non-empty list of messages");
+                return;
+            }
+        } else if ((*root)["messages"].size() == 0) {
+            refuse(400, "invalid_request_error", "input: send at least one input item", {}, "input");
+            return;
+        }
+        const json::Value arranged = arrange_tools(*root, members, items);
+        std::string err;
+        if (!encoder.encode(arranged, prompt, &err)) {
+            refuse(400, "invalid_request_error", err, {}, api == Api::responses && err.starts_with("tool_choice") ? "tool_choice" : "");
+            return;
+        }
+        if (!prompt.media.empty()) {   // src/chat refuses pictures already; text only, whatever the encoder does
+            refuse(400, "invalid_request_error", kTextOnly, "invalid_image");
+            return;
+        }
+        ids = prompt.ids;
+        segments = prompt.segments;
+        // tool_choice required or named: the server ends the prompt with the call's opening, [TOOL_CALLS]name[ARGS]
+        // (only [TOOL_CALLS] for "required" among several tools), so the model writes the call at once. It cannot
+        // think first: a Mistral prompt never ends inside the thinking, and the opening would have to follow a
+        // [/THINK] the model may never write (11-chat.md 6.6: vLLM's grammar allows thinking before a forced call).
+        forced = prompt.tool_choice == chat::ToolChoice::required || prompt.tool_choice == chat::ToolChoice::named;
+        if (forced) {
+            chat::Encoder::forced_opening_ids(tok, prompt.forced_tool, opening);
+            ids.insert(ids.end(), opening.begin(), opening.end());
+        }
+        std::lock_guard lock(rec->mu);
+        rec->tools = monitor_tools(prompt.tools);
+    } else {
+        const json::Value& pr = (*root)["prompt"];
+        std::string_view text;
+        if (pr.is_string()) {
+            text = pr.as_string();
+        } else if (pr.is_array() && pr.size() == 1 && pr[0].is_string()) {
+            text = pr[0].as_string();
+        } else {
+            refuse(400, "invalid_request_error", "prompt: a string or a list of strings (one completion; a list of one is taken)");
+            return;
+        }
+        if (text.empty()) {
+            refuse(400, "invalid_request_error", "prompt: send a text that is not empty");
+            return;
+        }
+        // Control-token names in the text ([INST], </s>, ...) become those tokens. Every Mistral prompt starts with
+        // <s>: it is added unless the text starts with it (as llama.cpp and mistral-common add it).
+        if (!text.starts_with("<s>")) ids.push_back(text::tekken::kBos);
+        tok.encode_with_special(text, ids);
+    }
+
+    // The context fit: prompt + cap + 8 must fit, and a request is never truncated (S14 2.10).
+    const auto P = static_cast<int64_t>(ids.size());
+    int64_t cap = p.max_tokens;
+    if (P + 8 >= n_ctx) {
+        refuse(400, "invalid_request_error",
+               "request exceeds the context window: prompt (" + std::to_string(P) +
+                   " tokens) leaves no room to answer in the context (" + std::to_string(n_ctx) +
+                   "); requests are never truncated. Send a shorter conversation.",
+               "context_length_exceeded");
+        return;
+    }
+    if (cap < 0) {
+        cap = n_ctx - P - 8;
+    } else if (cap > n_ctx || P + cap + 8 > n_ctx) {
+        refuse(400, "invalid_request_error",
+               "request exceeds the context window: prompt (" + std::to_string(P) + " tokens) + max tokens (" +
+                   std::to_string(cap) + ") exceeds the context (" + std::to_string(n_ctx) +
+                   "); requests are never truncated. Send a smaller max_tokens (at most " +
+                   std::to_string(n_ctx - P - 8) + " here), or a shorter conversation.",
+               "context_length_exceeded");
+        return;
+    }
+
+    // The ends of the thinking (S14 2.8): the answer room keeps a part of the cap for the answer; at the limit the
+    // wrap-up closes the thinking. A budget field <= 0 opts out; a positive one below the limit replaces it. The
+    // budget counts the tokens between the model's [THINK] and its [/THINK]; the room leaves one token for the
+    // [THINK] itself, so with the wrap-up the thinking ends `reserve` tokens before the cap.
+    ThinkPlan think;
+    if (chat && !forced) {
+        think.active = true;
+        think.close = {kThinkEnd};
+        think.loop_tokens = std::max(0, cfg.thinking_loop_tokens);
+        std::vector<int32_t> wrap;
+        tok.encode_with_special(kWrapUp, wrap);
+        const auto wrap_n = static_cast<int64_t>(wrap.size());
+        int64_t reserve = 0;
+        if (cfg.answer_room < 0)
+            reserve = cap < kAnswerRoomMinCap ? 0 : std::min(std::max(kAnswerReserveMin, cap / 4), cap / 2);
+        else if (cfg.answer_room > 0)
+            reserve = std::min<int64_t>(cfg.answer_room, cap - 1);
+        const bool fits = cap - reserve - 1 - wrap_n >= 1;
+        think.wrap = fits ? wrap : think.close;
+        int64_t budget = p.budget;
+        if (reserve > 0 && !(p.budget_explicit && p.budget <= 0)) {
+            const int64_t room = cap - reserve - 1 - (fits ? wrap_n : 0);
+            if (budget <= 0 || budget > room) budget = room;
+        }
+        think.budget = std::max<int64_t>(0, budget);
+    }
+
+    if (!p.seeded) p.sampling.seed = random_u64();
+    {
+        std::lock_guard lock(rec->mu);
+        rec->seed = p.sampling.seed;
+        rec->has_seed = true;
+    }
+
+    PassBase base;
+    base.ids = std::move(ids);
+    base.segments.assign(segments.begin(), segments.end());
+    base.sampling = p.sampling;
+    base.top_logprobs = api == Api::chat && p.logprobs ? p.top_logprobs : -1;
+    base.cache_salt = std::move(p.cache_salt);
+    base.cache_prompt = p.cache_prompt;
+    if (!p.prediction.empty()) tok.encode(p.prediction, base.prediction);   // plain text: control-token names stay text
+    const int64_t prompt_n = static_cast<int64_t>(base.ids.size());
+    std::unique_ptr<Writer> writer;
+    if (api == Api::messages) writer = make_anthropic_writer(cfg.model_id, prompt_n);
+    else if (api == Api::responses) writer = make_responses_writer(sent, rinfo, cfg.model_id, prompt_n);
+
+    Generation gen(*this, res, *rec, p, api, (chat ? "chatcmpl-" : "cmpl-") + random_hex(24), cfg.model_id, asked,
+                   path, std::move(base), cap, std::move(think), forced, std::move(writer));
+    if (chat) gen.start_parser(prompt.tools, opening);
+    auto job = std::make_unique<Job>();
+    Result<SlotId> sid = engine.submit(gen.first_spec(), job.get());
+    if (!sid) {
+        refuse(503, "server_error", "the engine did not take the request: " + sid.error().message);
+        return;
+    }
+    gen.run(std::move(job), *sid);
+}
+
+void ApiServer::Impl::count_tokens(net::Request& req, net::Response& res) {
+    json::Document doc, translated;
+    const std::string_view body(req.body.data(), req.body.size());
+    static const json::Value kEmpty = json::Value::object({});
+    const bool empty = body.find_first_not_of(" \t\r\n") == std::string_view::npos;
+    if (!empty && !doc.parse(body)) return send_error(res, 400, "invalid_request_error", json::message(doc.error().code));
+    const json::Value& sent = empty ? kEmpty : doc.root();
+    if (!sent.is_object()) return send_error(res, 400, "invalid_request_error", "send a JSON object");
+    std::string text;
+    DialectError de;
+    if (!anthropic_to_chat(sent, text, de)) return send_error(res, 400, "invalid_request_error", de.message);
+    json::ParseOptions po;
+    po.max_nodes = 1u << 24;
+    if (!translated.parse(text, po)) return send_error(res, 500, "server_error", "the request could not be rewritten");
+    std::vector<json::Member> members;
+    std::vector<json::Value> items;
+    const json::Value arranged = arrange_tools(translated.root(), members, items);
+    chat::Prompt prompt;
+    std::string err;
+    if (!encoder.encode(arranged, prompt, &err)) return send_error(res, 400, "invalid_request_error", err);
+    if (!prompt.media.empty()) return send_error(res, 400, "invalid_request_error", kTextOnly);
+    std::string s;
+    JsonOut(s).obj().kv_int("input_tokens", static_cast<int64_t>(prompt.ids.size())).end_obj();
+    send_json(res, 200, s);
+}
+
+}  // namespace fp4::server

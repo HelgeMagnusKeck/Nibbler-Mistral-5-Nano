@@ -1,0 +1,112 @@
+# Prompts whose answers rank the MTP drafts' hot ids (tests/nano/hot_out.py gen): code and prose requests written for
+# this list, one per line. None of them is in hot_prompts_eval.txt, nano_rows' 8 code prompts or the app's tests
+# (tools/appbench.py), which measure the ranking.
+Write a Python script that walks a directory tree and prints the ten largest files with their sizes in human-readable units.
+Write a Python class for a simple matrix type with addition, multiplication, transpose and a readable __repr__, plus pytest tests.
+Write a Python async web scraper with aiohttp that fetches a list of URLs with at most five requests at once and saves the page titles to a CSV file.
+Write a Python function that computes the Levenshtein distance between two strings, explain its complexity, and add doctests.
+Write a Flask REST API in Python for a to-do list with create, list, update and delete endpoints, using SQLite.
+Write a Python dataclass-based configuration loader that reads TOML, validates types and reports every error with its key path.
+Write a Python command-line tool with argparse that converts JSON files to YAML and back, with a --pretty option.
+Write a pandas script that loads sales data from a CSV, groups it by month and region, and plots the totals with matplotlib.
+Write a C++20 function template that splits a string_view by a delimiter without allocating, returning a lazy range, with examples.
+Write a C++ program that implements Dijkstra's shortest path algorithm on an adjacency list with a priority queue.
+Write a C++17 RAII wrapper for a POSIX file descriptor with move semantics, and explain why copying is deleted.
+Write a C++ class for a fixed-size object pool allocator and show how to use it with placement new.
+Write a modern C++ JSON tokenizer that turns a string into tokens (braces, strings, numbers, literals) with error positions.
+Write a C++ unit test suite with Catch2 for a function that parses dates in the ISO 8601 format.
+Write a C function that reverses a singly linked list in place, and a main that builds, prints and frees a list.
+Write a C program that counts word frequencies in a text file using a hash table with chaining, and prints the top 20.
+Write a C implementation of a dynamic array (vector) of ints with push, pop, get and automatic growth, with error checks.
+Write a C# record type for an invoice with line items, a computed total and validation, plus a few NUnit tests.
+Write an ASP.NET Core minimal API in C# for managing books with Entity Framework Core and an in-memory database.
+Write a C# LINQ query example that groups orders by customer, sums the amounts and returns the top five customers.
+Write a C# BackgroundService that polls a folder every minute and moves new files into dated subfolders, with logging.
+Write a Java class that implements a binary search tree with insert, delete, contains and in-order traversal, with JUnit 5 tests.
+Write a Spring Boot REST controller in Java for customers with validation annotations and a global exception handler.
+Write a Java program that reads a large log file line by line with streams and counts the errors per hour.
+Write a Kotlin data class and repository for notes in an Android app using Room, with a DAO and a ViewModel.
+Write a Kotlin coroutine example that downloads three files in parallel and reports progress with a Flow.
+Write a Go program that watches a directory for changes and prints every created, modified or deleted file.
+Write a Go worker pool that processes jobs from a channel with a configurable number of goroutines and graceful shutdown.
+Write a Go package for a token-bucket rate limiter with tests using the testing package.
+Write a Rust function that parses command-line arguments with clap into a struct, and a main that prints the parsed values.
+Write a Rust implementation of a generic stack with push, pop, peek and an iterator, with unit tests.
+Write a Rust program that spawns threads to compute the sum of a large vector in chunks and combines the results with channels.
+Write a TypeScript React component for a searchable, sortable table of users with pagination, using hooks.
+Write a TypeScript type-safe event emitter class whose event names and payload types come from an interface.
+Write a TypeScript Express server with a route that validates a request body with zod and returns typed errors.
+Write a JavaScript function that debounces another function, with a cancel method and an option to run on the leading edge.
+Write a vanilla JavaScript to-do app with HTML and CSS that stores the items in localStorage.
+Write a Node.js script that reads a directory of Markdown files and generates an HTML index page with links and titles.
+Write a JavaScript promise-based retry helper and show how to use it with fetch.
+Write SQL queries for an online shop: monthly revenue, the ten best-selling products, and customers without orders in the last year.
+Write a PostgreSQL function and trigger that keeps an updated_at column current on every update.
+Write a Bash script that backs up a folder to a dated tar.gz archive and deletes archives older than 30 days.
+Write a PowerShell script that lists all services set to start automatically but not running, and exports them to CSV.
+Write an HTML page with CSS grid that shows a responsive photo gallery with captions and a dark mode toggle.
+Write a Swift struct for a bank account with deposit and withdraw methods that throw errors, plus XCTest tests.
+Write a PHP class that connects to MySQL with PDO and implements a simple repository for blog posts.
+Write a Ruby class for a deck of playing cards with shuffle and deal methods, and RSpec tests.
+Write a Lua module for a simple state machine with states, transitions and callbacks.
+Write a Haskell function that computes prime numbers with a sieve, and explain lazy evaluation in it.
+Write a Dockerfile and a docker-compose.yml for a Python web app with a PostgreSQL database and a Redis cache.
+Write a GitHub Actions workflow that builds a .NET project, runs its tests and uploads the test results.
+Write a CMakeLists.txt for a C++ project with a library, an executable, GoogleTest tests and warnings as errors.
+Explain the difference between a mutex, a semaphore and a condition variable, with a short C++ example of each.
+Explain how a hash map handles collisions, compare chaining and open addressing, and give a small Python example.
+Explain what async and await do in C#, how the state machine works, and common mistakes, with code examples.
+Review this Python function and suggest improvements: def avg(l): s=0; for i in range(len(l)): s+=l[i]; return s/len(l)
+Find the bug in this JavaScript code and fix it: for (var i = 0; i < 3; i++) { setTimeout(() => console.log(i), 100); }
+Write a regular expression that validates email addresses reasonably, explain each part, and show tests in Python.
+Write a Python implementation of the A* path-finding algorithm on a grid with obstacles, and print the found path.
+Write a C++ program that simulates a bank queue with random arrivals and reports the average waiting time.
+Write a Python script that resizes all JPEG images in a folder to a maximum width of 1024 pixels with Pillow.
+Write unit tests in Python with pytest for a function that converts Roman numerals to integers, including invalid input.
+Write a TypeScript implementation of a binary heap priority queue with a comparator, and tests with vitest.
+Write a Go command-line tool that computes SHA-256 checksums of files given as arguments, in parallel.
+Write a short story of about 600 words about a robot gardener on a space station who discovers a flower it did not plant.
+Write a short story about two old friends who meet again at a train station after twenty years. About 700 words.
+Write a fairy tale for children about a fox who learns to share, about 500 words.
+Write a mystery story opening of about 500 words set in a snowed-in mountain hotel.
+Write an essay of about 700 words on the advantages and disadvantages of working from home.
+Write an essay on how social media changes the way people read the news. About 600 words, with a clear thesis.
+Write an argumentative essay of about 600 words on whether schools should teach programming from primary school on.
+Explain how vaccines train the immune system, for a general audience, in about 500 words.
+Explain how the internet routes a message from one computer to another, in plain language, about 600 words.
+Explain to a beginner what inflation is, why it happens and how central banks respond. About 500 words.
+Explain the water cycle to a ten-year-old in a friendly tone, about 400 words.
+Explain how a jet engine works, step by step, for a curious adult without a technical background.
+Write a polite email to a colleague asking them to review a document by Friday, and offer help in return.
+Write a cover letter for a junior software developer position at a company that builds tools for hospitals.
+Write a complaint letter to an airline about lost luggage, asking for compensation. About 350 words.
+Write a thank-you note to a teacher who helped you prepare for an important exam.
+Write a product description for a waterproof hiking backpack with a 30-litre volume, about 200 words.
+Write a summary of the causes and consequences of the French Revolution in about 500 words.
+Write a speech for a best man at a wedding, warm and funny, about 500 words.
+Write a poem of four stanzas about autumn in a big city.
+Write a dialogue between a customer and a baker about ordering a birthday cake with special wishes.
+Write a travel blog post about a weekend in Lisbon: food, neighbourhoods and tips, about 600 words.
+Write a recipe for a vegetarian lasagne with ingredients, steps and tips for preparing it a day ahead.
+Write a short guide on how to start running as a beginner, with a four-week plan.
+Write a newsletter introduction for a local library announcing new opening hours and a reading club.
+Write meeting minutes for a project kick-off meeting with decisions, open questions and next steps.
+Write a job posting for a part-time barista at a small café, friendly tone.
+Write a short biography of Ada Lovelace for a school project, about 400 words.
+Write a review of a fictional science-fiction novel about the first city on Mars, about 400 words.
+Summarize the main ideas of the theory of evolution by natural selection in about 400 words.
+Describe a sunrise over the sea in vivid, literary prose, about 300 words.
+Schreibe eine kurze Geschichte über einen Hund, der sich in einer großen Stadt verirrt, etwa 400 Wörter.
+Erkläre in einfachen Worten, wie Solarzellen Strom erzeugen, etwa 300 Wörter.
+Schreibe eine höfliche E-Mail an einen Vermieter mit der Bitte um einen Termin zur Wohnungsübergabe.
+Écris un court texte sur les avantages du vélo en ville, environ 300 mots.
+Escribe un breve cuento sobre un pescador y una tormenta, unas 300 palabras.
+Translate into German: The meeting has been moved to Thursday afternoon because several team members are travelling on Wednesday. Please update your calendars and let me know if the new time does not work for you.
+Rewrite the following sentence in a more formal style and explain the changes: hey guys, the server is down again, can somebody look at it asap?
+Give ten tips for writing clear technical documentation, each with a short explanation.
+Write a step-by-step tutorial on setting up a Python virtual environment and installing packages, for Windows and Linux.
+Compare SQL and NoSQL databases in a table and explain when to choose which.
+Write a README for an open-source command-line tool that renames photos by the date they were taken.
+Write a code review comment explaining why a function with 200 lines should be split, politely and with suggestions.
+Plan a three-day sightseeing trip to Rome with a schedule for each day.
+Explain the rules of chess briefly and give three tips for beginners.

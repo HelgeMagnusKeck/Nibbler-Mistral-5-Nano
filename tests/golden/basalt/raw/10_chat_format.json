@@ -1,0 +1,93 @@
+{
+ "name": "10_chat_format",
+ "kind": "raw completion, greedy",
+ "request": {
+  "method": "POST",
+  "path": "/v1/completions",
+  "body": {
+   "model": "qwen4-basalt-nvfp4",
+   "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nName the four seasons of the year, one per line.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+   "max_tokens": 96,
+   "temperature": 0
+  }
+ },
+ "response": {
+  "status": 200,
+  "http_version": "HTTP/1.0",
+  "headers": [["Server", "BaseHTTP/0.6 Python/3.13.17"], ["Date", "Mon, 07 Dec 2026 21:46:04 GMT"], ["Content-Type", "application/json"], ["Content-Length", "313"], ["X-Request-Id", "cmpl-b6eec695310c46448507a32c"]],
+  "seconds": 0.211,
+  "sha256": "9713e33e247c802d532d3235fab0bdf62007a0b149e51acd477f3a0b58c0efac",
+  "body": {
+   "id": "cmpl-b6eec695310c46448507a32c",
+   "object": "text_completion",
+   "created": 1796679964,
+   "model": "qwen4-basalt-nvfp4",
+   "choices": [{"index": 0, "text": "Spring\nSummer\nAutumn\nWinter", "finish_reason": "stop", "stop_reason": null}],
+   "usage": {"prompt_tokens": 35, "completion_tokens": 8, "total_tokens": 43}
+  }
+ },
+ "stream": {
+  "about": "The same request with \"stream\": true. The plain answer above is the reference; this one is kept for its pieces, which name the written tokens (output.token_ids).",
+  "request": {
+   "method": "POST",
+   "path": "/v1/completions",
+   "body": {
+    "model": "qwen4-basalt-nvfp4",
+    "prompt": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nName the four seasons of the year, one per line.<|im_end|>\n<|im_start|>assistant\n<think></think>",
+    "max_tokens": 96,
+    "temperature": 0,
+    "stream": true
+   }
+  },
+  "response": {
+   "status": 200,
+   "http_version": "HTTP/1.0",
+   "headers": [["Server", "BaseHTTP/0.6 Python/3.13.17"], ["Date", "Mon, 07 Dec 2026 21:46:04 GMT"], ["Content-Type", "text/event-stream"], ["Cache-Control", "no-cache"], ["X-Accel-Buffering", "no"], ["X-Request-Id", "cmpl-ef2a972b61be49d9b15c6cf4"]],
+   "seconds": 0.28,
+   "sha256": "00cafd56957059fac608d420f18ba10dcb05ab7b4ee486a559e7090533e7be23",
+   "lines": [
+    ": keep-alive\n", "\n", ": keep-alive\n", "\n", ": keep-alive\n", "\n", ": keep-alive\n", "\n", ": keep-alive\n", "\n", ": keep-alive\n", "\n", ": keep-alive\n", "\n", ": keep-alive\n", "\n",
+    "data: {\"id\": \"cmpl-ef2a972b61be49d9b15c6cf4\", \"object\": \"text_completion.chunk\", \"created\": 1796679964, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"Spring\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-ef2a972b61be49d9b15c6cf4\", \"object\": \"text_completion.chunk\", \"created\": 1796679964, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"\\n\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-ef2a972b61be49d9b15c6cf4\", \"object\": \"text_completion.chunk\", \"created\": 1796679964, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"Summer\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-ef2a972b61be49d9b15c6cf4\", \"object\": \"text_completion.chunk\", \"created\": 1796679964, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"\\n\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-ef2a972b61be49d9b15c6cf4\", \"object\": \"text_completion.chunk\", \"created\": 1796679964, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"Aut\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-ef2a972b61be49d9b15c6cf4\", \"object\": \"text_completion.chunk\", \"created\": 1796679964, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"umn\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-ef2a972b61be49d9b15c6cf4\", \"object\": \"text_completion.chunk\", \"created\": 1796679964, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"\\n\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-ef2a972b61be49d9b15c6cf4\", \"object\": \"text_completion.chunk\", \"created\": 1796679964, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"Winter\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-ef2a972b61be49d9b15c6cf4\", \"object\": \"text_completion.chunk\", \"created\": 1796679964, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"\", \"finish_reason\": \"stop\", \"stop_reason\": null}], \"usage\": {\"prompt_tokens\": 35, \"completion_tokens\": 8, \"total_tokens\": 43}}\n",
+    "\n", "data: [DONE]\n", "\n"
+   ]
+  },
+  "server_side": {"other_requests_running_at_start": 0, "other_requests_meanwhile": 0, "request_record": {"finish": "stop", "prompt_tokens": 35, "reused": 0, "output_tokens": 8, "drafts_offered": 9, "drafts_accepted": 7}}
+ },
+ "prompt": {
+  "token_count": 35,
+  "count_matches_usage": true,
+  "token_ids": [248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198, 248045, 846, 198, 657, 279, 2943, 15127, 314, 279, 1007, 11, 799, 791, 1500, 13, 248046, 198, 248045, 74455, 198, 248068, 248069]
+ },
+ "output": {
+  "finish_reason": "stop",
+  "text": "Spring\nSummer\nAutumn\nWinter",
+  "note": "token_ids: the tokens as the model wrote them, named by the pieces of the streamed answer (stream.response.lines, one chunk per token). The token that ends a reply is not among them: this endpoint neither reports nor counts it. token_ids_of_text: the text tokenized again, to compare with. There are no log-probabilities on this endpoint.",
+  "token_ids": [24352, 198, 48981, 198, 19002, 20715, 198, 63952],
+  "count_matches_usage": true,
+  "stream_gives_the_same_reply": true,
+  "token_ids_of_text": [24352, 198, 48981, 198, 19002, 20715, 198, 63952],
+  "same_as_the_text_tokenized": true,
+  "length_matches_usage": true,
+  "safe": {
+   "margin": 1.0,
+   "count": 8,
+   "steps_with_logprob": 8,
+   "positions": [0, 1, 2, 3, 4, 5, 6, 7],
+   "expected_ids": [24352, 198, 48981, 198, 19002, 20715, 198, 63952],
+   "expected_is_written": true,
+   "not_safe": [],
+   "unknown": [],
+   "greedy_prefix": 8,
+   "from": "chat/10_chat_format.json: the same prompt ids and the same written tokens through the chat endpoint, which gives log-probabilities"
+  }
+ },
+ "server_side": {"other_requests_running_at_start": 0, "other_requests_meanwhile": 0, "request_record": {"finish": "stop", "prompt_tokens": 35, "reused": 30, "output_tokens": 8, "drafts_offered": 6, "drafts_accepted": 6}}
+}

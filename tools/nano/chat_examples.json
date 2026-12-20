@@ -1,0 +1,1788 @@
+{
+ "prompts": [
+  {
+   "title": "1 single user turn, default effort",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "How many primes are there below 100?"
+     }
+    ]
+   },
+   "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]How many primes are there below 100?[/INST]",
+   "segments": [
+    {
+     "kind": "S",
+     "text": "<s>",
+     "ids": [
+      1
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[MODEL_SETTINGS]",
+     "ids": [
+      36
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "{\"reasoning_effort\": \"high\"}",
+     "ids": [
+      3745,
+      69242,
+      1322,
+      7435,
+      1719,
+      1449,
+      1557,
+      1418,
+      34037,
+      23665
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/MODEL_SETTINGS]",
+     "ids": [
+      37
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[INST]",
+     "ids": [
+      3
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "How many primes are there below 100?",
+     "ids": [
+      14137,
+      5750,
+      63427,
+      1907,
+      3223,
+      10337,
+      1032,
+      2270,
+      1063
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/INST]",
+     "ids": [
+      4
+     ]
+    }
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    14137,
+    5750,
+    63427,
+    1907,
+    3223,
+    10337,
+    1032,
+    2270,
+    1063,
+    4
+   ],
+   "reply": {
+    "text": "[THINK]Count them: 2, 3, 5, 7, ... there are 25.[/THINK]There are 25 primes below 100.</s>",
+    "ids": [
+     34,
+     6957,
+     4360,
+     1058,
+     1032,
+     1050,
+     1044,
+     1032,
+     1051,
+     1044,
+     1032,
+     1053,
+     1044,
+     1032,
+     1055,
+     1044,
+     3278,
+     3223,
+     1907,
+     1032,
+     1964,
+     1046,
+     35,
+     14570,
+     1907,
+     1032,
+     1964,
+     63427,
+     10337,
+     1032,
+     2270,
+     1046,
+     2
+    ],
+    "parsed": {
+     "reasoning": "Count them: 2, 3, 5, 7, ... there are 25.",
+     "content": "There are 25 primes below 100.",
+     "tool_calls": [],
+     "finish_reason": "stop"
+    }
+   }
+  },
+  {
+   "title": "2 system prompt, low effort, no thinking in the reply",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "You are a terse assistant."
+     },
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "reasoning_effort": "low"
+   },
+   "text": "<s>[SYSTEM_PROMPT]You are a terse assistant.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]Say hi.[/INST]",
+   "segments": [
+    {
+     "kind": "S",
+     "text": "<s>",
+     "ids": [
+      1
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[SYSTEM_PROMPT]",
+     "ids": [
+      17
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "You are a terse assistant.",
+     "ids": [
+      8683,
+      1907,
+      1263,
+      1265,
+      14716,
+      23605,
+      1046
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/SYSTEM_PROMPT]",
+     "ids": [
+      18
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[MODEL_SETTINGS]",
+     "ids": [
+      36
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "{\"reasoning_effort\": \"low\"}",
+     "ids": [
+      3745,
+      69242,
+      1322,
+      7435,
+      1719,
+      1449,
+      1557,
+      1418,
+      2358,
+      23665
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/MODEL_SETTINGS]",
+     "ids": [
+      37
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[INST]",
+     "ids": [
+      3
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "Say hi.",
+     "ids": [
+      83906,
+      8892,
+      1046
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/INST]",
+     "ids": [
+      4
+     ]
+    }
+   ],
+   "ids": [
+    1,
+    17,
+    8683,
+    1907,
+    1263,
+    1265,
+    14716,
+    23605,
+    1046,
+    18,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    2358,
+    23665,
+    37,
+    3,
+    83906,
+    8892,
+    1046,
+    4
+   ],
+   "reply": {
+    "text": "Hi.</s>",
+    "ids": [
+     25415,
+     1046,
+     2
+    ],
+    "parsed": {
+     "reasoning": null,
+     "content": "Hi.",
+     "tool_calls": [],
+     "finish_reason": "stop"
+    }
+   }
+  },
+  {
+   "title": "3 multi-turn, past thinking sent back as reasoning_content",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is 2+2?"
+     },
+     {
+      "role": "assistant",
+      "reasoning_content": "Simple sum.",
+      "content": "4"
+     },
+     {
+      "role": "user",
+      "content": "And times 3?"
+     }
+    ],
+    "reasoning_effort": "max"
+   },
+   "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]What is 2+2?[/INST][THINK]Simple sum.[/THINK]4</s>[INST]And times 3?[/INST]",
+   "segments": [
+    {
+     "kind": "S",
+     "text": "<s>",
+     "ids": [
+      1
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[MODEL_SETTINGS]",
+     "ids": [
+      36
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "{\"reasoning_effort\": \"max\"}",
+     "ids": [
+      3745,
+      69242,
+      1322,
+      7435,
+      1719,
+      1449,
+      1557,
+      1418,
+      5332,
+      23665
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/MODEL_SETTINGS]",
+     "ids": [
+      37
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[INST]",
+     "ids": [
+      3
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "What is 2+2?",
+     "ids": [
+      14603,
+      1460,
+      1032,
+      1050,
+      1043,
+      1050,
+      1063
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/INST]",
+     "ids": [
+      4
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[THINK]",
+     "ids": [
+      34
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "Simple sum.",
+     "ids": [
+      35687,
+      4592,
+      1046
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/THINK]",
+     "ids": [
+      35
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "4",
+     "ids": [
+      1052
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "</s>",
+     "ids": [
+      2
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[INST]",
+     "ids": [
+      3
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "And times 3?",
+     "ids": [
+      6890,
+      9314,
+      1032,
+      1051,
+      1063
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/INST]",
+     "ids": [
+      4
+     ]
+    }
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    5332,
+    23665,
+    37,
+    3,
+    14603,
+    1460,
+    1032,
+    1050,
+    1043,
+    1050,
+    1063,
+    4,
+    34,
+    35687,
+    4592,
+    1046,
+    35,
+    1052,
+    2,
+    3,
+    6890,
+    9314,
+    1032,
+    1051,
+    1063,
+    4
+   ]
+  },
+  {
+   "title": "4 tools: call, result, final answer",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Weather in Paris?"
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "reasoning_content": "Use the tool.",
+      "tool_calls": [
+       {
+        "id": "call_abcdef123",
+        "type": "function",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\":\"Paris\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_abcdef123",
+      "content": "Sunny, 22°C"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the current weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "text": "<s>[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather in Paris?[/INST][THINK]Use the tool.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}</s>[TOOL_RESULTS]Sunny, 22°C[/TOOL_RESULTS]",
+   "segments": [
+    {
+     "kind": "S",
+     "text": "<s>",
+     "ids": [
+      1
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[AVAILABLE_TOOLS]",
+     "ids": [
+      5
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}]",
+     "ids": [
+      1091,
+      3745,
+      4999,
+      1557,
+      1418,
+      3980,
+      1588,
+      1418,
+      3980,
+      1557,
+      6333,
+      2061,
+      1557,
+      1418,
+      1751,
+      1095,
+      45333,
+      1588,
+      1418,
+      8490,
+      1557,
+      1418,
+      4180,
+      1327,
+      4606,
+      29317,
+      1476,
+      1263,
+      11205,
+      11069,
+      1418,
+      27766,
+      1557,
+      6333,
+      4999,
+      1557,
+      1418,
+      6692,
+      1588,
+      1418,
+      58455,
+      1557,
+      6333,
+      27348,
+      1557,
+      6333,
+      4999,
+      1557,
+      1418,
+      3711,
+      23665,
+      2424,
+      1418,
+      21036,
+      1557,
+      10003,
+      27348,
+      6230,
+      3500,
+      11686
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/AVAILABLE_TOOLS]",
+     "ids": [
+      6
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[MODEL_SETTINGS]",
+     "ids": [
+      36
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "{\"reasoning_effort\": \"high\"}",
+     "ids": [
+      3745,
+      69242,
+      1322,
+      7435,
+      1719,
+      1449,
+      1557,
+      1418,
+      34037,
+      23665
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/MODEL_SETTINGS]",
+     "ids": [
+      37
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[INST]",
+     "ids": [
+      3
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "Weather in Paris?",
+     "ids": [
+      54892,
+      1320,
+      13125,
+      1063
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/INST]",
+     "ids": [
+      4
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[THINK]",
+     "ids": [
+      34
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "Use the tool.",
+     "ids": [
+      17379,
+      1327,
+      6689,
+      1046
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/THINK]",
+     "ids": [
+      35
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[TOOL_CALLS]",
+     "ids": [
+      9
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "get_weather",
+     "ids": [
+      1751,
+      1095,
+      45333
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[ARGS]",
+     "ids": [
+      32
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "{\"city\": \"Paris\"}",
+     "ids": [
+      3745,
+      27348,
+      1557,
+      1418,
+      65852,
+      23665
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "</s>",
+     "ids": [
+      2
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[TOOL_RESULTS]",
+     "ids": [
+      7
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "Sunny, 22°C",
+     "ids": [
+      51182,
+      7167,
+      1044,
+      1032,
+      2251,
+      21378
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/TOOL_RESULTS]",
+     "ids": [
+      8
+     ]
+    }
+   ],
+   "ids": [
+    1,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    4180,
+    1327,
+    4606,
+    29317,
+    1476,
+    1263,
+    11205,
+    11069,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    6230,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    54892,
+    1320,
+    13125,
+    1063,
+    4,
+    34,
+    17379,
+    1327,
+    6689,
+    1046,
+    35,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    65852,
+    23665,
+    2,
+    7,
+    51182,
+    7167,
+    1044,
+    1032,
+    2251,
+    21378,
+    8
+   ],
+   "reply": {
+    "text": "The weather in Paris is sunny, 22°C.</s>",
+    "ids": [
+     2599,
+     29317,
+     1320,
+     13125,
+     1460,
+     153723,
+     1044,
+     1032,
+     2251,
+     21378,
+     1046,
+     2
+    ],
+    "parsed": {
+     "reasoning": null,
+     "content": "The weather in Paris is sunny, 22°C.",
+     "tool_calls": [],
+     "finish_reason": "stop"
+    }
+   }
+  },
+  {
+   "title": "5 two calls in one turn, results sent in the other order",
+   "request": {
+    "messages": [
+     {
+      "role": "system",
+      "content": "Answer in English."
+     },
+     {
+      "role": "user",
+      "content": "Paris and Rome?"
+     },
+     {
+      "role": "assistant",
+      "content": "Checking both.",
+      "tool_calls": [
+       {
+        "id": "aaaaaaaaa",
+        "function": {
+         "name": "get_weather",
+         "arguments": {
+          "city": "Paris"
+         }
+        }
+       },
+       {
+        "id": "bbbbbbbbb",
+        "function": {
+         "name": "get_weather",
+         "arguments": "{\"city\": \"Rome\"}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "bbbbbbbbb",
+      "content": "Rain"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "aaaaaaaaa",
+      "content": "Sun"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_weather",
+       "description": "Get the current weather for a city.",
+       "parameters": {
+        "type": "object",
+        "properties": {
+         "city": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "city"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "text": "<s>[SYSTEM_PROMPT]Answer in English.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Paris and Rome?[/INST]Checking both.[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Rome\"}</s>[TOOL_RESULTS]Sun[/TOOL_RESULTS][TOOL_RESULTS]Rain[/TOOL_RESULTS]",
+   "segments": [
+    {
+     "kind": "S",
+     "text": "<s>",
+     "ids": [
+      1
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[SYSTEM_PROMPT]",
+     "ids": [
+      17
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "Answer in English.",
+     "ids": [
+      22566,
+      1320,
+      12938,
+      1046
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/SYSTEM_PROMPT]",
+     "ids": [
+      18
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[AVAILABLE_TOOLS]",
+     "ids": [
+      5
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "[{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}]",
+     "ids": [
+      1091,
+      3745,
+      4999,
+      1557,
+      1418,
+      3980,
+      1588,
+      1418,
+      3980,
+      1557,
+      6333,
+      2061,
+      1557,
+      1418,
+      1751,
+      1095,
+      45333,
+      1588,
+      1418,
+      8490,
+      1557,
+      1418,
+      4180,
+      1327,
+      4606,
+      29317,
+      1476,
+      1263,
+      11205,
+      11069,
+      1418,
+      27766,
+      1557,
+      6333,
+      4999,
+      1557,
+      1418,
+      6692,
+      1588,
+      1418,
+      58455,
+      1557,
+      6333,
+      27348,
+      1557,
+      6333,
+      4999,
+      1557,
+      1418,
+      3711,
+      23665,
+      2424,
+      1418,
+      21036,
+      1557,
+      10003,
+      27348,
+      6230,
+      3500,
+      11686
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/AVAILABLE_TOOLS]",
+     "ids": [
+      6
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[MODEL_SETTINGS]",
+     "ids": [
+      36
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "{\"reasoning_effort\": \"high\"}",
+     "ids": [
+      3745,
+      69242,
+      1322,
+      7435,
+      1719,
+      1449,
+      1557,
+      1418,
+      34037,
+      23665
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/MODEL_SETTINGS]",
+     "ids": [
+      37
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[INST]",
+     "ids": [
+      3
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "Paris and Rome?",
+     "ids": [
+      65852,
+      1413,
+      32709,
+      1063
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/INST]",
+     "ids": [
+      4
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "Checking both.",
+     "ids": [
+      142785,
+      5582,
+      1046
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[TOOL_CALLS]",
+     "ids": [
+      9
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "get_weather",
+     "ids": [
+      1751,
+      1095,
+      45333
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[ARGS]",
+     "ids": [
+      32
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "{\"city\": \"Paris\"}",
+     "ids": [
+      3745,
+      27348,
+      1557,
+      1418,
+      65852,
+      23665
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[TOOL_CALLS]",
+     "ids": [
+      9
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "get_weather",
+     "ids": [
+      1751,
+      1095,
+      45333
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[ARGS]",
+     "ids": [
+      32
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "{\"city\": \"Rome\"}",
+     "ids": [
+      3745,
+      27348,
+      1557,
+      1418,
+      1082,
+      2288,
+      23665
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "</s>",
+     "ids": [
+      2
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[TOOL_RESULTS]",
+     "ids": [
+      7
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "Sun",
+     "ids": [
+      51182
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/TOOL_RESULTS]",
+     "ids": [
+      8
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[TOOL_RESULTS]",
+     "ids": [
+      7
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "Rain",
+     "ids": [
+      121796
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/TOOL_RESULTS]",
+     "ids": [
+      8
+     ]
+    }
+   ],
+   "ids": [
+    1,
+    17,
+    22566,
+    1320,
+    12938,
+    1046,
+    18,
+    5,
+    1091,
+    3745,
+    4999,
+    1557,
+    1418,
+    3980,
+    1588,
+    1418,
+    3980,
+    1557,
+    6333,
+    2061,
+    1557,
+    1418,
+    1751,
+    1095,
+    45333,
+    1588,
+    1418,
+    8490,
+    1557,
+    1418,
+    4180,
+    1327,
+    4606,
+    29317,
+    1476,
+    1263,
+    11205,
+    11069,
+    1418,
+    27766,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    6692,
+    1588,
+    1418,
+    58455,
+    1557,
+    6333,
+    27348,
+    1557,
+    6333,
+    4999,
+    1557,
+    1418,
+    3711,
+    23665,
+    2424,
+    1418,
+    21036,
+    1557,
+    10003,
+    27348,
+    6230,
+    3500,
+    11686,
+    6,
+    36,
+    3745,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    65852,
+    1413,
+    32709,
+    1063,
+    4,
+    142785,
+    5582,
+    1046,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    65852,
+    23665,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    1082,
+    2288,
+    23665,
+    2,
+    7,
+    51182,
+    8,
+    7,
+    121796,
+    8
+   ]
+  },
+  {
+   "title": "6 consecutive user messages merged, JSON response format",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "First part."
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": "Second "
+       },
+       {
+        "type": "text",
+        "text": "part."
+       }
+      ]
+     }
+    ],
+    "response_format": {
+     "type": "json_object"
+    }
+   },
+   "text": "<s>[MODEL_SETTINGS]{\"json_schema\": {\"anyOf\": [{\"type\": \"object\"}, {\"type\": \"array\"}]}, \"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]First part.\n\nSecond part.[/INST]",
+   "segments": [
+    {
+     "kind": "S",
+     "text": "<s>",
+     "ids": [
+      1
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[MODEL_SETTINGS]",
+     "ids": [
+      36
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "{\"json_schema\": {\"anyOf\": [{\"type\": \"object\"}, {\"type\": \"array\"}]}, \"reasoning_effort\": \"high\"}",
+     "ids": [
+      3745,
+      7928,
+      90526,
+      1557,
+      6333,
+      3146,
+      5644,
+      1557,
+      80322,
+      4999,
+      1557,
+      1418,
+      6692,
+      10274,
+      6333,
+      4999,
+      1557,
+      1418,
+      4744,
+      171811,
+      2424,
+      1418,
+      69242,
+      1322,
+      7435,
+      1719,
+      1449,
+      1557,
+      1418,
+      34037,
+      23665
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/MODEL_SETTINGS]",
+     "ids": [
+      37
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[INST]",
+     "ids": [
+      3
+     ]
+    },
+    {
+     "kind": "D",
+     "text": "First part.\n\nSecond part.",
+     "ids": [
+      12826,
+      2134,
+      1369,
+      17744,
+      2134,
+      1046
+     ]
+    },
+    {
+     "kind": "S",
+     "text": "[/INST]",
+     "ids": [
+      4
+     ]
+    }
+   ],
+   "ids": [
+    1,
+    36,
+    3745,
+    7928,
+    90526,
+    1557,
+    6333,
+    3146,
+    5644,
+    1557,
+    80322,
+    4999,
+    1557,
+    1418,
+    6692,
+    10274,
+    6333,
+    4999,
+    1557,
+    1418,
+    4744,
+    171811,
+    2424,
+    1418,
+    69242,
+    1322,
+    7435,
+    1719,
+    1449,
+    1557,
+    1418,
+    34037,
+    23665,
+    37,
+    3,
+    12826,
+    2134,
+    1369,
+    17744,
+    2134,
+    1046,
+    4
+   ]
+  }
+ ],
+ "replies": [
+  {
+   "title": "think, then a call",
+   "reply": "[THINK]Use the tool.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}</s>",
+   "ids": [
+    34,
+    17379,
+    1327,
+    6689,
+    1046,
+    35,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    65852,
+    23665,
+    2
+   ],
+   "parsed": {
+    "reasoning": "Use the tool.",
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Paris\"}"
+     }
+    ],
+    "finish_reason": "tool_calls"
+   }
+  },
+  {
+   "title": "text, two calls",
+   "reply": "Checking both.[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Rome\"}</s>",
+   "ids": [
+    142785,
+    5582,
+    1046,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    65852,
+    23665,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    1082,
+    2288,
+    23665,
+    2
+   ],
+   "parsed": {
+    "reasoning": null,
+    "content": "Checking both.",
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Paris\"}"
+     },
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Rome\"}"
+     }
+    ],
+    "finish_reason": "tool_calls"
+   }
+  },
+  {
+   "title": "call straight from the thinking",
+   "reply": "[THINK]need data [TOOL_CALLS]get_weather[ARGS]{\"city\": \"Oslo\"} trailing</s>",
+   "ids": [
+    34,
+    56362,
+    2512,
+    1032,
+    9,
+    1751,
+    1095,
+    45333,
+    32,
+    3745,
+    27348,
+    1557,
+    1418,
+    13508,
+    1471,
+    23665,
+    103715,
+    2
+   ],
+   "parsed": {
+    "reasoning": "need data",
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Oslo\"}"
+     }
+    ],
+    "finish_reason": "tool_calls"
+   }
+  },
+  {
+   "title": "text around a think block",
+   "reply": "Before\n[THINK]r[/THINK]\nAfter</s>",
+   "ids": [
+    24063,
+    1010,
+    34,
+    1114,
+    35,
+    1010,
+    16355,
+    2
+   ],
+   "parsed": {
+    "reasoning": "r",
+    "content": "Before\n\nAfter",
+    "tool_calls": [],
+    "finish_reason": "stop"
+   }
+  },
+  {
+   "title": "stray end of thinking, [ARGS] outside a call",
+   "reply": "[/THINK]x [ARGS] y</s>",
+   "ids": [
+    35,
+    1120,
+    1032,
+    32,
+    1431,
+    2
+   ],
+   "parsed": {
+    "reasoning": null,
+    "content": "x [ARGS] y",
+    "tool_calls": [],
+    "finish_reason": "stop"
+   }
+  },
+  {
+   "title": "name{args} without [ARGS]",
+   "reply": "[TOOL_CALLS]get_weather{\"city\": \"Nice\"}</s>",
+   "ids": [
+    9,
+    1751,
+    1095,
+    45333,
+    3745,
+    27348,
+    1557,
+    1418,
+    143906,
+    23665,
+    2
+   ],
+   "parsed": {
+    "reasoning": null,
+    "content": null,
+    "tool_calls": [
+     {
+      "name": "get_weather",
+      "arguments": "{\"city\": \"Nice\"}"
+     }
+    ],
+    "finish_reason": "tool_calls"
+   }
+  },
+  {
+   "title": "cut by the token limit",
+   "reply": "[THINK]long thought   ",
+   "ids": [
+    34,
+    11124,
+    13145,
+    1284
+   ],
+   "parsed": {
+    "reasoning": "long thought",
+    "content": null,
+    "tool_calls": [],
+    "finish_reason": "length"
+   }
+  },
+  {
+   "title": "marker text written as ordinary tokens",
+   "reply": "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"X\"}</s>",
+   "ids": [
+    1091,
+    6360,
+    4450,
+    91696,
+    1083,
+    1093,
+    1751,
+    1095,
+    45333,
+    1091,
+    2471,
+    19053,
+    1093,
+    3745,
+    27348,
+    1557,
+    1418,
+    1088,
+    23665,
+    2
+   ],
+   "parsed": {
+    "reasoning": null,
+    "content": "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"X\"}",
+    "tool_calls": [],
+    "finish_reason": "stop"
+   }
+  }
+ ]
+}

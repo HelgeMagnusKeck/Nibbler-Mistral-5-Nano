@@ -1,0 +1,1077 @@
+// weights.cpp - where every Nano tensor goes and the read loop that puts it there. Rules, in order:
+//   vision_*, patch_merger, pre_mm_projector_norm, *.qscale_weight,           not read
+//   mtp_* (unless the mtp option)
+//   tok_embeddings                                                           mapped host (one row per token)
+//   [mtp_]layers.m.experts.e.w{1,2}.weight                                    device, fragment order (kern/prod)
+//   layers.m.experts.e.w{1,2}.weight_scale                                    device, E8M0 as shipped into the first
+//                                                                             half of the NVFP4 scale slot (expert.cu
+//                                                                             rewrites it in place)
+//   GDP wq | wk | wv | wo_gate | w_decay | w_beta, DSA (and MTP) wq | wk | wv, device, back to back (one product each)
+//   and indexer.wk | indexer.weights_proj
+//   everything else                                                           device, as stored, 256-aligned
+// Linears quantized at load (trunk8 / head8 K8, trunk4 NVFP4) are staged instead: their BF16 rows into a staging
+// buffer, a pass of reads at a time (at most stage_batch bytes), each pass followed by the quantization of its matrices
+// into their regions; the staging buffer is freed after the last pass. trunk4 matrices held by the side file
+// (trunk4_file, calibrated values) are read from it after that, laid out on the host; their BF16 is not read.
+// Reads: unbuffered 4 MiB blocks (src/load ReadQueue) into a ring of pinned mapped buffers, one conversion kernel per
+// block (convert.cu: 16-bit units, since most tensors of these shards lie at offsets of 2 mod 4), as src/load does for
+// Qwen.
+#include "src/nano/weights.h"
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <deque>
+#include <format>
+
+#include "src/json/json.h"
+#include "src/load/reader.h"
+#include "src/nano/convert.h"
+#include "src/nano/dims.h"
+#include "src/nano/expert.h"
+#include "src/nano/moe_sparse.h"
+
+namespace fp4::nano {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+double seconds(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
+
+constexpr uint64_t kAlign = 256;
+constexpr uint64_t align_up(uint64_t x, uint64_t a) { return (x + a - 1) & ~(a - 1); }
+
+bool eat(std::string_view& s, std::string_view prefix) {
+    if (!s.starts_with(prefix)) return false;
+    s.remove_prefix(prefix.size());
+    return true;
+}
+
+bool eat_int(std::string_view& s, int& out) {
+    auto r = std::from_chars(s.data(), s.data() + s.size(), out);
+    if (r.ec != std::errc() || r.ptr == s.data()) return false;
+    s.remove_prefix(static_cast<size_t>(r.ptr - s.data()));
+    return true;
+}
+
+bool skipped(std::string_view n, bool mtp) {
+    return n.starts_with("vision_encoder.") || n.starts_with("vision_language_adapter.") || n.starts_with("patch_merger.") ||
+           n.starts_with("pre_mm_projector_norm.") || (n.starts_with("mtp_") && !mtp) || n.ends_with(".qscale_weight");
+}
+
+constexpr int kMtpLayer = -2;   // parse_expert's layer for the MTP head's experts
+
+// "layers.m.experts.e.w{1,2}.weight[_scale]" -> m, e, w (0, 1), scale; "mtp_layers.0.experts..." -> kMtpLayer
+bool parse_expert(std::string_view s, int& layer, int& expert, int& w, bool& scale) {
+    if (eat(s, "mtp_layers.0.")) layer = kMtpLayer;
+    else if (!eat(s, "layers.") || !eat_int(s, layer) || !eat(s, ".")) return false;
+    if (!eat(s, "experts.") || !eat_int(s, expert)) return false;
+    if (eat(s, ".w1.")) w = 0;
+    else if (eat(s, ".w2.")) w = 1;
+    else return false;
+    if (s == "weight") scale = false;
+    else if (s == "weight_scale") scale = true;
+    else return false;
+    return true;
+}
+
+bool is_shape(const model::TensorInfo& t, model::DType d, std::initializer_list<int64_t> dims) {
+    if (t.dtype != d || t.ndim != dims.size()) return false;
+    int i = 0;
+    for (int64_t x : dims)
+        if (t.shape[i++] != x) return false;
+    return true;
+}
+
+uint32_t add_region(Plan& p, std::string tag, load::Where where, uint64_t bytes) {
+    p.regions.push_back(load::Region{std::move(tag), where, bytes, nullptr, nullptr});
+    return static_cast<uint32_t>(p.regions.size() - 1);
+}
+
+// The region of a quantized matrix: K8 or NVFP4; with head_screen the K8 head's own (pinned mapped host memory).
+uint32_t qregion(const Plan& p, const QMat& q) {
+    if (q.fmt != QFmt::k8) return p.r_q4;
+    return p.r_k8h != Plan::kNone && q.first == "output.weight" ? p.r_k8h : p.r_k8;
+}
+
+uint16_t bf16_bits(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);   // round to nearest even (no NaN here)
+    return static_cast<uint16_t>(u >> 16);
+}
+float bf16_value(uint16_t b) {
+    const uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+}  // namespace
+
+uint64_t Plan::device_bytes() const {
+    uint64_t sum = 0;
+    for (size_t i = 0; i < regions.size(); ++i)
+        if (regions[i].where == load::Where::device && i != r_stage) sum = align_up(sum, kAlign) + regions[i].bytes;
+    return align_up(sum, kAlign);
+}
+
+uint64_t Plan::stage_bytes() const { return r_stage == kNone ? 0 : regions[r_stage].bytes; }
+
+cudaError_t linear(const Linear& m, const uint16_t* x16, int ldx, float* y, int ldy, int n, cudaStream_t s, bool h16) {
+    if (m.is8()) return kern::prod8_rows(m.k8, x16, ldx, y, ldy, n, nullptr, s, true, nullptr);
+    if (!m.is4()) return kern::prod_rows(m.bf, kern::XFmt::x16, x16, ldx, y, ldy, n, nullptr, s);
+    if (h16) return kern::prod_rows(m.bf, kern::XFmt::x16, x16, ldx, y, ldy, n, nullptr, s);
+    // f16 rows of the BF16 values into the scratch, in pieces of what it holds (each row its own bits whatever the
+    // piece, A1)
+    const int K = m.bf.K, piece = static_cast<int>(std::min<size_t>(m.h16_elems / static_cast<size_t>(K), static_cast<size_t>(n)));
+    if (piece < 1) return cudaErrorInvalidValue;
+    for (int r0 = 0; r0 < n; r0 += piece) {
+        const int rows = std::min(piece, n - r0);
+        cudaError_t e = kern::prod_round_rows_bh(kern::XFmt::x16, x16 + static_cast<size_t>(r0) * ldx, ldx, m.h16, K, K, rows, nullptr, s);
+        if (e == cudaSuccess) e = kern::prod_rows(m.bf, kern::XFmt::x16, m.h16, K, y + static_cast<size_t>(r0) * ldy, ldy, rows, nullptr, s);
+        if (e != cudaSuccess) return e;
+    }
+    return cudaSuccess;
+}
+
+int parse_trunk4(std::string_view text) {
+    if (text == "1" || text == "all") return static_cast<int>(kT4All);
+    if (text.empty() || text == "0" || text == "none") return 0;
+    static constexpr std::pair<std::string_view, unsigned> names[] = {{"gdp", kT4Gdp},       {"dsa", kT4Dsa},       {"dense", kT4Dense},
+                                                                      {"shared", kT4Shared}, {"latent", kT4Latent}, {"mtp", kT4Mtp}};
+    unsigned g = 0;
+    while (!text.empty()) {
+        const size_t comma = text.find(',');
+        const std::string_view name = text.substr(0, comma);
+        const auto it = std::find_if(std::begin(names), std::end(names), [&](const auto& x) { return x.first == name; });
+        if (it == std::end(names)) return -1;
+        g |= it->second;
+        text = comma == std::string_view::npos ? std::string_view() : text.substr(comma + 1);
+    }
+    return static_cast<int>(g);
+}
+
+std::string trunk4_text(unsigned g) {
+    if ((g & kT4All) == kT4All) return "all";
+    std::string s;
+    const char* names[] = {"gdp", "dsa", "dense", "shared", "latent", "mtp"};
+    for (int i = 0; i < 6; ++i)
+        if (g & (1u << i)) s += (s.empty() ? "" : ",") + std::string(names[i]);
+    return s.empty() ? "none" : s;
+}
+
+long long parse_blocks(std::string_view text) {
+    if (text.empty() || text == "none") return 0;
+    uint64_t m = 0;
+    while (!text.empty()) {
+        const size_t comma = text.find(',');
+        std::string_view item = text.substr(0, comma);
+        int a = -1, b = -1;
+        if (!eat_int(item, a)) return -1;
+        b = a;
+        if (eat(item, "-") && !eat_int(item, b)) return -1;
+        if (!item.empty() || a < 0 || b < a || b >= kBlocks) return -1;
+        for (int i = a; i <= b; ++i) m |= 1ull << i;
+        text = comma == std::string_view::npos ? std::string_view() : text.substr(comma + 1);
+    }
+    return static_cast<long long>(m);
+}
+
+std::string blocks_text(uint64_t m) {
+    std::string s;
+    for (int i = 0; i < 64; ++i) {
+        if (!(m >> i & 1)) continue;
+        int j = i;
+        while (j + 1 < 64 && (m >> (j + 1) & 1)) ++j;
+        s += (s.empty() ? "" : ",") + (j > i ? std::format("{}-{}", i, j) : std::format("{}", i));
+        i = j;
+    }
+    return s.empty() ? "none" : s;
+}
+
+uint64_t Plan::mapped_bytes() const {
+    uint64_t sum = 0;
+    for (const load::Region& r : regions)
+        if (r.where == load::Where::mapped) sum += r.bytes;
+    return sum;
+}
+
+uint64_t Plan::read_bytes() const {
+    uint64_t sum = 0;
+    for (const load::Chunk& c : chunks) sum += c.bytes;
+    return sum;
+}
+
+Result<Plan> make_plan(const std::filesystem::path& dir, int first_block, int end_block, int head_opt) {
+    PlanOptions o;
+    o.first_block = first_block, o.end_block = end_block, o.head = head_opt;
+    return make_plan(dir, o);
+}
+
+namespace {
+
+// The trunk4 group of a block linear (after "layers.N." or "mtp_layers.0.", and mtp_linear; these are the tensors
+// trunk8 stores as K8), 0 for any other tensor (the router gate and the indexer stay BF16). gdp_sub: sublayer -> GDP.
+unsigned trunk_group(std::string_view n, const std::vector<char>& gdp_sub) {
+    int layer = -1;
+    if (n == "mtp_linear.weight") return kT4Mtp;
+    const bool mtp = eat(n, "mtp_layers.0.");
+    if (!mtp && !(eat(n, "layers.") && eat_int(n, layer) && eat(n, "."))) return 0;
+    unsigned g = 0;
+    if (n == "attention.wq.weight" || n == "attention.wk.weight" || n == "attention.wv.weight" || n == "attention.wo.weight")
+        g = layer >= 0 && layer < kSublayers && gdp_sub[static_cast<size_t>(layer)] ? kT4Gdp : kT4Dsa;
+    else if (n == "attention.wo_gate.weight" || n == "attention.w_decay.weight" || n == "attention.w_beta.weight") g = kT4Gdp;
+    else if (n == "ffn.ffn.w1.weight" || n == "ffn.ffn.w2.weight") g = kT4Dense;
+    else if (n == "shared_experts.w1.weight" || n == "shared_experts.w2.weight") g = kT4Shared;
+    else if (n == "routed_expert_down_proj.weight" || n == "routed_expert_up_proj.weight") g = kT4Latent;
+    return g && mtp ? kT4Mtp : g;
+}
+
+// Bytes [offset, offset + bytes) of a file, read to `dst` (the span's first byte) of region `region`.
+struct Span {
+    uint32_t file = 0;
+    uint64_t offset = 0, bytes = 0;
+    uint32_t region = 0;
+    uint64_t dst = 0;
+    load::Layout layout = load::Layout::as_stored;
+    uint32_t cols = 0;
+};
+
+// Read blocks and pieces for `spans`, appended to p.chunks / p.pieces: needed bytes closer than 1 MiB are read as one
+// span, spans cut into aligned blocks.
+void add_chunks(Plan& p, std::vector<Span>& spans) {
+    std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) { return a.file != b.file ? a.file < b.file : a.offset < b.offset; });
+    const uint64_t B = p.block_bytes;
+    size_t i = 0;
+    while (i < spans.size()) {
+        const uint32_t f = spans[i].file;
+        size_t j = i + 1;
+        uint64_t end = spans[i].offset + spans[i].bytes;
+        while (j < spans.size() && spans[j].file == f && spans[j].offset <= end + (1u << 20)) end = std::max(end, spans[j].offset + spans[j].bytes), ++j;
+        const uint64_t span_start = spans[i].offset & ~4095ull, span_end = align_up(end, 4096);
+        size_t k = i;
+        for (uint64_t off = span_start; off < span_end; off += B) {
+            load::Chunk ch;
+            ch.file = f;
+            ch.offset = off;
+            ch.bytes = static_cast<uint32_t>(std::min(B, span_end - off));
+            ch.need = static_cast<uint32_t>(std::min(off + ch.bytes, end) - off);
+            ch.first_piece = static_cast<uint32_t>(p.pieces.size());
+            while (k < j && spans[k].offset + spans[k].bytes <= off) ++k;
+            for (size_t m = k; m < j && spans[m].offset < off + ch.bytes; ++m) {
+                const Span& it = spans[m];
+                const uint64_t s = std::max(it.offset, off), e = std::min(it.offset + it.bytes, off + ch.bytes);
+                if (e <= s) continue;
+                p.pieces.push_back(load::Piece{it.region, it.dst, s - it.offset, static_cast<uint32_t>(s - off), static_cast<uint32_t>(e - s),
+                                               it.layout, it.cols});
+            }
+            ch.pieces = static_cast<uint32_t>(p.pieces.size()) - ch.first_piece;
+            p.max_pieces = std::max(p.max_pieces, ch.pieces);
+            p.chunks.push_back(ch);
+        }
+        i = j;
+    }
+}
+
+// The trunk4 side file's header: every NVFP4 matrix whose tensors (members, in row order) are all there - codes U8
+// [rows][K/2], scales F8_E4M3 [rows][K/16], scale2 F32 [] each - is marked from_file, its tensors' offsets go to
+// t4_parts and its BF16 tensors are not read. A matrix with only some of its tensors there is an error.
+Result<void> plan_side_file(Plan& p, const std::vector<std::vector<size_t>>& members) {
+    const std::filesystem::path& path = p.t4_file;
+#ifdef _MSC_VER
+    std::FILE* f = _wfopen(path.c_str(), L"rb");
+#else
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+#endif
+    if (!f) return fail("cannot open the trunk4 file {}", path.string());
+    uint64_t n = 0;
+    std::string text;
+    const bool got = std::fread(&n, 8, 1, f) == 1 && n > 0 && n < (1u << 30) && (text.resize(n), std::fread(text.data(), 1, n, f) == n);
+    std::fclose(f);
+    std::error_code ec;
+    const uint64_t size = std::filesystem::file_size(path, ec);
+    json::Document doc;
+    json::ParseOptions po;
+    po.max_nodes = 1u << 22;
+    if (!got || ec || !doc.parse(text, po) || !doc.root().is_object()) return fail("{}: not a safetensors file", path.string());
+    const uint64_t base = 8 + n;
+    // dtype, shape and file range of a tensor, if present and inside the file
+    auto find = [&](const std::string& name, std::string_view dtype, std::initializer_list<int64_t> shape, uint64_t& at) -> int {
+        const json::Value* v = doc.root().find(name);
+        if (!v) return 0;
+        const json::Value& offs = (*v)["data_offsets"];
+        const auto dims = (*v)["shape"].items();
+        bool ok = (*v)["dtype"].as_string() == dtype && dims.size() == shape.size() && offs.size() == 2;
+        size_t k = 0;
+        for (int64_t d : shape) ok = ok && dims[k++].as_int64() == d;
+        uint64_t elems = 1;
+        for (int64_t d : shape) elems *= static_cast<uint64_t>(d);
+        const uint64_t a = ok ? static_cast<uint64_t>(offs[size_t{0}].as_int64()) : 0, b = ok ? static_cast<uint64_t>(offs[size_t{1}].as_int64()) : 0;
+        const uint64_t want = elems * (dtype == "F32" ? 4 : 1);
+        if (!ok || b - a != want || base + b > size) return -1;
+        at = base + a;
+        return 1;
+    };
+    const auto& tensors = p.index.tensors();
+    for (size_t qi = 0; qi < p.qmats.size(); ++qi) {
+        QMat& q = p.qmats[qi];
+        if (q.fmt != QFmt::nvfp4) continue;
+        std::vector<T4Part> parts;
+        int found = 0;
+        for (size_t i : members[qi]) {
+            const model::TensorInfo& t = tensors[i];
+            const std::string& w = t.name;   // "<name>.weight"
+            const int rows = static_cast<int>(t.shape[0]);
+            T4Part part{static_cast<int>(qi), rows, 0, 0, 0};
+            const int c1 = find(w, "U8", {rows, q.K / 2}, part.codes), c2 = find(w + "_scale", "F8_E4M3", {rows, q.K / 16}, part.scales),
+                      c3 = find(w + "_scale_2", "F32", {}, part.scale2);
+            if (c1 < 0 || c2 < 0 || c3 < 0 || c1 + c2 + c3 == 1 || c1 + c2 + c3 == 2)
+                return fail("{}: {} is there but not as codes U8 {}x{}, scales F8_E4M3 {}x{} and scale2 F32", path.string(), w, rows, q.K / 2, rows,
+                            q.K / 16);
+            if (c1) ++found, parts.push_back(part);
+        }
+        if (found == 0) continue;
+        if (found != static_cast<int>(members[qi].size()))
+            return fail("{}: {} of the {} tensors of the matrix {} (one scale2) are there", path.string(), found, members[qi].size(), q.first);
+        q.from_file = true;
+        ++p.n_t4_file;
+        for (size_t i : members[qi]) p.placed[i] = load::Placed{};   // not read
+        p.t4_parts.insert(p.t4_parts.end(), parts.begin(), parts.end());
+    }
+    return {};
+}
+
+}  // namespace
+
+Result<Plan> make_plan(const std::filesystem::path& dir, const PlanOptions& o) {
+    int first_block = o.first_block, end_block = o.end_block;
+    const int head_opt = o.head;
+    Plan p;
+    p.dir = dir;
+    {
+        auto c = load_config(dir / "params.json");
+        if (!c) return std::unexpected(c.error());
+        p.config = std::move(*c);
+        auto idx = model::TensorIndex::open(dir);
+        if (!idx) return std::unexpected(idx.error());
+        p.index = std::move(*idx);
+    }
+    const Config& c = p.config;
+    const int nb = static_cast<int>(c.blocks.size());
+    if (end_block < 1 || end_block > nb) end_block = nb;
+    if (first_block < 0 || first_block >= end_block) return fail("block range {}..{} is empty", first_block, end_block);
+    p.first_block = first_block;
+    p.end_block = end_block;
+    const bool head = head_opt < 0 ? end_block == nb : head_opt > 0, embed = first_block == 0;
+    p.head = head;
+    // the sublayers loaded: [mixer of first, mixer of end) (a dense FFN's index lies before the next block's mixer)
+    const int lo = c.blocks[static_cast<size_t>(first_block)].mixer,
+              limit = end_block == nb ? kSublayers : c.blocks[static_cast<size_t>(end_block)].mixer;
+    p.moe_first = -1;
+    for (int b = first_block; b < end_block; ++b)
+        if (c.blocks[static_cast<size_t>(b)].ffn == Ffn::moe) {
+            if (p.moe_first < 0) p.moe_first = c.blocks[static_cast<size_t>(b)].moe;
+            ++p.moe_layers;
+        }
+    if (p.moe_first < 0) p.moe_first = 0;
+    if (o.mtp && (!embed || !head)) return fail("the MTP head needs block 0 and the output head");
+    p.mtp = o.mtp;
+    p.moe_sparse = o.moe_sparse;
+    const uint64_t nmoe = static_cast<uint64_t>(p.expert_layers());
+    p.r_dense = add_region(p, "weights: BF16 trunk as stored", load::Where::device, 0);
+    p.r_codes = add_region(p, "weights: expert codes (fragment order)", load::Where::device, nmoe * kExperts * kExpertCodes);
+    p.r_scales = add_region(p, "weights: expert scales (NVFP4, fragment order)", load::Where::device, nmoe * kExperts * kExpertScales);
+    p.r_scale2 = add_region(p, "weights: expert scale2", load::Where::device, nmoe * kExperts * 2 * 4);
+    p.r_embed = add_region(p, "host: token embedding", load::Where::mapped, 0);
+    const unsigned t4 = o.trunk4 & kT4All;
+    if (o.trunk8 || o.head8 || t4) p.r_stage = add_region(p, "loader: BF16 staging of the quantized linears (freed after the load)", load::Where::device, 0);
+    if (o.trunk8 || o.head8) p.r_k8 = add_region(p, "weights: K8 linears (int8 rows, row scales)", load::Where::device, 0);
+    if (o.head_screen) {   // head_screen.h: the exact K8 rows on the host, the screen and its bounds on the device
+        if (!o.head8 || !head) return fail("head_screen needs head8 and the output head");
+        p.r_k8h = add_region(p, "host: K8 output head (the head screen's exact rows)", load::Where::mapped, 0);
+        p.r_hs = add_region(p, "weights: NVFP4 head screen and bounds", load::Where::device, head_screen_bytes());
+    }
+    if (t4) {
+        p.r_q4 = add_region(p, "weights: NVFP4 linears (codes, E4M3 scales; fragment order)", load::Where::device, 0);
+        p.r_q4s = add_region(p, "weights: NVFP4 linears' amax and scale2", load::Where::device, 0);
+        p.r_h16 = add_region(p, "work: f16 rows for the NVFP4 linears", load::Where::device, 0);
+    }
+    p.t4_search = o.t4_search;
+    p.t4_skip = o.trunk4_skip;
+    p.t4_file = o.trunk4_file;
+    std::vector<char> gdp_sub(kSublayers, 0);
+    std::vector<int> block_of(kSublayers, -1);   // tensor layer -> block: mixer and MoE tensors carry the mixer's index, dense the FFN's
+    for (size_t bi = 0; bi < c.blocks.size(); ++bi) {
+        const Block& b = c.blocks[bi];
+        if (b.kind == Mixer::gdp) gdp_sub[static_cast<size_t>(b.mixer)] = 1;
+        block_of[static_cast<size_t>(b.mixer)] = static_cast<int>(bi);
+        if (b.ffn_sublayer >= 0) block_of[static_cast<size_t>(b.ffn_sublayer)] = static_cast<int>(bi);
+    }
+    auto t4_skipped = [&](std::string_view n) {   // a tensor of a block trunk4 leaves out
+        int layer;
+        if (!eat(n, "layers.") || !eat_int(n, layer) || layer < 0 || layer >= kSublayers) return false;
+        const int b = block_of[static_cast<size_t>(layer)];
+        return b >= 0 && b < 64 && (o.trunk4_skip >> b & 1u);
+    };
+    // 0: BF16 as stored, 1: K8, 2: NVFP4 (trunk4 before trunk8).
+    auto fmt_of = [&](std::string_view n) -> int {
+        if (n == "output.weight") return o.head8 ? 1 : 0;
+        const unsigned g = trunk_group(n, gdp_sub);
+        if (!g) return 0;
+        if ((t4 & g) && !t4_skipped(n)) return 2;
+        return o.trunk8 ? 1 : 0;
+    };
+
+    const auto& tensors = p.index.tensors();
+    p.placed.resize(tensors.size());
+    std::vector<int> moe_of(kSublayers, -1);
+    for (int bi = first_block; bi < end_block; ++bi) {
+        const Block& b = c.blocks[static_cast<size_t>(bi)];
+        if (b.ffn == Ffn::moe) moe_of[static_cast<size_t>(b.mixer)] = b.moe - p.moe_first;   // slot in the expert regions
+    }
+    std::vector<uint8_t> filled(static_cast<size_t>(nmoe) * kExperts * 4, 0);
+    // A tensor of a sublayer that is not loaded, or of the head when not all blocks are.
+    auto not_loaded = [&](std::string_view n) {
+        int layer;
+        if (n.starts_with("mtp_")) return !p.mtp;
+        if (eat(n, "layers.")) return !eat_int(n, layer) || layer < lo || layer >= limit;
+        return n == "tok_embeddings.weight" ? !embed : !head;
+    };
+
+    auto place_dense = [&](size_t i) {
+        load::Region& r = p.regions[p.r_dense];
+        r.bytes = align_up(r.bytes, kAlign);
+        p.placed[i] = {p.r_dense, r.bytes, load::Where::device, load::Layout::as_stored, 0};
+        r.bytes += tensors[i].bytes;
+    };
+    // A quantized matrix's tensors go to the staging buffer (their offsets there are set per pass, below).
+    std::vector<std::vector<size_t>> members;   // per QMat: its tensors in row order
+    auto add_qmat = [&](const std::string& first, int fmt, int M, int K, std::vector<size_t> mem) -> QMat& {
+        for (size_t i : mem) p.placed[i] = {p.r_stage, 0, load::Where::device, load::Layout::as_stored, 0};
+        QMat q;
+        q.first = first, q.fmt = fmt == 2 ? QFmt::nvfp4 : QFmt::k8, q.M = M, q.K = K;
+        p.qmats.push_back(std::move(q));
+        members.push_back(std::move(mem));
+        return p.qmats.back();
+    };
+    // 1. The fused input products, in block order (then the MTP head's): their tensors back to back (every row is
+    // 6,144 bytes, a multiple of the alignment, so nothing is padded between them). Quantized: all of them one matrix.
+    for (int bi = first_block; bi < end_block + (p.mtp ? 1 : 0); ++bi) {
+        const bool mtp_block = bi == end_block;   // the MTP head's attention is a DSA mixer
+        const bool gdp = !mtp_block && c.blocks[static_cast<size_t>(bi)].kind == Mixer::gdp;
+        const std::string pre = mtp_block ? std::string("mtp_layers.0.attention.")
+                                          : std::format("layers.{}.attention.", c.blocks[static_cast<size_t>(bi)].mixer);
+        std::vector<std::string> names;
+        if (gdp) names = {"wq", "wk", "wv", "wo_gate", "w_decay", "w_beta"};
+        else names = {"wq", "wk", "wv"};
+        const int rows_gdp[] = {kGdpQ, kGdpK, kGdpV, kGdpGate, kGdpHeads, kGdpHeads * kGdpUpdates};
+        const int rows_dsa[] = {kHeads * kHeadDim, kHeadDim, kHeadDim};
+        auto group = [&](const std::vector<std::string>& ns, const int* rows) -> Result<void> {
+            int fmt0 = 0, qrows = 0;
+            std::vector<size_t> mem;
+            for (size_t k = 0; k < ns.size(); ++k) {
+                const std::string n = pre + ns[k] + ".weight";
+                const model::TensorInfo* t = p.index.find(n);
+                if (!t) return fail("tensor {} missing", n);
+                if (!is_shape(*t, model::DType::bf16, {rows[k], kDim})) return fail("{} is {} {}", n, model::dtype_name(t->dtype), t->shape_text());
+                const size_t i = static_cast<size_t>(t - tensors.data());
+                const int f = fmt_of(n);
+                if (k == 0) fmt0 = f;
+                if (f != fmt0) return fail("{}: a fused group's tensors in different formats", n);
+                if (f != 0) {
+                    mem.push_back(i);
+                    qrows += rows[k];
+                    continue;
+                }
+                const uint64_t before = p.regions[p.r_dense].bytes;
+                place_dense(i);
+                if (k > 0 && p.placed[i].offset != before) return fail("{} is not adjacent to the tensor before it", n);
+            }
+            if (qrows) add_qmat(pre + ns[0] + ".weight", fmt0, qrows, kDim, std::move(mem));
+            return {};
+        };
+        FP4_TRY(group(names, gdp ? rows_gdp : rows_dsa));
+        if (!gdp) {   // the indexer's two products on x, as one
+            const int rows_idx[] = {kIdxDim, kIdxHeads};
+            FP4_TRY(group({"indexer.wk", "indexer.weights_proj"}, rows_idx));
+        }
+    }
+    // 2. Everything else.
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        const model::TensorInfo& t = tensors[i];
+        if (p.placed[i].where != load::Where::skip) continue;
+        const std::string_view n = t.name;
+        if (t.offset % 2 || t.bytes % 2) return fail("tensor {} is not 2-byte aligned in its file", t.name);
+        if (skipped(n, p.mtp) || not_loaded(n)) continue;
+        int layer, expert, w;
+        bool scale;
+        if (n == "tok_embeddings.weight") {
+            if (!is_shape(t, model::DType::bf16, {kVocab, kDim})) return fail("{} is {} {}", n, model::dtype_name(t.dtype), t.shape_text());
+            p.placed[i] = {p.r_embed, 0, load::Where::mapped, load::Layout::as_stored, 0};
+            p.regions[p.r_embed].bytes = t.bytes;
+        } else if (parse_expert(n, layer, expert, w, scale)) {
+            const int el = layer == kMtpLayer ? p.moe_layers : layer >= 0 && layer < kSublayers ? moe_of[static_cast<size_t>(layer)] : -1;
+            if (el < 0 || expert < 0 || expert >= kExperts) return fail("unexpected expert tensor {}", n);
+            const int64_t R = w ? kLatent : kExpertHidden, K = w ? kExpertHidden : kLatent;
+            const uint64_t slot = static_cast<uint64_t>(el) * kExperts + static_cast<uint64_t>(expert);
+            bool ok;
+            if (!scale) {
+                ok = is_shape(t, model::DType::u8, {R, K / 2});
+                p.placed[i] = {p.r_codes, slot * kExpertCodes + (w ? kExpertMatCodes : 0), load::Where::device,
+                               load::Layout::fp4_codes, static_cast<uint32_t>(K)};
+            } else {
+                ok = is_shape(t, model::DType::u8, {R, K / 32});
+                p.placed[i] = {p.r_scales, slot * kExpertScales + (w ? kExpertMatScales : 0), load::Where::device,
+                               load::Layout::as_stored, 0};
+            }
+            if (!ok) return fail("{} is {} {}", n, model::dtype_name(t.dtype), t.shape_text());
+            if (filled[slot * 4 + static_cast<uint64_t>(w) * 2 + (scale ? 1 : 0)]++) return fail("{} appears twice", n);
+        } else if (const int f = fmt_of(n); f != 0) {
+            if (t.dtype != model::DType::bf16 || t.ndim != 2) return fail("{} is {} {}: not a BF16 matrix", n, model::dtype_name(t.dtype), t.shape_text());
+            add_qmat(t.name, f, static_cast<int>(t.shape[0]), static_cast<int>(t.shape[1]), {i});
+        } else {
+            place_dense(i);
+        }
+    }
+    // NVFP4 matrices held by the trunk4 side file: read from it at load, their BF16 tensors not at all.
+    if (!o.trunk4_file.empty() && t4) FP4_TRY(plan_side_file(p, members));
+    // The quantized matrices' regions (K8 and NVFP4 both need M % 16 == 0 and K % 256 == 0).
+    int max_k4 = 0;
+    for (QMat& q : p.qmats) {
+        const bool k8 = q.fmt == QFmt::k8;
+        if (q.M % 16 || q.K % 256) return fail("{}: {}x{} does not fit {}", q.first, q.M, q.K, k8 ? "K8" : "NVFP4");
+        load::Region& r = p.regions[qregion(p, q)];
+        q.offset = r.bytes = align_up(r.bytes, kAlign);
+        if (k8) {
+            r.bytes += kern::k8_bytes(q.M, q.K);
+        } else {
+            r.bytes += static_cast<uint64_t>(q.M) * q.K / 2 + static_cast<uint64_t>(q.M) * q.K / 16;
+            q.index = p.n_q4++;
+            max_k4 = std::max(max_k4, q.K);
+        }
+    }
+    if (p.n_q4) {
+        p.regions[p.r_q4s].bytes = static_cast<uint64_t>(p.n_q4) * 8;
+        p.regions[p.r_h16].bytes = std::max<uint64_t>(static_cast<uint64_t>(std::max(o.h16_rows, 1)) * 4096, static_cast<uint64_t>(max_k4)) * 2;
+    }
+    if (embed && p.regions[p.r_embed].bytes == 0) return fail("the checkpoint has no tok_embeddings");
+    for (size_t i = 0; i < filled.size(); ++i)
+        if (!filled[i]) return fail("expert tensor missing: MoE layer {} expert {} w{} {}", i / 4 / kExperts, i / 4 % kExperts,
+                                    i / 2 % 2 + 1, i % 2 ? "scale" : "codes");
+
+    // Staging passes: the quantized matrices in file order, packed into passes of at most stage_batch bytes (a K8
+    // matrix of one tensor larger than that in row slices of whole 16-row tiles: K8 quantizes row by row).
+    std::vector<int> order;
+    for (size_t q = 0; q < p.qmats.size(); ++q)
+        if (!p.qmats[q].from_file) order.push_back(static_cast<int>(q));
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        const model::TensorInfo &ta = tensors[members[static_cast<size_t>(a)][0]], &tb = tensors[members[static_cast<size_t>(b)][0]];
+        return ta.file != tb.file ? ta.file < tb.file : ta.offset < tb.offset;
+    });
+    const uint64_t cap = std::max<uint64_t>(o.stage_batch, 1u << 20);
+    std::vector<std::vector<QJob>> batches;
+    uint64_t fill = 0, stage_max = 0;
+    for (int qi : order) {
+        const QMat& q = p.qmats[static_cast<size_t>(qi)];
+        const uint64_t row_bytes = static_cast<uint64_t>(q.K) * 2;
+        int step = q.M;
+        if (q.fmt == QFmt::k8 && members[static_cast<size_t>(qi)].size() == 1 && static_cast<uint64_t>(q.M) * row_bytes > cap)
+            step = std::max(16, static_cast<int>(cap / row_bytes) / 16 * 16);
+        for (int r0 = 0; r0 < q.M; r0 += step) {
+            const int rows = std::min(step, q.M - r0);
+            const uint64_t bytes = align_up(static_cast<uint64_t>(rows) * row_bytes, kAlign);
+            if (batches.empty() || (fill > 0 && fill + bytes > cap)) batches.emplace_back(), fill = 0;
+            batches.back().push_back(QJob{qi, r0, rows, fill});
+            fill += bytes;
+            stage_max = std::max(stage_max, fill);
+        }
+    }
+    if (p.r_stage != Plan::kNone) p.regions[p.r_stage].bytes = stage_max;
+
+    // Pass 0 reads everything outside the staging buffer, each later pass its batch's tensors (or row slices).
+    std::vector<Span> spans;
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        const load::Placed& pl = p.placed[i];
+        if (pl.where != load::Where::skip && pl.region != p.r_stage)
+            spans.push_back(Span{tensors[i].file, tensors[i].offset, tensors[i].bytes, pl.region, pl.offset, pl.layout, pl.cols});
+    }
+    add_chunks(p, spans);
+    p.passes.push_back(Pass{0, static_cast<uint32_t>(p.chunks.size()), 0, 0});
+    for (const std::vector<QJob>& batch : batches) {
+        spans.clear();
+        Pass ps{static_cast<uint32_t>(p.chunks.size()), 0, static_cast<uint32_t>(p.qjobs.size()), 0};
+        for (const QJob& j : batch) {
+            const std::vector<size_t>& mem = members[static_cast<size_t>(j.mat)];
+            const uint64_t row_bytes = static_cast<uint64_t>(p.qmats[static_cast<size_t>(j.mat)].K) * 2;
+            uint64_t at = j.stage;
+            if (mem.size() == 1) {   // rows [row0, row0 + rows) of one tensor
+                const model::TensorInfo& t = tensors[mem[0]];
+                spans.push_back(Span{t.file, t.offset + static_cast<uint64_t>(j.row0) * row_bytes, static_cast<uint64_t>(j.rows) * row_bytes,
+                                     p.r_stage, at, load::Layout::as_stored, 0});
+                p.placed[mem[0]].offset = at;
+            } else {   // a fused group: its tensors back to back
+                for (size_t i : mem) {
+                    const model::TensorInfo& t = tensors[i];
+                    spans.push_back(Span{t.file, t.offset, t.bytes, p.r_stage, at, load::Layout::as_stored, 0});
+                    p.placed[i].offset = at;
+                    at += t.bytes;
+                }
+            }
+            p.qjobs.push_back(j);
+        }
+        add_chunks(p, spans);
+        ps.chunk1 = static_cast<uint32_t>(p.chunks.size());
+        ps.job1 = static_cast<uint32_t>(p.qjobs.size());
+        p.passes.push_back(ps);
+    }
+    return p;
+}
+
+// ------------------------------------------------------------------------------------------------ MoeW
+
+kern::ProdMatrix MoeW::w1(int e) const {
+    return {kern::WFmt::nvfp4, kExpertHidden, kLatent, w1_chains, codes + static_cast<uint64_t>(e) * kExpertCodes,
+            scales + static_cast<uint64_t>(e) * kExpertScales, scale2_host[static_cast<size_t>(2 * e)]};
+}
+kern::ProdMatrix MoeW::w2(int e) const {
+    return {kern::WFmt::nvfp4, kLatent, kExpertHidden, w2_chains, codes + static_cast<uint64_t>(e) * kExpertCodes + kExpertMatCodes,
+            scales + static_cast<uint64_t>(e) * kExpertScales + kExpertMatScales, scale2_host[static_cast<size_t>(2 * e + 1)]};
+}
+
+const void* Weights::ptr(std::string_view name) const {
+    const model::TensorInfo* t = plan_.index.find(name);
+    if (!t) return nullptr;
+    const load::Placed& pl = plan_.placed[static_cast<size_t>(t - plan_.index.tensors().data())];
+    if (pl.where == load::Where::skip || pl.region == plan_.r_stage) return nullptr;   // staging: freed after the load
+    return static_cast<const uint8_t*>(plan_.regions[pl.region].ptr) + pl.offset;
+}
+
+// ------------------------------------------------------------------------------------------------ load
+
+Result<std::unique_ptr<Weights>> load(Plan&& plan, gpu::Arena& arena, cudaStream_t stream) {
+    const auto t0 = Clock::now();
+    std::unique_ptr<Weights> w(new Weights());
+    w->plan_ = std::move(plan);
+    Plan& p = w->plan_;
+    LoadStats& st = w->stats;
+
+    for (size_t i = 0; i < p.regions.size(); ++i) {
+        load::Region& r = p.regions[i];
+        if (r.where != load::Where::device || r.bytes == 0 || i == p.r_stage) continue;
+        auto span = arena.device(r.bytes, 256, r.tag);
+        if (!span) return std::unexpected(span.error());
+        r.ptr = span->ptr;
+        st.device_bytes += r.bytes;
+    }
+    // The staging buffer of the quantized matrices' BF16 rows lives only for the load (one copy of every weight).
+    struct Stage {
+        void* ptr = nullptr;
+        ~Stage() {
+            if (ptr) cudaFree(ptr);
+        }
+    } stage;
+    if (p.stage_bytes()) {
+        FP4_CUDA(cudaMalloc(&stage.ptr, p.stage_bytes()));
+        p.regions[p.r_stage].ptr = stage.ptr;
+        st.stage_bytes = p.stage_bytes();
+    }
+    if (p.r_k8 != Plan::kNone) st.k8_bytes = p.regions[p.r_k8].bytes;
+    if (p.r_q4 != Plan::kNone) st.q4_bytes = p.regions[p.r_q4].bytes;
+    for (load::Region& r : p.regions) {
+        if (r.where != load::Where::mapped || r.bytes == 0) continue;
+        auto span = arena.mapped(r.bytes, r.tag);
+        if (!span) return std::unexpected(span.error());
+        r.ptr = span->dev;
+        r.host = span->host;
+        st.mapped_bytes += r.bytes;
+    }
+    st.mapped_alloc_s = seconds(t0, Clock::now());
+
+    // The read ring and the piece tables (pinned mapped: the disk writes the ring, the GPU reads both).
+    const uint32_t buffers = p.slots, block = p.block_bytes, in_flight = std::min(p.in_flight, p.slots);
+    const uint32_t table_bytes = static_cast<uint32_t>((std::max<uint32_t>(p.max_pieces, 1) * sizeof(load::GpuPiece) + 4095) & ~4095u);
+    auto ring = arena.mapped(static_cast<size_t>(buffers) * block, "loader: read ring");
+    if (!ring) return std::unexpected(ring.error());
+    auto tables = arena.mapped(static_cast<size_t>(buffers) * table_bytes, "loader: piece tables");
+    if (!tables) return std::unexpected(tables.error());
+    auto counters = arena.mapped(4096, "loader: expert counters");
+    if (!counters) return std::unexpected(counters.error());
+    std::memset(counters->host, 0, 4096);
+    std::vector<std::filesystem::path> files(p.index.files().begin(), p.index.files().end());
+    auto queue = load::ReadQueue::open(files, buffers);
+    if (!queue) return std::unexpected(queue.error());
+    std::vector<cudaEvent_t> events(buffers, nullptr);
+    struct EventGuard {
+        std::vector<cudaEvent_t>& e;
+        ~EventGuard() {
+            for (cudaEvent_t x : e)
+                if (x) cudaEventDestroy(x);
+        }
+    } event_guard{events};
+    for (auto& e : events) FP4_CUDA(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+
+    auto* ring_host = static_cast<uint8_t*>(ring->host);
+    auto* ring_dev = static_cast<uint8_t*>(ring->dev);
+    auto* table_host = static_cast<uint8_t*>(tables->host);
+    auto* table_dev = static_cast<uint8_t*>(tables->dev);
+    std::vector<uint32_t> buffer_chunk(buffers, 0);
+    std::deque<uint32_t> free_buffers, converting;
+    for (uint32_t b = 0; b < buffers; ++b) free_buffers.push_back(b);
+    size_t next = 0, end = 0;   // the running pass: chunks [next, end) not yet submitted
+    uint32_t reading = 0;
+    auto reclaim = [&](bool wait_for_one) -> Result<void> {
+        while (!converting.empty()) {
+            const uint32_t b = converting.front();
+            cudaError_t e = cudaEventQuery(events[b]);
+            if (e == cudaErrorNotReady && wait_for_one && free_buffers.empty()) e = cudaEventSynchronize(events[b]);
+            if (e == cudaErrorNotReady) break;
+            FP4_TRY(gpu::check(e, "conversion kernel"));
+            converting.pop_front();
+            free_buffers.push_back(b);
+        }
+        return {};
+    };
+    auto issue = [&]() -> Result<void> {
+        while (reading < in_flight && next < end) {
+            if (free_buffers.empty()) FP4_TRY(reclaim(reading == 0));
+            if (free_buffers.empty()) break;
+            const uint32_t b = free_buffers.front();
+            free_buffers.pop_front();
+            const load::Chunk& c = p.chunks[next];
+            buffer_chunk[b] = static_cast<uint32_t>(next++);
+            FP4_TRY(queue.value()->submit(c.file, c.offset, c.bytes, ring_host + static_cast<size_t>(b) * block, b));
+            ++reading;
+        }
+        return {};
+    };
+    std::vector<load::ReadQueue::Done> completions(buffers);
+    // One pass: its chunks read and their conversion kernels enqueued (in completion order, on `stream`).
+    auto run_pass = [&](const Pass& ps) -> Result<void> {
+        const auto io_start = Clock::now();
+        next = ps.chunk0, end = ps.chunk1;
+        size_t done = ps.chunk0;
+        FP4_TRY(issue());
+        while (done < ps.chunk1) {
+            auto got = queue.value()->wait(completions);
+            if (!got) return std::unexpected(got.error());
+            for (size_t i = 0; i < *got; ++i) {
+                const load::ReadQueue::Done& d = completions[i];
+                const uint32_t b = d.tag;
+                --reading;
+                const load::Chunk& c = p.chunks[buffer_chunk[b]];
+                if (d.error || d.bytes < c.need)
+                    return fail("read of {} at {} returned {} of {} bytes (error {})", files[c.file].string(), c.offset, d.bytes, c.need, d.error);
+                auto* table = reinterpret_cast<load::GpuPiece*>(table_host + static_cast<size_t>(b) * table_bytes);
+                for (uint32_t k = 0; k < c.pieces; ++k) {
+                    const load::Piece& pc = p.pieces[c.first_piece + k];
+                    const uint32_t layout = pc.layout == load::Layout::fp4_codes ? load::kFp4Codes : load::kAsStored;
+                    table[k] = load::GpuPiece{reinterpret_cast<uint64_t>(p.regions[pc.region].ptr) + pc.dst_offset, pc.tofs, pc.src,
+                                              pc.bytes, layout, pc.cols};
+                }
+                FP4_CUDA(enqueue_convert16(reinterpret_cast<const load::GpuPiece*>(table_dev + static_cast<size_t>(b) * table_bytes),
+                                               c.pieces, ring_dev + static_cast<size_t>(b) * block, stream));
+                FP4_CUDA(cudaEventRecord(events[b], stream));
+                converting.push_back(b);
+                st.read_bytes += c.bytes;
+                ++done;
+            }
+            FP4_TRY(reclaim(false));
+            FP4_TRY(issue());
+        }
+        st.io_s += seconds(io_start, Clock::now());
+        return {};
+    };
+    FP4_TRY(run_pass(p.passes[0]));
+    FP4_CUDA(cudaStreamSynchronize(stream));
+
+    // The routed experts: MXFP4 -> NVFP4 in place.
+    const auto te = Clock::now();
+    auto* cnt = static_cast<unsigned long long*>(counters->host);
+    if (p.expert_layers())
+        FP4_CUDA(experts_to_nvfp4(static_cast<uint8_t*>(p.regions[p.r_codes].ptr), static_cast<uint8_t*>(p.regions[p.r_scales].ptr),
+                              static_cast<float*>(p.regions[p.r_scale2].ptr), p.expert_layers() * kExperts * 2,
+                              static_cast<unsigned long long*>(counters->dev), stream));
+    FP4_CUDA(cudaStreamSynchronize(stream));
+    st.experts_s = seconds(te, Clock::now());
+    if (p.moe_sparse && p.expert_layers()) {
+        // w2 unit-major, in batches through a scratch of 64 matrices (108 MB, freed at once)
+        const auto tu = Clock::now();
+        constexpr int kBatch = 64;
+        void* scratch = nullptr;
+        FP4_CUDA(cudaMalloc(&scratch, static_cast<size_t>(kBatch) * (kExpertMatCodes + kExpertMatScales)));
+        const cudaError_t eu = k::experts_w2_to_units(static_cast<uint8_t*>(p.regions[p.r_codes].ptr), static_cast<uint8_t*>(p.regions[p.r_scales].ptr),
+                                                      p.expert_layers() * kExperts, static_cast<uint8_t*>(scratch), kBatch, stream);
+        const cudaError_t es = cudaStreamSynchronize(stream);
+        cudaFree(scratch);
+        FP4_CUDA(eu);
+        FP4_CUDA(es);
+        st.units_s = seconds(tu, Clock::now());
+    }
+    st.inexact_blocks = cnt[0];
+    st.changed_codes = cnt[1];
+    st.expert_blocks = static_cast<uint64_t>(p.expert_layers()) * kExperts * 2 * kExpertMatScales;
+
+    // The staged passes: a pass's BF16 rows, then its matrices quantized from them, all in stream order (the next pass's
+    // conversions overwrite the staging buffer only after these kernels). K8: row scale amax / 127, codes rounded to
+    // nearest even (kern::prod8_quantize); NVFP4: convert.h nvfp4_quantize under the matrix's amax.
+    std::vector<float> q4_scale2(static_cast<size_t>(p.n_q4), 1.f);
+    if (p.passes.size() > 1) {
+        const auto tq = Clock::now();
+        auto* q4s = p.n_q4 ? static_cast<unsigned*>(p.regions[p.r_q4s].ptr) : nullptr;   // [n_q4] amax bits, [n_q4] f32 scale2
+        if (q4s) FP4_CUDA(cudaMemsetAsync(q4s, 0, static_cast<size_t>(p.n_q4) * 8, stream));
+        for (size_t k = 1; k < p.passes.size(); ++k) {
+            const Pass& ps = p.passes[k];
+            FP4_TRY(run_pass(ps));
+            for (uint32_t ji = ps.job0; ji < ps.job1; ++ji) {
+                const QJob& j = p.qjobs[ji];
+                const QMat& q = p.qmats[static_cast<size_t>(j.mat)];
+                const auto* src = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(stage.ptr) + j.stage);
+                uint8_t* base = static_cast<uint8_t*>(p.regions[qregion(p, q)].ptr) + q.offset;
+                const uint64_t MK = static_cast<uint64_t>(q.M) * q.K;
+                if (q.fmt == QFmt::k8) {
+                    FP4_CUDA(kern::prod8_quantize(src, j.rows, q.K, base + static_cast<uint64_t>(j.row0) * q.K,
+                                                  reinterpret_cast<float*>(base + MK) + j.row0, stream));
+                } else {
+                    FP4_CUDA(nvfp4_amax(src, MK, q4s + q.index, stream));
+                    FP4_CUDA(nvfp4_quantize(src, q.M, q.K, q4s + q.index, base, base + MK / 2, reinterpret_cast<float*>(q4s + p.n_q4) + q.index,
+                                            p.t4_search, stream));
+                }
+            }
+        }
+        FP4_CUDA(cudaStreamSynchronize(stream));
+        if (q4s) FP4_CUDA(cudaMemcpy(q4_scale2.data(), q4s + p.n_q4, q4_scale2.size() * 4, cudaMemcpyDeviceToHost));
+        FP4_CUDA(cudaFree(stage.ptr));
+        stage.ptr = nullptr;
+        p.regions[p.r_stage].ptr = nullptr;
+        st.stage_s = seconds(tq, Clock::now());
+        st.stage_passes = static_cast<int>(p.passes.size()) - 1;
+    }
+    // The trunk4 side file's matrices: codes and scales as stored (row-major, a fused matrix's tensors one below the
+    // other), into kern/prod's fragment order on the host, then to their region; scale2 from the file.
+    if (p.n_t4_file) {
+        const auto tf = Clock::now();
+#ifdef _MSC_VER
+        std::FILE* f = _wfopen(p.t4_file.c_str(), L"rb");
+#else
+        std::FILE* f = std::fopen(p.t4_file.c_str(), "rb");
+#endif
+        if (!f) return fail("cannot open the trunk4 file {}", p.t4_file.string());
+        struct Closer {
+            std::FILE* f;
+            ~Closer() { std::fclose(f); }
+        } closer{f};
+        auto read_at = [&](uint64_t at, void* dst, size_t bytes) {
+#ifdef _MSC_VER
+            return _fseeki64(f, static_cast<long long>(at), SEEK_SET) == 0 && std::fread(dst, 1, bytes, f) == bytes;
+#else   // glibc: fseeko with its 64-bit off_t
+            return fseeko(f, static_cast<off_t>(at), SEEK_SET) == 0 && std::fread(dst, 1, bytes, f) == bytes;
+#endif
+        };
+        std::vector<uint8_t> codes, scales, cf, sf;
+        for (size_t k = 0; k < p.t4_parts.size();) {
+            const int mi = p.t4_parts[k].mat;
+            const QMat& q = p.qmats[static_cast<size_t>(mi)];
+            const size_t rb = static_cast<size_t>(q.K) / 2, sb = static_cast<size_t>(q.K) / 16;
+            codes.resize(static_cast<size_t>(q.M) * rb), scales.resize(static_cast<size_t>(q.M) * sb);
+            int row = 0;
+            float s2 = 0.f;
+            for (bool first = true; k < p.t4_parts.size() && p.t4_parts[k].mat == mi; ++k, first = false) {
+                const T4Part& t = p.t4_parts[k];
+                float v = 0.f;
+                if (row + t.rows > q.M || !read_at(t.codes, codes.data() + static_cast<size_t>(row) * rb, static_cast<size_t>(t.rows) * rb) ||
+                    !read_at(t.scales, scales.data() + static_cast<size_t>(row) * sb, static_cast<size_t>(t.rows) * sb) || !read_at(t.scale2, &v, 4))
+                    return fail("{}: cannot read the values of {}", p.t4_file.string(), q.first);
+                if (!(v > 0.f && v < 1e30f) || (!first && std::memcmp(&v, &s2, 4) != 0))
+                    return fail("{}: scale2 of {} is {} (a fused matrix's tensors share one, > 0)", p.t4_file.string(), q.first, v);
+                s2 = v;
+                row += t.rows;
+            }
+            if (row != q.M) return fail("{}: {} rows of {}, expected {}", p.t4_file.string(), row, q.first, q.M);
+            cf.resize(codes.size()), sf.resize(scales.size());
+            kern::prod_nvfp4_layout(codes.data(), scales.data(), q.M, q.K, cf.data(), sf.data());
+            uint8_t* base = static_cast<uint8_t*>(p.regions[p.r_q4].ptr) + q.offset;
+            FP4_CUDA(cudaMemcpy(base, cf.data(), cf.size(), cudaMemcpyHostToDevice));
+            FP4_CUDA(cudaMemcpy(base + cf.size(), sf.data(), sf.size(), cudaMemcpyHostToDevice));
+            q4_scale2[static_cast<size_t>(q.index)] = s2;
+            st.t4_file_bytes += codes.size() + scales.size();
+            ++st.t4_file_mats;
+        }
+        st.t4_file_s = seconds(tf, Clock::now());
+    }
+
+    // References.
+    Weights& W = *w;
+    W.config = p.config;
+    const Config& c = W.config;
+    auto dev = [&](const std::string& name) -> Result<const uint16_t*> {
+        const void* q = W.ptr(name);
+        if (!q) return fail("tensor {} not loaded", name);
+        return static_cast<const uint16_t*>(q);
+    };
+    // A linear: K8 or NVFP4 when it was quantized (its first tensor names it), else BF16 as stored. fused: the first
+    // tensor of a group placed back to back (M rows in all).
+    auto bf16_mat = [&](const std::string& name, int M, int K, bool fused = false) -> Result<Linear> {
+        const model::TensorInfo* t = p.index.find(name);
+        if (!t || (fused ? t->dtype != model::DType::bf16 : !is_shape(*t, model::DType::bf16, {M, K})))
+            return fail("tensor {} missing or not BF16 {}x{}", name, M, K);
+        Linear l;
+        for (const QMat& q : p.qmats)
+            if (q.first == name) {
+                if (q.M != M || q.K != K) return fail("quantized matrix {} is {}x{}, expected {}x{}", name, q.M, q.K, M, K);
+                const uint8_t* base = static_cast<const uint8_t*>(p.regions[qregion(p, q)].ptr) + q.offset;
+                const size_t MK = static_cast<size_t>(q.M) * K;
+                if (q.fmt == QFmt::k8) {
+                    l.k8 = kern::K8Matrix{M, K, kern::prod8_chains(M, K), base, reinterpret_cast<const float*>(base + MK)};
+                    return l;
+                }
+                l.bf = kern::ProdMatrix{kern::WFmt::nvfp4, q.M, K, kern::prod_chains(kern::WFmt::nvfp4, q.M, K), base, base + MK / 2,
+                                        q4_scale2[static_cast<size_t>(q.index)]};
+                l.h16 = static_cast<uint16_t*>(p.regions[p.r_h16].ptr);
+                l.h16_elems = p.regions[p.r_h16].bytes / 2;
+                return l;
+            }
+        auto q = dev(name);
+        if (!q) return std::unexpected(q.error());
+        l.bf = kern::ProdMatrix{kern::WFmt::bf16, M, K, kern::prod_chains(kern::WFmt::bf16, M, K), *q, nullptr, 1.f};
+        return l;
+    };
+    auto host3 = [&](const std::string& name, float out[3]) -> Result<void> {
+        auto q = dev(name);
+        if (!q) return std::unexpected(q.error());
+        uint16_t v[3];
+        FP4_CUDA(cudaMemcpy(v, *q, 6, cudaMemcpyDeviceToHost));
+        for (int i = 0; i < 3; ++i) out[i] = bf16_value(v[i]);
+        return {};
+    };
+    auto read_w = [&](const std::string& logit, const std::string& norm, ReadW& r) -> Result<void> {
+        float l[3];
+        FP4_TRY(host3(logit, l));
+        for (int i = 0; i < 3; ++i) r.a[i] = bf16_value(bf16_bits(sigmoid(l[i])));   // rounded to BF16 before use (01 4.2)
+        auto q = dev(norm);
+        if (!q) return std::unexpected(q.error());
+        r.norm = *q;
+        return {};
+    };
+    auto write_w = [&](const std::string& pre, WriteW& wr) -> Result<void> {
+        float wl[3], rt[3];
+        FP4_TRY(host3(pre + ".write_logit", wl));
+        FP4_TRY(host3(pre + ".discount.retention_logit", rt));
+        for (int i = 0; i < 3; ++i) {
+            wr.g[i] = 2.0f * sigmoid(wl[i]);
+            wr.k[i] = 1.0f - static_cast<float>(c.max_forget) * sigmoid(-rt[i]);
+        }
+        return {};
+    };
+    auto set = [](auto& out, auto r) -> Result<void> {
+        if (!r) return std::unexpected(r.error());
+        out = *r;
+        return {};
+    };
+
+    std::vector<float> scale2_all(static_cast<size_t>(p.expert_layers()) * kExperts * 2);
+    if (!scale2_all.empty())
+        FP4_CUDA(cudaMemcpy(scale2_all.data(), p.regions[p.r_scale2].ptr, scale2_all.size() * 4, cudaMemcpyDeviceToHost));
+    // The lightning indexer of an attention whose tensors start with `A` ("...attention.").
+    auto indexer_w = [&](const std::string& A, DsaW& d) -> Result<void> {
+        FP4_TRY(set(d.idx_in, bf16_mat(A + "indexer.wk.weight", kIdxDim + kIdxHeads, kDim, true)));
+        FP4_TRY(set(d.idx_q, bf16_mat(A + "indexer.wq_b.weight", kIdxHeads * kIdxDim, kDim)));
+        FP4_TRY(set(d.idx_qn_w, dev(A + "indexer.q_input_norm.weight")));
+        FP4_TRY(set(d.idx_qn_b, dev(A + "indexer.q_input_norm.bias")));
+        FP4_TRY(set(d.idx_kn_w, dev(A + "indexer.k_norm.weight")));
+        FP4_TRY(set(d.idx_kn_b, dev(A + "indexer.k_norm.bias")));
+        return {};
+    };
+    // A latent MoE whose tensors start with `F` and whose experts are expert layer `el` of the expert regions.
+    auto moe_w = [&](const std::string& F, int el, MoeW& m) -> Result<void> {
+        FP4_TRY(set(m.gate, bf16_mat(F + "gate.weight", kExperts, kDim)));
+        const void* bias = W.ptr(F + "router_biases");
+        if (!bias) return fail("tensor {}router_biases not loaded", F);
+        m.bias = static_cast<const float*>(bias);
+        FP4_TRY(set(m.down, bf16_mat(F + "routed_expert_down_proj.weight", kLatent, kDim)));
+        FP4_TRY(set(m.up, bf16_mat(F + "routed_expert_up_proj.weight", kDim, kLatent)));
+        FP4_TRY(set(m.lnorm, dev(F + "routed_expert_norm.weight")));
+        FP4_TRY(set(m.sh_w1, bf16_mat(F + "shared_experts.w1.weight", kExpertHidden, kDim)));
+        FP4_TRY(set(m.sh_w2, bf16_mat(F + "shared_experts.w2.weight", kDim, kExpertHidden)));
+        const uint64_t first = static_cast<uint64_t>(el) * kExperts;
+        m.codes = static_cast<uint8_t*>(p.regions[p.r_codes].ptr) + first * kExpertCodes;
+        m.scales = static_cast<uint8_t*>(p.regions[p.r_scales].ptr) + first * kExpertScales;
+        m.scale2 = static_cast<float*>(p.regions[p.r_scale2].ptr) + first * 2;
+        m.scale2_host.assign(scale2_all.begin() + static_cast<ptrdiff_t>(first * 2),
+                             scale2_all.begin() + static_cast<ptrdiff_t>((first + kExperts) * 2));
+        // K-plans: chosen once per shape (prod.h); 10 experts per call in decode.
+        m.w1_chains = kern::prod_chains(kern::WFmt::nvfp4, kExpertHidden, kLatent, kExpertsPerToken);
+        m.w2_chains = kern::prod_chains(kern::WFmt::nvfp4, kLatent, kExpertHidden, kExpertsPerToken);
+        return {};
+    };
+
+    W.gdp.resize(static_cast<size_t>(c.n_gdp));
+    W.dsa.resize(static_cast<size_t>(c.n_dsa));
+    W.moe.resize(static_cast<size_t>(c.n_moe));
+    W.dense.resize(static_cast<size_t>(c.n_dense));
+    W.blocks.resize(c.blocks.size());
+    for (size_t bi = static_cast<size_t>(p.first_block); bi < static_cast<size_t>(p.end_block); ++bi) {
+        const Block& b = c.blocks[bi];
+        BlockW& bw = W.blocks[bi];
+        const std::string L = std::format("layers.{}.", b.mixer);
+        FP4_TRY(read_w(L + "attention_connection.reader.read_logit", L + "attention_norm.weight", bw.mix_read));
+        FP4_TRY(write_w(L + "attention_connection.writer", bw.mix_write));
+        const std::string A = L + "attention.";
+        if (b.kind == Mixer::gdp) {
+            GdpW& g = W.gdp[static_cast<size_t>(b.gdp)];
+            FP4_TRY(set(g.in, bf16_mat(A + "wq.weight", kGdpIn, kDim, true)));
+            FP4_TRY(set(g.wo, bf16_mat(A + "wo.weight", kDim, kGdpGate)));
+            FP4_TRY(set(g.q_conv, dev(A + "q_conv1d.weight")));
+            FP4_TRY(set(g.k_conv, dev(A + "k_conv1d.weight")));
+            FP4_TRY(set(g.v_conv, dev(A + "v_conv1d.weight")));
+            FP4_TRY(set(g.a_log, dev(A + "decay.A_log")));
+            FP4_TRY(set(g.dt_bias, dev(A + "decay.dt_bias")));
+            FP4_TRY(set(g.o_norm, dev(A + "o_norm.weight")));
+        } else {
+            DsaW& d = W.dsa[static_cast<size_t>(b.dsa)];
+            FP4_TRY(set(d.in, bf16_mat(A + "wq.weight", kDsaIn, kDim, true)));
+            FP4_TRY(set(d.wo, bf16_mat(A + "wo.weight", kDim, kHeads * kHeadDim)));
+            FP4_TRY(indexer_w(A, d));
+        }
+        if (b.ffn == Ffn::none) continue;
+        const std::string F = std::format("layers.{}.", b.ffn_tensors);
+        FP4_TRY(read_w(F + "ffn_connection.reader.read_logit", F + "ffn_norm.weight", bw.ffn_read));
+        FP4_TRY(write_w(F + "ffn_connection.writer", bw.ffn_write));
+        if (b.ffn == Ffn::dense) {
+            DenseW& d = W.dense[static_cast<size_t>(b.dense)];
+            FP4_TRY(set(d.w1, bf16_mat(F + "ffn.ffn.w1.weight", kDenseHidden, kDim)));
+            FP4_TRY(set(d.w2, bf16_mat(F + "ffn.ffn.w2.weight", kDim, kDenseHidden)));
+        } else {
+            FP4_TRY(read_w(F + "shortcut_moe_reader.read_logit", F + "shortcut_moe_pre_norm.weight", bw.short_read));
+            FP4_TRY(moe_w(F, b.moe - p.moe_first, W.moe[static_cast<size_t>(b.moe)]));
+        }
+    }
+    if (p.mtp) {
+        MtpW& m = W.mtp;
+        const std::string M = "mtp_layers.0.";
+        FP4_TRY(set(m.norm_e, dev("mtp_norm_e.weight")));
+        FP4_TRY(set(m.norm_h, dev("mtp_norm_h.weight")));
+        FP4_TRY(set(m.proj, bf16_mat("mtp_linear.weight", kDim, 2 * kDim)));
+        FP4_TRY(set(m.attn_norm, dev(M + "attention_norm.weight")));
+        FP4_TRY(set(m.short_norm, dev(M + "shortcut_moe_pre_norm.weight")));
+        FP4_TRY(set(m.ffn_norm, dev(M + "ffn_norm.weight")));
+        FP4_TRY(set(m.out_norm, dev("mtp_norm.weight")));
+        FP4_TRY(set(m.attn.in, bf16_mat(M + "attention.wq.weight", kDsaIn, kDim, true)));
+        FP4_TRY(set(m.attn.wo, bf16_mat(M + "attention.wo.weight", kDim, kHeads * kHeadDim)));
+        FP4_TRY(indexer_w(M + "attention.", m.attn));
+        FP4_TRY(moe_w(M, p.moe_layers, m.moe));
+    }
+    W.embed = p.first_block == 0 ? static_cast<const uint16_t*>(p.regions[p.r_embed].ptr) : nullptr;
+    if (W.has_head()) {
+        FP4_TRY(set(W.head, bf16_mat("output.weight", kVocab, kDim)));
+        if (p.r_hs != Plan::kNone) FP4_CUDA(head_screen_build(W.head.k8, p.regions[p.r_hs].ptr, W.screen, stream));
+        FP4_TRY(read_w("wide_residual_readout.read_logit", "norm.weight", W.final_read));
+    }
+    st.total_s = seconds(t0, Clock::now());
+    return w;
+}
+
+}  // namespace fp4::nano

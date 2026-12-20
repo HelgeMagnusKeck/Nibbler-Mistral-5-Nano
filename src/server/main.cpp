@@ -1,0 +1,484 @@
+// main.cpp - nibbler.exe, the server program for Mistral 5 Nano: the Nano engine (src/nano, linked when that component
+// is built), or with --fake the FakeEngine, which serves every route with deterministic replies at a chosen speed.
+// Text only: images and video are refused (src/chat). The Qwen engine's options (the Nibbler app passes them) are
+// accepted and ignored with one note line. On Linux the program is `nibbler`; SIGINT (Ctrl+C), SIGTERM (systemd, kill)
+// and SIGHUP (the terminal went away) stop it as Ctrl+C and a closed console do on Windows.
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/eventfd.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <csignal>
+
+#include "src/sys/linux.h"
+#endif
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "src/json/writer.h"
+#include "src/server/fake_engine.h"
+#include "src/server/server.h"
+#include "src/text/tokenizer.h"
+#ifdef FP4_WITH_NANO
+#include "src/gpu/gpu.h"
+#include "src/nano/engine.h"
+#include "src/nano/weights.h"
+#endif
+
+namespace {
+
+#ifdef _WIN32
+HANDLE g_quit = nullptr;
+
+BOOL WINAPI on_ctrl(DWORD) {
+    SetEvent(g_quit);
+    return TRUE;
+}
+
+// The folder of nibbler.exe: an installed server finds its models in <exe dir>\..\models.
+std::filesystem::path exe_dir() {
+    std::wstring path(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (n == 0 || n >= path.size()) return {};
+    path.resize(n);
+    return std::filesystem::path(path).parent_path();
+}
+#else
+// The stop signal's way to the main thread: the handler adds to this eventfd's counter and main sleeps in a read of
+// it. write() is on the list of calls a signal handler may make, the counter keeps a signal that arrives before the
+// read, and nothing has to be blocked: threads and the programs the server starts (ffmpeg) keep the default signal
+// mask, which blocking the signals for sigwait() would have handed down to them.
+int g_quit = -1;
+
+void on_stop_signal(int) {
+    const int saved = errno;   // the interrupted code may be between a call and its look at errno
+    const uint64_t one = 1;
+    (void)!write(g_quit, &one, sizeof one);
+    errno = saved;
+}
+
+// Sleeps until SIGINT or SIGTERM (or SIGHUP, unless the program was started with it ignored, as nohup does).
+// The first signal starts the clean stop; then the signals get their default action back, so a second one ends a
+// stop that hangs. Returns false when the wait could not be set up.
+bool wait_for_stop_signal() {
+    g_quit = eventfd(0, EFD_CLOEXEC);
+    if (g_quit < 0) return false;
+    struct sigaction sa {};
+    sa.sa_handler = on_stop_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;   // a thread the signal lands on goes on with the call it was in
+    struct sigaction hup {};
+    const bool with_hup = sigaction(SIGHUP, nullptr, &hup) == 0 && hup.sa_handler != SIG_IGN;
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+    if (with_hup) sigaction(SIGHUP, &sa, nullptr);
+    uint64_t n = 0;
+    while (read(g_quit, &n, sizeof n) < 0 && errno == EINTR) {
+    }
+    std::signal(SIGINT, SIG_DFL);
+    std::signal(SIGTERM, SIG_DFL);
+    if (with_hup) std::signal(SIGHUP, SIG_DFL);
+    return true;
+}
+
+// The folder of nibbler: an installed server finds its models in <program dir>/../models.
+std::filesystem::path exe_dir() { return fp4::sys::exe_path().parent_path(); }
+#endif
+
+// The folder separator of the option texts.
+#ifdef _WIN32
+#define FP4_SEP "\\"
+#else
+#define FP4_SEP "/"
+#endif
+
+// --plan's answer: the Qwen server's JSON shape with ok false (there is no memory plan for Nano).
+std::string plan_error(const std::string& message) {
+    std::string out(message.size() * 6 + 64, '\0');
+    fp4::json::Writer w(out.data(), out.size());
+    w.begin_object().key("format").integer(1).key("ok").boolean(false).key("error").string(message).end_object();
+    out.resize(w.size());
+    return out;
+}
+
+// The checkpoint's own name and the name an installation gives it, as subfolders of a models folder.
+constexpr const char* kCheckpointNames[] = {"mistral-5-nano", "Mistral-5-Nano-95B-A7B-Preview"};
+#ifndef NIBBLER_RELEASE
+#ifdef _WIN32
+#define FP4_DEV_CHECKPOINT "D:\\Models\\Mistral-5-Nano-95B-A7B-Preview"   // this machine's copy
+#else
+#define FP4_DEV_CHECKPOINT "/mnt/d/Models/Mistral-5-Nano-95B-A7B-Preview"   // the same copy, seen from WSL
+#endif
+#endif
+
+// A checkpoint folder holds tekken.json (the fake engine needs no more) and params.json (the Nano engine's config).
+bool is_checkpoint(const std::filesystem::path& dir, bool weights) {
+    std::error_code ec;
+    return std::filesystem::is_regular_file(dir / "tekken.json", ec) &&
+           (!weights || std::filesystem::is_regular_file(dir / "params.json", ec));
+}
+
+// DIR itself when it is a checkpoint, else DIR/<one of kCheckpointNames>; empty when neither is.
+std::string checkpoint_in(const std::filesystem::path& dir, bool weights) {
+    if (is_checkpoint(dir, weights)) return dir.string();
+    for (const char* name : kCheckpointNames)
+        if (is_checkpoint(dir / name, weights)) return (dir / name).string();
+    return {};
+}
+
+// Options of the Qwen engine and its vision tower that have no meaning for Mistral 5 Nano. `value`: takes an argument.
+// Accepted and ignored with one note line: the Nibbler app starts the server with its Performance switches and base
+// options, and the vision switches ask for what is already so (no images).
+struct QwenOption {
+    std::string_view name;
+    bool value;
+};
+constexpr QwenOption kIgnored[] = {
+    {"--prompt-r16", false},    {"--prompt-gdnc", false},    {"--prompt-k4x2", false},
+    {"--no-prompt-k4x2", false}, {"--prompt-a16", false},  {"--prompt-k8-min", true},   {"--copy-wide", true},
+    {"--host-cache-gib", true}, {"--qsa-key16", false},    {"--image-max-pixels", true}, {"--image-cache-mib", true},
+    {"--late-system-as-user", false}, {"--kv-gib", true},  {"--w4-file", true},          {"--drafter-dir", true},
+    {"--no-vision", false},    {"--no-image-fetch", false}, {"--prompt-hc2", false},  {"--tables-gpu", false},
+    {"--prompt-slice-ms", true},
+};
+
+void usage() {
+    std::printf("nibbler %s - the Nibbler server for Mistral 5 Nano\n", fp4::server::kVersion);
+    std::printf(
+        "  --fake                 serve with the fake engine (no GPU); without it the Mistral 5 Nano engine (src/nano)\n"
+        "  --host ADDR            listen address (127.0.0.1; 0.0.0.0 for the LAN)\n"
+        "  --port N               port (8086)\n"
+        "  --alias NAME           model id (mistral-5-nano)\n"
+        "  --models DIR           the Mistral 5 Nano checkpoint folder (params.json, tekken.json, the shards), or a\n"
+        "                         models folder holding it as DIR" FP4_SEP "mistral-5-nano or\n"
+        "                         DIR" FP4_SEP "Mistral-5-Nano-95B-A7B-Preview\n"
+        "                         (default: NIBBLER_MODEL_DIR, else the program's .." FP4_SEP "models, else this machine's copy)\n"
+        "  --model-dir DIR        the same as --models\n"
+        "  --plan                 answers {\"ok\":false,...}: there is no memory plan for Mistral 5 Nano (the Qwen\n"
+        "                         server's --plan); the engine fits its context to the free GPU memory at start\n"
+        "  --api-key KEY          require this key on every route but /health\n"
+        "  --ctx N                context in tokens per request (131072; up to 2097152). The Nano engine's caches take\n"
+        "                         ctx x slots x 9,248 bytes (10,404 with --mtp); when weights and caches do not fit the\n"
+        "                         free GPU memory (less 0.5 GiB) it takes the largest context that does (a multiple of 4096,\n"
+        "                         at least 8192) and says so; /props and /slots show the context in effect\n"
+        "  --slots N              requests at once (4; the Nano engine takes 1..32)\n"
+        "  --no-cache             no conversation cache: every request reads its prompt from the start\n"
+        "  --snapshots N          conversation cache: state snapshots per slot (2; 0..8, 28.4 MB each)\n"
+        "  --snap-stride N        conversation cache: also a snapshot every N tokens of a long read (0 = off)\n"
+        "  --prompt-chunk N       prompt rows per pass of the Nano engine (0: its default; up to 16384)\n"
+        "  --prompt-budget N      Nano engine: prompt rows per round while other requests write (0: a whole chunk);\n"
+        "                         its way of letting writers step while a long prompt is read (the Qwen server's\n"
+        "                         --prompt-slice-ms slices a chunk by layers and time, which the Nano engine does not)\n"
+        "  --trunk8               Nano engine: the block linears as 8-bit rows (half the bytes, numbers change slightly)\n"
+        "  --head8                Nano engine: the output head as 8-bit rows\n"
+        "  --trunk4 [GROUPS]      Nano engine: block linears as NVFP4 (4-bit codes, a scale per 16 values; numbers change\n"
+        "                         more than with --trunk8): all, or some of gdp,dsa,dense,shared,latent,mtp; before\n"
+        "                         --trunk8 for those it covers\n"
+        "  --trunk4-skip BLOCKS   Nano engine, with --trunk4: blocks left out (e.g. 0-2,12,13,38-39; K8 with --trunk8)\n"
+        "  --trunk4-file PATH     Nano engine, with --trunk4: calibrated NVFP4 values (tools/w4cal/nano_w4cal.py) for\n"
+        "                         the matrices the file holds, instead of rounding them at load\n"
+        "  --prompt-a8 [N]        Nano engine, with --trunk8: prompt chunks run the 8-bit block linears on 8-bit rows\n"
+        "                         (int8 x int8 tensor cores: faster reading, prompt numbers change slightly; decode steps\n"
+        "                         stay as they are): 1 (alone) a scale per row, 2 a scale per 32 values (closer, slower)\n"
+        "  --prompt-moe4          Nano engine: prompt chunks run the routed experts on 4-bit rows (two FP4 terms per value,\n"
+        "                         FP4 tensor cores: faster reading, prompt numbers change slightly; decode steps stay)\n"
+        "  --prompt-t4x2          Nano engine, with --trunk4 (nothing without it): prompt chunks run the NVFP4 block\n"
+        "                         linears on 4-bit rows (two FP4 terms per value, FP4 tensor cores, instead of 16-bit rows:\n"
+        "                         faster reading, prompt numbers change slightly; decode steps stay)\n"
+        "  --kv8                  Nano engine: the attention caches' K and V in the model's trained FP8 form (528 instead\n"
+        "                         of 1,024 bytes per layer and token: more context per slot fits)\n"
+        "  --moe-sparse           Nano engine: the routed experts' w2 read only the hidden units in use (about 12 %%;\n"
+        "                         w2 re-laid at load; faster decode, numbers change slightly)\n"
+        "  --mtp N                Nano engine: multi-token prediction, N draft tokens per round (0..3; 0 off). The tokens\n"
+        "                         are those without drafts; only the speed changes\n"
+        "  --mtp-hot K            Nano engine, with --mtp: drafts scored over K frequent token ids only (32768: a draft-only\n"
+        "                         copy of 1/8 of the head, 0.19 GiB; 0: the whole head)\n"
+        "  --copy N               Nano engine: copy drafts, up to N per round (2..32; 0 off): where the text repeats earlier\n"
+        "                         text (rewrites, edits) a round verifies the tokens that followed it there. The tokens\n"
+        "                         are those without drafts; only the speed changes\n"
+        "  --head-screen [C]      Nano engine, with --head8: decode rows scored by a 4-bit screen of the head, the ids it\n"
+        "                         cannot rule out (at most C per row, 16384) rescored exactly; the 8-bit head moves to\n"
+        "                         host memory. Greedy and min-p rows with top_p 1 get the tokens of the full head\n"
+        "  --build-info TEXT      /props build_info (\"basalt-compatible nibbler <version>\": llmtop reads /metrics then)\n"
+        "  --answer-room N        tokens of a request's cap kept for the answer once the model thinks (-1 Basalt's\n"
+        "                         rule, 0 off)\n"
+        "  --thinking-loop N      this many equal tokens in a row end the thinking (256; 0 off)\n"
+        "  --allowed-host NAME    without a key: a Host name to answer besides IPs and localhost (\"*\" any)\n"
+        "  --trusted-origin URL   without a key: a web page origin allowed to POST (\"*\" any)\n"
+        "  --fake-think-control   fake: the engine ends the thinking itself (engine_api.h ThinkControl)\n"
+        "  --fake-speed T         fake: tokens written per second per request (150)\n"
+        "  --fake-read T          fake: prompt tokens read per second (6500)\n"
+        "  --fake-round N         fake: tokens per round (4)\n"
+        "  --fake-reply N         fake: tokens of the default answer (200)\n"
+        "Images and video are not served (text only). The Qwen engine's options (--prompt-*, --prompt-slice-ms,\n"
+        "--copy-wide, --host-cache-gib, --qsa-key16, --tables-gpu, --kv-gib, --w4-file, --drafter-dir, --image-*,\n"
+        "--no-vision, --no-image-fetch, --late-system-as-user) are accepted and change nothing (one note line says\n"
+        "which were given); --snapshots auto keeps Nano's default.\n");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    // The start's parts in seconds, for the line before "nibbler: Mistral 5 Nano engine" (master's issues #6/#7 asked
+    // where a start's time goes)
+    const auto t_main = std::chrono::steady_clock::now();
+    auto since = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+    };
+#ifndef _WIN32
+    // A client that hangs up while it is written to must give the writer an error (EPIPE), not end the server. Set
+    // before any thread starts.
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+    fp4::server::ServerConfig cfg;
+    fp4::server::FakeOptions fo;
+    bool fake = false;
+    bool plan = false;      // --plan: no memory plan for Nano (answered with ok false)
+    std::string models;     // --models / --model-dir
+    int prompt_chunk = 0;   // --prompt-chunk: 0 = the engine's default
+    int prompt_budget = 0;  // --prompt-budget: 0 = off
+    bool trunk8 = false, head8 = false;   // the Nano engine's 8-bit options, default off
+    std::string trunk4;                   // the Nano engine's NVFP4 groups ("all" for --trunk4 alone), default none
+    std::string trunk4_skip, trunk4_file; // its blocks left out, its calibrated side file
+    int prompt_a8 = 0;                    // the Nano engine's int8 prompt rows (option, default off)
+    bool prompt_moe4 = false;             // the Nano engine's two-term FP4 prompt expert rows (option, default off)
+    bool prompt_t4x2 = false;             // the Nano engine's two-term FP4 prompt rows of its NVFP4 trunk (option, default off)
+    bool kv8 = false;                     // the Nano engine's FP8 K|V caches (option, default off)
+    bool moe_sparse = false;              // the Nano engine's sparse expert w2 (option, default off)
+    int mtp = 0, mtp_hot = 0;             // the Nano engine's MTP drafts (option, default off)
+    int copy = 0;                         // the Nano engine's copy drafts per round (option, default off)
+    int head_screen = 0;                  // the Nano engine's head screen: ids rescored per row (option, default off)
+    bool cache = true;                    // the conversation cache
+    int snapshots = 2, snap_stride = 0;
+    std::string ignored;                  // Qwen options given (one note line)
+    fo.n_ctx = 131072;      // the Nano engine fits it to the free GPU memory; the fake mirrors it
+    fo.slots = 4;
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        const bool has = i + 1 < argc;
+        auto next = [&]() -> std::string { return argv[++i]; };
+        if (a == "--fake") fake = true;
+        else if (a == "--plan") plan = true;
+        else if (a == "--host" && has) cfg.address = next();
+        else if (a == "--port" && has) cfg.port = static_cast<uint16_t>(std::atoi(next().c_str()));
+        else if (a == "--alias" && has) cfg.model_id = next();
+        else if ((a == "--models" || a == "--model-dir") && has) models = next();
+        else if (a == "--api-key" && has) cfg.api_key = next();
+        else if (a == "--ctx" && has) fo.n_ctx = std::atoi(next().c_str());
+        else if (a == "--slots" && has) fo.slots = std::atoi(next().c_str());
+        else if (a == "--prompt-chunk" && has) prompt_chunk = std::atoi(next().c_str());
+        else if (a == "--prompt-budget" && has) prompt_budget = std::atoi(next().c_str());
+        else if (a == "--trunk8") trunk8 = true;
+        else if (a == "--head8") head8 = true;
+        else if (a == "--trunk4") trunk4 = has && argv[i + 1][0] != '-' ? next() : std::string("all");
+        else if (a == "--trunk4-skip" && has) trunk4_skip = next();
+        else if (a == "--trunk4-file" && has) trunk4_file = next();
+        else if (a == "--prompt-a8") prompt_a8 = has && argv[i + 1][0] != '-' ? std::atoi(next().c_str()) : 1;
+        else if (a == "--prompt-moe4") prompt_moe4 = true;
+        else if (a == "--prompt-t4x2") prompt_t4x2 = true;
+        else if (a == "--kv8") kv8 = true;
+        else if (a == "--moe-sparse") moe_sparse = true;
+        else if (a == "--mtp" && has) mtp = std::atoi(next().c_str());
+        else if (a == "--mtp-hot" && has) mtp_hot = std::atoi(next().c_str());
+        else if (a == "--copy" && has) copy = std::atoi(next().c_str());
+        else if (a == "--head-screen") head_screen = has && argv[i + 1][0] != '-' ? std::atoi(next().c_str()) : 16384;
+        else if (a == "--no-cache") cache = false;
+        else if (a == "--snapshots" && has) {   // the Qwen server's "auto" (the app may send it): Nano's default
+            const std::string v = next();
+            if (v != "auto") snapshots = std::atoi(v.c_str());
+        }
+        else if (a == "--snap-stride" && has) snap_stride = std::atoi(next().c_str());
+        else if (a == "--build-info" && has) cfg.build_info = next();
+        else if (a == "--answer-room" && has) cfg.answer_room = std::atoi(next().c_str());
+        else if (a == "--thinking-loop" && has) cfg.thinking_loop_tokens = std::atoi(next().c_str());
+        else if (a == "--allowed-host" && has) cfg.allowed_hosts.push_back(next());
+        else if (a == "--trusted-origin" && has) cfg.trusted_origins.push_back(next());
+        else if (a == "--fake-think-control") fo.think_control = true;
+        else if (a == "--fake-speed" && has) fo.decode_tok_s = std::atof(next().c_str());
+        else if (a == "--fake-read" && has) fo.prompt_tok_s = std::atof(next().c_str());
+        else if (a == "--fake-round" && has) fo.tokens_per_round = std::atoi(next().c_str());
+        else if (a == "--fake-reply" && has) fo.reply_tokens = std::atoi(next().c_str());
+        else {
+            bool known = false;
+            for (const QwenOption& q : kIgnored) {
+                if (a != q.name || (q.value && !has)) continue;
+                if (q.value) ++i;
+                ignored += " " + a;
+                known = true;
+            }
+            if (known) continue;
+            usage();
+            return a == "--help" || a == "-h" ? 0 : 2;
+        }
+    }
+    if (!ignored.empty() && !plan) std::printf("nibbler: ignored (options of the Qwen server; Mistral 5 Nano, text only):%s\n", ignored.c_str());
+#ifndef FP4_WITH_NANO
+    if (!fake) {
+        std::fprintf(stderr, "nibbler: built without src/nano; start with --fake\n");
+        return 2;
+    }
+#endif
+
+    if (plan) {   // stdout holds the JSON alone, as the Qwen server's --plan
+        std::printf("%s\n", plan_error("no memory plan for Mistral 5 Nano: the engine fits its context to the free GPU "
+                                       "memory at start").c_str());
+        return 1;
+    }
+
+    // The checkpoint folder: --models, else NIBBLER_MODEL_DIR, else <exe dir>/../models, else this machine's copy.
+    const bool weights = !fake;
+    std::string model_dir;
+    if (!models.empty()) {
+        model_dir = checkpoint_in(models, weights);
+        if (model_dir.empty()) {
+            std::fprintf(stderr, "nibbler: no Mistral 5 Nano checkpoint in %s: it needs tekken.json%s there or in a subfolder "
+                                 "mistral-5-nano or Mistral-5-Nano-95B-A7B-Preview\n",
+                         models.c_str(), weights ? " and params.json" : "");
+            return 1;
+        }
+    } else {
+        std::vector<std::filesystem::path> tried;
+        if (const char* env = std::getenv("NIBBLER_MODEL_DIR"); env && *env) tried.emplace_back(env);
+        if (const std::filesystem::path exe = exe_dir(); !exe.empty()) tried.push_back(exe.parent_path() / "models");
+#ifndef NIBBLER_RELEASE
+        tried.emplace_back(FP4_DEV_CHECKPOINT);
+#endif
+        for (const std::filesystem::path& p : tried)
+            if (model_dir.empty()) model_dir = checkpoint_in(p, weights);
+        if (model_dir.empty()) {
+            std::fprintf(stderr, "nibbler: no Mistral 5 Nano checkpoint found (NIBBLER_MODEL_DIR, the program's .." FP4_SEP "models%s); "
+                                 "give its folder with --models\n",
+#ifndef NIBBLER_RELEASE
+                         ", " FP4_DEV_CHECKPOINT
+#else
+                         ""
+#endif
+            );
+            return 1;
+        }
+    }
+    std::printf("nibbler: checkpoint %s\n", model_dir.c_str());
+    std::fflush(stdout);
+    const double t_files = since(t_main);
+
+    fp4::text::Tokenizer tok;
+    std::string err;
+    if (!tok.load(model_dir, &err)) {
+        std::fprintf(stderr, "nibbler: tokenizer (%s): %s\n", model_dir.c_str(), err.c_str());
+        return 1;
+    }
+    const double t_tok = since(t_main);
+    std::unique_ptr<fp4::Engine> engine;
+    if (fake) {
+        cfg.model_path = model_dir + " (fake engine)";
+        engine = std::make_unique<fp4::server::FakeEngine>(tok, fo);
+    } else {
+#ifdef FP4_WITH_NANO
+        // EngineOptions rather than fp4::Settings: it carries the Nano engine's own switches (it clamps chunk and
+        // slots, and fits the context to the free GPU memory: status().n_ctx is the one in effect)
+        fp4::nano::EngineOptions es;
+        es.model_dir = model_dir;
+        es.max_context = fo.n_ctx;
+        es.slots = fo.slots;
+        if (prompt_chunk > 0) es.prompt_chunk = prompt_chunk;
+        es.prompt_budget = prompt_budget > 0 ? prompt_budget : 0;
+        es.trunk8 = trunk8;
+        es.head8 = head8;
+        if (const int g = fp4::nano::parse_trunk4(trunk4); g >= 0) {
+            es.trunk4 = static_cast<unsigned>(g);
+        } else {
+            std::fprintf(stderr, "nibbler: --trunk4 %s: the groups are gdp, dsa, dense, shared, latent, mtp (or all)\n", trunk4.c_str());
+            return 2;
+        }
+        if (const long long b = fp4::nano::parse_blocks(trunk4_skip); b >= 0) {
+            es.trunk4_skip = static_cast<uint64_t>(b);
+        } else {
+            std::fprintf(stderr, "nibbler: --trunk4-skip %s: block numbers 0..39 and ranges, joined by commas\n", trunk4_skip.c_str());
+            return 2;
+        }
+        es.trunk4_file = trunk4_file;
+        es.prompt_a8 = prompt_a8;
+        es.prompt_moe4 = prompt_moe4;
+        es.prompt_t4x2 = prompt_t4x2;
+        es.kv8 = kv8;
+        es.moe_sparse = moe_sparse;
+        es.mtp = mtp;
+        es.mtp_hot = mtp_hot;
+        es.copy = copy;
+        es.head_screen = head_screen;
+        es.cache = cache;
+        es.snapshots = snapshots;
+        es.snap_stride = snap_stride;
+        auto e = fp4::nano::open_engine(es);
+        if (!e) {
+            std::fprintf(stderr, "nibbler: the engine did not start: %s\n", e.error().message.c_str());
+            return 1;
+        }
+        engine = std::move(*e);
+        cfg.model_path = model_dir;
+        cfg.held_memory = [] { return fp4::gpu::held(); };
+#endif
+    }
+    const double t_engine = since(t_main);
+    (void)prompt_chunk;
+    (void)prompt_budget;
+    (void)trunk8;
+    (void)head8;
+    (void)trunk4;
+    (void)trunk4_skip;
+    (void)trunk4_file;
+    (void)prompt_a8;
+    (void)prompt_moe4;
+    (void)prompt_t4x2;
+    (void)kv8;
+    (void)moe_sparse;
+    (void)mtp;
+    (void)mtp_hot;
+    (void)copy;
+    (void)head_screen;
+    (void)cache;
+    (void)snapshots;
+    (void)snap_stride;
+    fp4::server::ApiServer server(cfg, *engine, tok);
+    if (!server.start()) {
+        std::fprintf(stderr, "nibbler: %s\n", server.error());
+        return 1;
+    }
+    std::printf("nibbler: start %.2f s: checkpoint folder %.2f, tokenizer %.2f, engine %.2f, listening %.2f\n", since(t_main),
+                t_files, t_tok - t_files, t_engine - t_tok, since(t_main) - t_engine);
+    if (fake)
+        std::printf("nibbler: fake engine, %s on http://%s:%u, %d slots, context %d, %.0f tok/s, read %.0f tok/s\n",
+                    cfg.model_id.c_str(), cfg.address.c_str(), server.port(), fo.slots, fo.n_ctx, fo.decode_tok_s,
+                    fo.prompt_tok_s);
+    else
+        std::printf("nibbler: Mistral 5 Nano engine, %s on http://%s:%u, context %d, %d slot(s)%s%s%s%s%s%s%s%s%s\n", cfg.model_id.c_str(),
+                    cfg.address.c_str(), server.port(), engine->status().n_ctx, engine->status().total_slots,
+                    trunk8 ? ", trunk8" : "", trunk8 && prompt_a8 > 0 ? ", prompt_a8" : "", prompt_moe4 ? ", prompt_moe4" : "", head8 ? ", head8" : "",
+                    head8 && head_screen > 0 ? ", head screen" : "", trunk4.empty() ? "" : ", trunk4 ", trunk4.c_str(),
+                    !trunk4.empty() && prompt_t4x2 ? ", prompt_t4x2" : "", kv8 ? ", kv8" : "");
+    std::fflush(stdout);
+#ifdef _WIN32
+    g_quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    SetConsoleCtrlHandler(on_ctrl, TRUE);
+    WaitForSingleObject(g_quit, INFINITE);
+#else
+    if (!wait_for_stop_signal()) {
+        std::fprintf(stderr, "nibbler: the wait for a stop signal could not be set up (%s)\n", std::strerror(errno));
+        server.stop(2000);
+        return 1;
+    }
+#endif
+    std::printf("nibbler: stopping\n");
+    server.stop(2000);
+    return 0;
+}

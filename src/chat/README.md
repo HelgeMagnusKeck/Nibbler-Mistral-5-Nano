@@ -1,0 +1,150 @@
+# src/chat - the Mistral 5 Nano chat format (tekken v15)
+
+Library target `fp4_chat` (standard library only; links `fp4_json` and `fp4_text`). Two halves:
+
+- **Encoder** (`chat.h`): an OpenAI-style chat request, parsed by `fp4_json`, becomes the exact prompt token ids as
+  mistral-common's `InstructRequestNormalizerV15` and `InstructTokenizerV15` make them, cut into segments (every text
+  tokenized on its own, control tokens by id), with the token range of every turn.
+- **Parser** (`parser.h`): the model's reply, fed one token id at a time, becomes events: reasoning text, answer text,
+  tool calls (start, argument pieces, end) and the end of the reply. Markers are single control tokens, recognised by
+  id: `[THINK]` 34, `[/THINK]` 35, `[TOOL_CALLS]` 9, `[ARGS]` 32, `</s>` 2.
+
+The rules are `docs/nano/11-chat.md`; this file says what is built, what was chosen where the rules leave room, and
+what the server must change. Tests: `tests/chat` (target `chat_tests`). Build: `build.cmd nanotext
+src/json+src/text+src/chat+tests/chat`.
+
+## Interface
+
+The interface is the Qwen one, so `src/server` compiles unchanged (checked: `fp4_server` builds). Some fields stay
+for that reason and do nothing now; they are marked.
+
+`src/chat/chat.h`, namespace `fp4::chat`:
+
+| What | Meaning |
+|---|---|
+| `Encoder(tok, EncoderOptions)` | One per server; thread-safe. Options: `default_effort` (high), `cache_bytes` (256 MB), `cache_min_bytes` (256); `late_system_as_user` has no effect (v15 keeps every system message as a system turn where it stands). |
+| `encode(request, prompt, &error, EncodeOptions)` | `request` is the root object of the body. Fills `prompt`; `false` with one sentence for an HTTP 400 in `error`. `EncodeOptions::want_text` also fills `Prompt::text`; `add_generation_prompt` has no effect (the format has no assistant header: the prompt ends with `[/INST]` or `[/TOOL_RESULTS]`). |
+| `Prompt` | `ids`; `turns` (message index or `kServerTurn` for `<s>` and for the tools-and-settings block, role, token range; an empty continued assistant message has an empty range); `segments` (token and byte range, `special` = one control token); `tools`; `text`; `effort`; `tool_choice`, `forced_tool`; `cached_bytes`. `thinking()` is always false: the prompt never ends inside an open `[THINK]`, the model opens it itself. `media` stays empty (text only). |
+| `effort_name(e)` | The model's word: `off` and `low` -> `"low"`, `high` -> `"high"`, `xhigh` -> `"max"`. |
+| `Encoder::forced_opening(name)`, `forced_opening_ids(tok, name, out)` | For `tool_choice` required (one tool) or named: `"[TOOL_CALLS]name[ARGS]"` (ids 9, the name's text, 32), which the server feeds to the model and to the parser. An empty name gives `"[TOOL_CALLS]"`. |
+| `cache_stats()`, `clear_cache()` | The segment cache: hits, misses, entries, bytes, evictions. |
+
+`src/chat/parser.h`:
+
+| What | Meaning |
+|---|---|
+| `Parser(tok)`, `reset(thinking, tools)` | One per generation, reused. Both arguments are ignored: a reply always starts as answer text, and calls are read without the tools' schemas (arguments are JSON as the model writes them). |
+| `push(id, events)` | `events` is cleared and gets what the token produced; the views stay valid until the next call. Returns true on `</s>`. |
+| `finish(reason, events)` | The reply ends without `</s>` (`length`, `cancelled`): flushes held bytes, closes an open call, sends `end`. |
+| `Event` | `reasoning` / `content` (text), `tool_start` (text = the stripped name, sent when `[ARGS]` arrives), `tool_args` (the next piece of the arguments as written; all pieces joined equal `tool_end`'s text), `tool_end` (text = the arguments: the first complete JSON value, `{}` when empty, the stripped text when it is no JSON; sent as soon as the value is complete; `complete` false for a call cut by the cap, then `raw` = `"[TOOL_CALLS]name[ARGS]"` + the text written), `end` (`reason`). |
+| `finish_reason()` | `"length"` when cut by the cap (even with calls); `"tool_calls"` when it ended on `</s>` after a call; else `"stop"`. Also `ended()`, `in_thinking()`, `calls_complete()`, `call_cut()`. |
+
+`media.h` / `media.cpp` (widening Qwen's image pads) are unchanged and unused: tekken has no pad tokens, and the
+encoder refuses image and video parts.
+
+## How it works
+
+**Reading the request.** `messages` (roles system / developer, user, assistant, tool); content as a string, a list
+of parts (text, input_text, output_text; `thinking` parts with `closed` in assistant messages only; image and video
+parts refused) or one part object. An assistant message's `reasoning_content` or `reasoning` becomes a closed
+thinking part before its content (both present: they must agree). Tool calls: `function.name`, `function.arguments`
+(a JSON string or a value; `null` / `""` -> `{}`; a string that does not parse is kept as a JSON string), `id`
+optional. `tools` (wrapped or bare function objects; `description` and `parameters` filled with `""` / `{}`);
+`tool_choice`; `response_format` (text, json_object, json_schema with its schema); the effort from
+`reasoning_effort`, `reasoning.effort`, `chat_template_kwargs`, `enable_thinking`, `reasoning_budget` (11-chat.md
+3.2 table; `none`, `minimal`, disabled thinking -> `low`; `medium` -> `high`; `xhigh` -> `max`).
+
+**Normalizing.** Runs of one role become one message: user and assistant text joined with `"\n\n"` between messages,
+assistant calls concatenated; system and tool messages stay one each; a run of tool results is stably sorted into
+the order of the calls since the previous run (a repeated id ranks by its last call, as Python's dict keeps it; ids
+not found last), through a map so 20,000 results cost 7 ms.
+
+**The prompt.** `<s>`, then per message: system `[SYSTEM_PROMPT] text [/SYSTEM_PROMPT]`; before the first user
+message the tools JSON in `[AVAILABLE_TOOLS]` and the settings JSON (`{"json_schema": ..., "reasoning_effort": ...}`,
+sorted keys) in `[MODEL_SETTINGS]`; user `[INST] text [/INST]`; assistant parts (text, `[THINK] text [/THINK]`) then
+calls `[TOOL_CALLS] name [ARGS] json` and `</s>` (left out for a continued message, whose plain-string text loses its
+trailing spaces); tool `[TOOL_RESULTS] text [/TOOL_RESULTS]`. JSON is printed as Python's `json.dumps(...,
+ensure_ascii=False)` prints it (`src/json`). Client text through a segment cache keyed by its bytes.
+
+**The reply.** The state machine of 11-chat.md 6.2 on the marker ids (content, reasoning, name, args); a marker with
+no transition is its name as text; other control tokens are dropped without cutting a character; a marker cuts an
+unfinished character (U+FFFD). Trailing white space of reasoning and content is held until more text follows;
+reasoning's is dropped at its end, content's when a call starts. Arguments: leading white space skipped, strings and
+nesting tracked, the value checked with `src/json` when its last bracket closes; numbers and literals are held to the
+end and cut as Python's `raw_decode` cuts them. Linear in the reply (hostile cases in the tests).
+
+## Choices where Nibbler differs from mistral-common / vLLM
+
+1. **Lenient validation**: no role-order checks, no `^[a-zA-Z0-9_-]{1,64}$` check on names, call ids optional, an
+   assistant message with neither content nor calls is accepted, tool results are not counted against calls, a
+   json_schema is not validated as Draft 7.
+2. **A last assistant message is continued** even without `prefix: true` (mistral-common refuses it); with tool calls
+   it is refused (they would stay unanswered).
+3. **`tool_choice: "none"` takes the tools out of the prompt** (mistral-common leaves the prompt unchanged and vLLM
+   enforces it with a grammar; without a grammar this is the only lever inside src/chat). The alternative, keeping the
+   tools and banning id 9 while sampling, is the server's choice.
+4. **Streaming leading white space**: with calls, content's leading white space is sent once real content follows,
+   while the non-streaming value strips both ends (vLLM streams it the same way). 131 of the 3,000 generated replies
+   show it; the tests compare with it stripped.
+5. **Arguments**: Python's `json` accepts `NaN`, `Infinity` and lone surrogate escapes inside a value; `src/json` does
+   not, so such a value comes out as the stripped raw text instead of the cut value. Not generated by the tests.
+6. Images and video are refused ("served for text only").
+
+## Measurements
+
+This machine, one pinned core, 2026-12-18 (`chat_tests speed`):
+
+| What | Result |
+|---|---|
+| A 2 MB coding-agent conversation, 556,080 tokens, 2,223 segments | tokenizing the segments alone 22.1 ms; encode without cache 21.3 ms (no cost beyond tokenizing within noise); every segment cached 1.0 ms; resent with one more message 1.15 ms |
+| 20,000 calls, results in reverse order | 7.4 ms |
+| Parser | 5.9 M tokens/s on answer text, thinking and inside a call's JSON |
+| Hostile replies (8 kinds: an object left open then white space, nesting never closed, escapes in an open string, no JSON then text, a name without `[ARGS]`, empty calls, white-space runs) | linear: 4x the tokens took 4x the time in every kind |
+
+## Tests
+
+`build\nanotext\bin\chat_tests.exe [model dir] [goldens] [encoder] [cases] [parser] [speed]` (about 2.5 s; model
+dir default `NIBBLER_MODEL_DIR`, else `D:/Models/Mistral-5-Nano-95B-A7B-Preview`):
+
+- **goldens**: the six worked examples of 11-chat.md section 7 (`tools/nano/chat_examples.json`): text, ids and every
+  segment exact; their three replies and the eight parser cases as chat_ref parses them.
+- **encoder**: effort spellings, tools and tool_choice, the forced opening, response formats, refused requests,
+  continued messages, argument printing, result order with repeated ids, turns, the cache, 8 threads at once.
+- **cases**: `tests/chat/cases.json`, written by `python -I tests/chat/gen_cases.py` (2 s) with
+  `tools/nano/chat_ref.py`: 400 random requests (merged runs, past thinking in all three forms, calls with every kind
+  of arguments, results out of order and with unknown ids, continued messages, tools, efforts, response formats) must
+  give its text, ids and segments exactly; 3,000 random replies (stray markers, dropped control tokens, cut
+  characters, broken and partial JSON, `name{`, text after `</s>`, cut by the cap) must stream to its parsed values,
+  with every call's streamed pieces equal to its final arguments.
+- **parser**: when tool_start and tool_end come, cut calls and `raw`, scalars as `raw_decode` reads them, held white
+  space, characters and markers, the forced opening, reset.
+- **speed**: the table above; fails if encoding costs 10 ms beyond tokenizing, the parser falls below 2 M tokens/s,
+  20,000 results take 0.5 s, or a hostile kind grows faster than linear.
+
+## What the server must change (src/server, not edited here)
+
+- `generate.cpp:28-32`: `kImEnd` 248046 and `kEndOfText` 248044 -> `text::tekken::kEos` (2), the only end token;
+  `kThinkEnd` 248069 -> `kThinkEnd` (35); `kImagePad` / `kVideoPad` have no counterpart.
+- `generate.cpp:37`: `kWrapUp` ends in `</think>` -> `[/THINK]`.
+- `generate.cpp:180-182`: refuses every `response_format` but text; the encoder now writes json_object and json_schema
+  into the settings (a hint to the model; nothing enforces it).
+- `generate.cpp:489, 497, 843`: the end-token checks -> id 2. `generate.cpp:557, 1086, 1352`: `kThinkEnd` -> 35.
+- `generate.cpp:1272`: `prompt.thinking()` is now always false, so a forced call's opening is appended to the prompt
+  (the model cannot think before a forced call) and no thinking plan is made. A thinking budget must start counting
+  at id 34 in the reply and force 35 (11-chat.md 6.5); the engine's ThinkControl (`engine_api.h:60-69`) assumes the
+  thinking starts at the first token.
+- `generate.cpp:783`: call ids `"call_"` + 24 hex -> 9 characters of `[a-zA-Z0-9]` (Mistral clients check that).
+- `generate.cpp:1297-1299`: raw prompts go through `encode_with_special` (fine with tekken names; no `<s>` is added);
+  the pad check is dead.
+- `server.cpp:397`: `eos_ids` [248046, 248044] -> [2]. `server.cpp:38`, `main.cpp:165`: `late_system_as_user` does nothing.
+- `engine_api.h:60, 65, 74, 91`: Qwen ids in the contract's comments. `fake_engine.cpp:26-29, 77, 107, 284, 287, 340,
+  362, 370, 406, 413, 478, 686`: Qwen ids (the server tests will need tekken ids).
+- `tool_choice: "none"`: if the tools should stay in the prompt (mistral-common's behaviour), the encoder line that
+  clears them goes and the server bans id 9 instead.
+
+## Open points
+
+- `tools/nano/chat_ref.py` is the only reference: written from the same reading of mistral-common. No request has
+  been compared with mistral-common or vLLM itself.
+- Whether the model thinks at `low`, and how it behaves without `[MODEL_SETTINGS]` (no user message), is not known.
+- The cases do not cover Python-only JSON (NaN, lone surrogates) or arguments past the double range.

@@ -1,0 +1,87 @@
+{
+ "name": "05_json",
+ "kind": "raw completion, greedy",
+ "request": {
+  "method": "POST",
+  "path": "/v1/completions",
+  "body": {
+   "model": "qwen4-basalt-nvfp4",
+   "prompt": "{\n  \"service\": \"inventory-api\",\n  \"listen\": {\"host\": \"0.0.0.0\", \"port\": 8080},\n  \"features\": {\n    \"caching\": true,\n    \"max_retries\": 3\n  },\n  \"regions\": [\"eu-west-1\", \"us-east-1\",",
+   "max_tokens": 96,
+   "temperature": 0
+  }
+ },
+ "response": {
+  "status": 200,
+  "http_version": "HTTP/1.0",
+  "headers": [["Server", "BaseHTTP/0.6 Python/3.13.17"], ["Date", "Mon, 07 Dec 2026 21:45:48 GMT"], ["Content-Type", "application/json"], ["Content-Length", "305"], ["X-Request-Id", "cmpl-0cea6729a38241e29085e3dc"]],
+  "seconds": 0.289,
+  "sha256": "64d373681486ca65740f739715aad363984ca00d342ca11dfd98185cb87cf776",
+  "body": {
+   "id": "cmpl-0cea6729a38241e29085e3dc",
+   "object": "text_completion",
+   "created": 1796679948,
+   "model": "qwen4-basalt-nvfp4",
+   "choices": [{"index": 0, "text": " \"ap-south-1\"]\n}\n", "finish_reason": "stop", "stop_reason": null}],
+   "usage": {"prompt_tokens": 79, "completion_tokens": 10, "total_tokens": 89}
+  }
+ },
+ "stream": {
+  "about": "The same request with \"stream\": true. The plain answer above is the reference; this one is kept for its pieces, which name the written tokens (output.token_ids).",
+  "request": {
+   "method": "POST",
+   "path": "/v1/completions",
+   "body": {
+    "model": "qwen4-basalt-nvfp4",
+    "prompt": "{\n  \"service\": \"inventory-api\",\n  \"listen\": {\"host\": \"0.0.0.0\", \"port\": 8080},\n  \"features\": {\n    \"caching\": true,\n    \"max_retries\": 3\n  },\n  \"regions\": [\"eu-west-1\", \"us-east-1\",",
+    "max_tokens": 96,
+    "temperature": 0,
+    "stream": true
+   }
+  },
+  "response": {
+   "status": 200,
+   "http_version": "HTTP/1.0",
+   "headers": [["Server", "BaseHTTP/0.6 Python/3.13.17"], ["Date", "Mon, 07 Dec 2026 21:45:48 GMT"], ["Content-Type", "text/event-stream"], ["Cache-Control", "no-cache"], ["X-Accel-Buffering", "no"], ["X-Request-Id", "cmpl-514a4263e439437a8227bb0b"]],
+   "seconds": 0.29,
+   "sha256": "d9521f9675dd9a430ed43b4cf70a77e2e6f5b9e4f529b6d5ac4c27c7a2a99f4a",
+   "lines": [
+    ": keep-alive\n", "\n", ": keep-alive\n", "\n", ": keep-alive\n", "\n",
+    "data: {\"id\": \"cmpl-514a4263e439437a8227bb0b\", \"object\": \"text_completion.chunk\", \"created\": 1796679948, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" \\\"\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-514a4263e439437a8227bb0b\", \"object\": \"text_completion.chunk\", \"created\": 1796679948, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"ap\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-514a4263e439437a8227bb0b\", \"object\": \"text_completion.chunk\", \"created\": 1796679948, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"-s\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-514a4263e439437a8227bb0b\", \"object\": \"text_completion.chunk\", \"created\": 1796679948, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"outh\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-514a4263e439437a8227bb0b\", \"object\": \"text_completion.chunk\", \"created\": 1796679948, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"-\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-514a4263e439437a8227bb0b\", \"object\": \"text_completion.chunk\", \"created\": 1796679948, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"1\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-514a4263e439437a8227bb0b\", \"object\": \"text_completion.chunk\", \"created\": 1796679948, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"\\\"]\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-514a4263e439437a8227bb0b\", \"object\": \"text_completion.chunk\", \"created\": 1796679948, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"\\n\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-514a4263e439437a8227bb0b\", \"object\": \"text_completion.chunk\", \"created\": 1796679948, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"}\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-514a4263e439437a8227bb0b\", \"object\": \"text_completion.chunk\", \"created\": 1796679948, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"\\n\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-514a4263e439437a8227bb0b\", \"object\": \"text_completion.chunk\", \"created\": 1796679948, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"\", \"finish_reason\": \"stop\", \"stop_reason\": null}], \"usage\": {\"prompt_tokens\": 79, \"completion_tokens\": 10, \"total_tokens\": 89}}\n",
+    "\n", "data: [DONE]\n", "\n"
+   ]
+  },
+  "server_side": {"other_requests_running_at_start": 0, "other_requests_meanwhile": 0, "request_record": {"finish": "stop", "prompt_tokens": 79, "reused": 0, "output_tokens": 10, "drafts_offered": 17, "drafts_accepted": 7}}
+ },
+ "prompt": {
+  "token_count": 79,
+  "count_matches_usage": true,
+  "token_ids": [
+   90, 198, 220, 328, 7686, 763, 328, 30075, 23157, 487, 198, 220, 328, 35136, 763, 5046, 3662, 763, 328, 15, 13, 15, 13, 15, 13, 15, 487, 328, 395, 763, 220, 23, 15, 23, 15, 2069, 198, 220, 328, 19688, 763, 313, 198, 262, 328, 66, 11490, 763, 804, 11, 198,
+   262, 328, 2721, 1243, 4395, 763, 220, 18, 198, 220, 2390, 198, 220, 328, 55774, 763, 4241, 19515, 36358, 12, 16, 487, 328, 350, 38200, 12, 16, 487
+  ]
+ },
+ "output": {
+  "finish_reason": "stop",
+  "text": " \"ap-south-1\"]\n}\n",
+  "note": "token_ids: the tokens as the model wrote them, named by the pieces of the streamed answer (stream.response.lines, one chunk per token). The token that ends a reply is not among them: this endpoint neither reports nor counts it. token_ids_of_text: the text tokenized again, to compare with. There are no log-probabilities on this endpoint.",
+  "token_ids": [328, 385, 1284, 2804, 12, 16, 1293, 198, 92, 198],
+  "count_matches_usage": true,
+  "stream_gives_the_same_reply": true,
+  "token_ids_of_text": [328, 385, 1284, 2804, 12, 16, 1293, 198, 92, 198],
+  "same_as_the_text_tokenized": true,
+  "length_matches_usage": true,
+  "safe": {"margin": 1.0, "positions": null, "why": "no log-probabilities on /v1/completions: no margin is known, so no token of this reply is marked safe"}
+ },
+ "server_side": {"other_requests_running_at_start": 0, "other_requests_meanwhile": 0, "request_record": {"finish": "stop", "prompt_tokens": 79, "reused": 0, "output_tokens": 10, "drafts_offered": 17, "drafts_accepted": 7}}
+}

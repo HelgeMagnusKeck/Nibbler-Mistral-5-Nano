@@ -1,0 +1,130 @@
+{
+ "name": "04_code_cpp",
+ "kind": "raw completion, greedy",
+ "request": {
+  "method": "POST",
+  "path": "/v1/completions",
+  "body": {
+   "model": "qwen4-basalt-nvfp4",
+   "prompt": "#include <algorithm>\n#include <vector>\n\n// Returns the median of the values; the vector must not be empty.\ndouble median(std::vector<double> values) {\n    std::sort(values.begin(), values.end());\n    const std::size_t n = values.size();\n",
+   "max_tokens": 96,
+   "temperature": 0
+  }
+ },
+ "response": {
+  "status": 200,
+  "http_version": "HTTP/1.0",
+  "headers": [["Server", "BaseHTTP/0.6 Python/3.13.17"], ["Date", "Mon, 07 Dec 2026 21:45:46 GMT"], ["Content-Type", "application/json"], ["Content-Length", "404"], ["X-Request-Id", "cmpl-867d801f1882463e9cdb6f6a"]],
+  "seconds": 0.514,
+  "sha256": "9919261b96d51bb417bf726063e68c6003dda2a999201273142491b48a934471",
+  "body": {
+   "id": "cmpl-867d801f1882463e9cdb6f6a",
+   "object": "text_completion",
+   "created": 1796679946,
+   "model": "qwen4-basalt-nvfp4",
+   "choices": [{"index": 0, "text": "    if (n % 2 == 1) {\n        return values[n / 2];\n    }\n    return (values[n / 2 - 1] + values[n / 2]) / 2.0;\n}\n", "finish_reason": "stop", "stop_reason": null}],
+   "usage": {"prompt_tokens": 60, "completion_tokens": 53, "total_tokens": 113}
+  }
+ },
+ "stream": {
+  "about": "The same request with \"stream\": true. The plain answer above is the reference; this one is kept for its pieces, which name the written tokens (output.token_ids).",
+  "request": {
+   "method": "POST",
+   "path": "/v1/completions",
+   "body": {
+    "model": "qwen4-basalt-nvfp4",
+    "prompt": "#include <algorithm>\n#include <vector>\n\n// Returns the median of the values; the vector must not be empty.\ndouble median(std::vector<double> values) {\n    std::sort(values.begin(), values.end());\n    const std::size_t n = values.size();\n",
+    "max_tokens": 96,
+    "temperature": 0,
+    "stream": true
+   }
+  },
+  "response": {
+   "status": 200,
+   "http_version": "HTTP/1.0",
+   "headers": [["Server", "BaseHTTP/0.6 Python/3.13.17"], ["Date", "Mon, 07 Dec 2026 21:45:46 GMT"], ["Content-Type", "text/event-stream"], ["Cache-Control", "no-cache"], ["X-Accel-Buffering", "no"], ["X-Request-Id", "cmpl-3c80fd43537948bc90edbcec"]],
+   "seconds": 0.506,
+   "sha256": "5fba20dfaba44c2df78170b86f17d76fd35791959e1345ed82fc96015fe1a65b",
+   "lines": [
+    ": keep-alive\n", "\n", ": keep-alive\n", "\n", ": keep-alive\n", "\n", ": keep-alive\n", "\n", ": keep-alive\n", "\n", ": keep-alive\n", "\n", ": keep-alive\n", "\n", ": keep-alive\n", "\n", ": keep-alive\n", "\n", ": keep-alive\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"   \", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" if\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" (\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"n\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" %\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" \", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"2\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" ==\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" \", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"1\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \")\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" {\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"\\n\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"       \", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" return\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" values\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"[n\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" /\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" \", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"2\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"];\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"\\n\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"   \", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" }\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"\\n\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"   \", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" return\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" (\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"values\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"[n\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" /\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" \", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"2\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" -\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" \", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"1\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"]\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" +\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" values\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"[n\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" /\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" \", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"2\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"])\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" /\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \" \", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"2\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \".\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"0\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \";\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"\\n\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"}\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"\\n\", \"finish_reason\": null}]}\n", "\n",
+    "data: {\"id\": \"cmpl-3c80fd43537948bc90edbcec\", \"object\": \"text_completion.chunk\", \"created\": 1796679946, \"model\": \"qwen4-basalt-nvfp4\", \"choices\": [{\"index\": 0, \"text\": \"\", \"finish_reason\": \"stop\", \"stop_reason\": null}], \"usage\": {\"prompt_tokens\": 60, \"completion_tokens\": 53, \"total_tokens\": 113}}\n",
+    "\n", "data: [DONE]\n", "\n"
+   ]
+  },
+  "server_side": {"other_requests_running_at_start": 0, "other_requests_meanwhile": 0, "request_record": {"finish": "stop", "prompt_tokens": 60, "reused": 0, "output_tokens": 53, "drafts_offered": 49, "drafts_accepted": 44}}
+ },
+ "prompt": {
+  "token_count": 60,
+  "count_matches_usage": true,
+  "token_ids": [
+   1032, 361, 19086, 29, 198, 1032, 361, 3112, 29, 271, 320, 5019, 279, 21853, 314, 279, 2663, 26, 279, 4471, 1902, 524, 381, 4147, 13, 198, 4190, 21853, 5029, 476, 3112, 9577, 29, 2663, 8, 313, 198, 262, 1407, 476, 6646, 19490, 6634, 1453, 2663, 4911, 13039,
+   198, 262, 713, 1407, 476, 2073, 516, 307, 283, 2663, 2406, 2061, 198
+  ]
+ },
+ "output": {
+  "finish_reason": "stop",
+  "text": "    if (n % 2 == 1) {\n        return values[n / 2];\n    }\n    return (values[n / 2 - 1] + values[n / 2]) / 2.0;\n}\n",
+  "note": "token_ids: the tokens as the model wrote them, named by the pieces of the streamed answer (stream.response.lines, one chunk per token). The token that ends a reply is not among them: this endpoint neither reports nor counts it. token_ids_of_text: the text tokenized again, to compare with. There are no log-probabilities on this endpoint.",
+  "token_ids": [262, 413, 318, 77, 984, 220, 17, 606, 220, 16, 8, 313, 198, 285, 460, 2663, 7426, 593, 220, 17, 5098, 198, 262, 333, 198, 262, 460, 318, 3535, 7426, 593, 220, 17, 471, 220, 16, 60, 478, 2663, 7426, 593, 220, 17, 2387, 593, 220, 17, 13, 15, 26, 198, 92, 198],
+  "count_matches_usage": true,
+  "stream_gives_the_same_reply": true,
+  "token_ids_of_text": [262, 413, 318, 77, 984, 220, 17, 606, 220, 16, 8, 313, 198, 285, 460, 2663, 7426, 593, 220, 17, 5098, 198, 262, 333, 198, 262, 460, 318, 3535, 7426, 593, 220, 17, 471, 220, 16, 60, 478, 2663, 7426, 593, 220, 17, 2387, 593, 220, 17, 13, 15, 26, 198, 92, 198],
+  "same_as_the_text_tokenized": true,
+  "length_matches_usage": true,
+  "safe": {"margin": 1.0, "positions": null, "why": "no log-probabilities on /v1/completions: no margin is known, so no token of this reply is marked safe"}
+ },
+ "server_side": {"other_requests_running_at_start": 0, "other_requests_meanwhile": 0, "request_record": {"finish": "stop", "prompt_tokens": 60, "reused": 0, "output_tokens": 53, "drafts_offered": 48, "drafts_accepted": 44}}
+}

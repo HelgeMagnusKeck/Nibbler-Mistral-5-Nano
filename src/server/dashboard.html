@@ -1,0 +1,1108 @@
+<!DOCTYPE html>
+<!-- dashboard.html - the live dashboard nibbler.exe serves at / and /dashboard (compiled in by embed.cmake): the
+     server's speeds, slots, finished requests and the agents using it, from the status routes, polled once a second
+     or so. Plain HTML, CSS and JS in one file; it loads nothing from anywhere else. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="nibbler-dashboard">
+<meta name="color-scheme" content="dark">
+<title>Nibbler</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20viewBox=%220%200%2016%2016%22%3E%3Crect%20width=%2216%22%20height=%2216%22%20rx=%223%22%20fill=%22%23111111%22/%3E%3Cg%20fill=%22%23ffffff%22%3E%3Crect%20x=%222%22%20y=%222%22%20width=%225%22%20height=%225%22%20rx=%221.2%22/%3E%3Crect%20x=%229%22%20y=%222%22%20width=%225%22%20height=%225%22%20rx=%221.2%22/%3E%3Crect%20x=%222%22%20y=%229%22%20width=%225%22%20height=%225%22%20rx=%221.2%22/%3E%3C/g%3E%3Crect%20x=%229.5%22%20y=%229.5%22%20width=%224%22%20height=%224%22%20rx=%220.8%22%20fill=%22none%22%20stroke=%22%23ffffff%22%20stroke-width=%221%22/%3E%3C/svg%3E">
+<style>
+:root {
+  /* Classic flat dark, as the README scoreboard (docs/readme/stats.py): flat surfaces,
+     no gradients, no shadows (a popover has a 1 px border instead). Text levels on --surface: 15.3, 6.4 and 5.1 to 1
+     (4.7 on --surface-2). Three hues for the series (dataviz validate_palette.js, dark, surface #191919, all pairs:
+     every check passes; colour-blind worst tool calls vs reading, so every colour use still carries its label).
+     Thinking and requests running are neutral grey: a violet beside the blue failed the colour-blind check. Status
+     colours are never a series. One dark theme, as the server window. */
+  color-scheme: dark;
+  --page: #111111;
+  --surface: #191919;
+  --surface-2: #202020;
+  --surface-3: #2a2a2a;   /* tooltips, chips */
+  --ink: #efefef;
+  --ink-2: #9c9c9c;
+  --ink-3: #8a8a8a;
+  --grid: #303030;
+  --axis: #474747;
+  --border: rgba(255,255,255,0.10);
+  --write: #338ced;       /* blue, also the accent */
+  --read: #e76624;        /* orange */
+  --tool: #00a888;        /* tool calls: green-teal */
+  --think: var(--ink-2);  /* neutral */
+  --run: var(--ink-2);    /* requests running: a count, neutral */
+  --accent: var(--write); /* focus rings, the primary button */
+  --good: #0aac23;
+  --warning: #fbb315;
+  --critical: #dc3c3d;     /* marks: dots, bars */
+  --critical-text: #eb6263; /* as text: 5.4 to 1 on --surface, 5.0 on --surface-2 (--critical is 3.98) */
+  --track: #303030;
+  --mono: "Cascadia Mono", "Cascadia Code", ui-monospace, Consolas, "SF Mono", Menlo, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.4 var(--sans); }
+html { scrollbar-color: var(--axis) transparent; }
+body { min-height: 100vh; }
+button { font: inherit; color: inherit; }
+.wrap { max-width: 1880px; margin: 0 auto; padding: 16px 20px 40px; }
+
+/* header */
+header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 24px; padding: 2px 0 12px; margin-bottom: 14px;
+  border-bottom: 1px solid var(--border); }
+/* The title: the mark, the nibble grid, left of the name, both in the text colour. The mark's geometry is the app's
+   icon (Nibbler-App tools/make-icons.py, docs/readme/mark.py), cropped to the glyph and as tall as the name's capitals. */
+.brand { flex: none; display: flex; align-items: center; gap: 10px; min-width: 0; max-width: 100%; color: var(--ink); }
+.brand h1 { display: flex; align-items: center; gap: 9px; margin: 0; font: 600 21px/1 var(--sans); letter-spacing: 0.01em; }
+.brand .mark { width: 15px; height: 15px; flex: none; fill: currentColor; }
+.side { display: flex; flex-direction: column; align-items: flex-end; gap: 10px; margin-left: auto; min-width: 0; }
+.side .line { display: flex; align-items: center; gap: 12px; min-width: 0; max-width: 100%; }
+.model { color: var(--ink-2); font: 13px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.status { display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px 4px 10px; border-radius: 999px;
+  background: var(--surface); border: 1px solid var(--border); font: 600 12px var(--mono); text-transform: uppercase;
+  letter-spacing: 0.08em; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ink-3); flex: none; }
+.status[data-s=ready] .dot { background: var(--good); }
+.status[data-s=busy] .dot { background: var(--write); animation: blink 1.4s ease-in-out infinite; }
+.status[data-s=down] .dot { background: var(--critical); }
+.status[data-s=key] .dot { background: var(--warning); }
+.facts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px 18px; color: var(--ink-2); font: 12.5px var(--mono); }
+.facts b { color: var(--ink); font-weight: 600; }
+.iconbtn { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 4px 10px;
+  cursor: pointer; color: var(--ink-2); font: 12px var(--mono); }
+.iconbtn:hover { color: var(--ink); background: var(--surface-2); }
+.banner { display: none; margin: 0 0 14px; padding: 10px 14px; border-radius: 10px; background: var(--surface);
+  border: 1px solid var(--border); border-left: 4px solid var(--critical); }
+.banner.on { display: block; }
+
+/* KPI row */
+.kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  min-width: 0; }
+.kpi { padding: 14px 18px 16px; }
+.kpi .label { display: flex; align-items: center; gap: 8px; color: var(--ink-2); font: 600 11.5px var(--mono);
+  text-transform: uppercase; letter-spacing: 0.12em; }
+.kpi .key { width: 14px; height: 3px; border-radius: 2px; flex: none; }
+.kpi .value { font-size: 40px; font-weight: 600; line-height: 1.1; margin-top: 6px; white-space: nowrap;
+  font-variant-numeric: tabular-nums; }
+.kpi.hero .value { font-size: 52px; }
+.kpi .unit { font-size: 15px; font-weight: 500; color: var(--ink-2); margin-left: 6px; }
+.kpi .sub { color: var(--ink-2); font-size: 12.5px; margin-top: 4px; min-height: 18px; }
+
+/* section heads */
+.sect { display: flex; align-items: baseline; gap: 12px; padding: 14px 18px 8px; }
+.sect h2 { font: 600 12px var(--mono); margin: 0; text-transform: uppercase; letter-spacing: 0.12em; }
+.sect .note { color: var(--ink-2); font-size: 12.5px; }
+.sect .right { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+.empty { color: var(--ink-3); padding: 18px; text-align: center; font-size: 13px; }
+
+/* charts */
+.charts { display: grid; grid-template-columns: 1fr 1fr 0.7fr; gap: 14px; margin-bottom: 14px; }
+.chart { position: relative; padding-bottom: 6px; }
+.chart .plot { position: relative; height: 170px; margin: 0 10px 0 6px; outline: none; touch-action: pan-y; }
+.chart .plot:focus-visible { box-shadow: 0 0 0 2px var(--accent); border-radius: 6px; }
+.chart svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.chart svg text { font-family: var(--mono); }
+.chart .now { font-size: 13px; color: var(--ink-2); }
+.chart .now b { color: var(--ink); font-size: 15px; font-weight: 600; }
+.tip { position: absolute; pointer-events: none; background: var(--surface-3); border: 1px solid var(--border);
+  border-radius: 8px; padding: 6px 10px; font-size: 12px; white-space: nowrap; display: none; z-index: 2; }
+.tip .v { font-weight: 650; font-size: 14px; display: flex; align-items: center; gap: 6px; }
+.tip .v i { width: 12px; height: 2px; border-radius: 1px; display: inline-block; }
+.tip .t { color: var(--ink-2); }
+.chart-table { display: none; padding: 0 12px 12px; }
+.charts-wrap.as-table .chart-table { display: block; }
+.charts-wrap.as-table .charts { display: none; }
+.charts-head { display: flex; align-items: center; gap: 10px; margin: 0 2px 8px; color: var(--ink-2); font: 600 11.5px var(--mono);
+  text-transform: uppercase; letter-spacing: 0.12em; }
+.charts-head .right { margin-left: auto; }
+
+/* main grid */
+.main { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+.col { display: grid; gap: 14px; min-width: 0; }
+
+/* slots */
+.slots { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; padding: 4px 14px 14px; }
+.slot { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px 11px; min-height: 108px; }
+.slot.idle { opacity: 0.78; }
+.slot .h { display: flex; align-items: center; gap: 8px; font: 12px var(--mono); color: var(--ink-2); }
+.slot .h .n { color: var(--ink); font-weight: 650; }
+.slot .h .st { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--ink); }
+.slot .h .st .dot { width: 8px; height: 8px; }
+.slot .big { font-size: 20px; font-weight: 600; margin: 6px 0 2px; white-space: nowrap; }
+.slot .big small { font-size: 12.5px; color: var(--ink-2); font-weight: 500; margin-left: 4px; }
+.slot .line { font-size: 12px; color: var(--ink-2); display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.slot .line b { color: var(--ink); font-weight: 600; }
+.meter { height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; display: flex; gap: 2px; margin: 7px 0 6px; }
+.meter > span { display: block; height: 100%; border-radius: 3px; min-width: 0; }
+.meter.thin { height: 4px; margin: 5px 0 0; }
+.slot .done { color: var(--ink); font-size: 13px; margin-top: 10px; }
+.slot .done .ok { color: var(--good); font-weight: 700; margin-right: 4px; }
+
+/* tables */
+.tbl-wrap { overflow-x: auto; padding: 0 6px 10px; }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th, td { padding: 6px 10px; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+th { color: var(--ink-2); font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: 0.08em;
+  border-bottom: 1px solid var(--grid); position: sticky; top: 0; background: var(--surface); }
+td { border-bottom: 1px solid var(--grid); }
+tr:last-child td { border-bottom: none; }
+th.l, td.l { text-align: left; }
+td.dim { color: var(--ink-3); }
+tr.fresh td { animation: fresh 2.5s ease-out; }
+@keyframes fresh { from { background: color-mix(in srgb, var(--accent) 18%, transparent); } to { background: transparent; } }
+.fin { display: inline-flex; align-items: center; gap: 6px; }
+.fin i { width: 7px; height: 7px; border-radius: 50%; display: inline-block; background: var(--ink-3); }
+.fin.stop i { background: var(--good); } .fin.tool_calls i { background: var(--tool); }
+.fin.length i { background: var(--warning); } .fin.cancelled i, .fin.error i { background: var(--critical); }
+
+/* agents */
+.agents { padding: 0 8px 10px; }
+.agent { display: grid; grid-template-columns: 112px minmax(0, 1fr) auto; gap: 4px 12px; align-items: center;
+  padding: 9px 10px; border-radius: 9px; cursor: pointer; border: 1px solid transparent; }
+.agent:hover { background: var(--surface-2); }
+.agent:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.agent.sel { background: var(--surface-2); border-color: var(--border); }
+.agent.old { opacity: 0.62; }
+.agent.old.err { opacity: 0.85; }
+.state { display: inline-flex; align-items: center; gap: 7px; font: 600 12px var(--mono); white-space: nowrap; }
+.state .dot { width: 9px; height: 9px; }
+.state.active .dot { animation: blink 1.4s ease-in-out infinite; }
+.state.error { color: var(--critical-text); }
+@keyframes blink { 50% { opacity: 0.35; } }
+.agent .title { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent .meta { grid-column: 2 / 4; color: var(--ink-2); font-size: 12px; display: flex; flex-wrap: wrap; gap: 2px 12px; }
+.agent .ago { color: var(--ink-2); font-size: 12px; white-space: nowrap; text-align: right; }
+.chip { display: inline-block; padding: 0 7px; border-radius: 999px; background: var(--surface-3); color: var(--ink-2);
+  font: 600 11px/18px var(--mono); }
+.chip.main { color: var(--ink); }
+
+/* agent detail panel */
+.panel { position: fixed; top: 0; right: 0; bottom: 0; width: min(760px, 100vw); background: var(--surface);
+  border-left: 1px solid var(--border); display: flex; flex-direction: column;
+  transform: translateX(105%); transition: transform 0.18s ease-out; z-index: 10; }
+.panel.open { transform: none; }
+.panel .ph { padding: 14px 18px 12px; border-bottom: 1px solid var(--grid); display: grid; gap: 6px; }
+.panel .ph .row { display: flex; align-items: center; gap: 10px; }
+.panel .ph .row .x { margin-left: auto; }
+.panel .ph h3 { margin: 0; font-size: 16px; font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }
+.panel .ph .meta { color: var(--ink-2); font-size: 12.5px; display: flex; flex-wrap: wrap; gap: 2px 14px; }
+.panel .pb { flex: 1; overflow-y: auto; padding: 12px 18px 30px; overscroll-behavior: contain; }
+.panel .follow { position: absolute; right: 22px; bottom: 18px; display: none; }
+.panel .follow.on { display: block; }
+.blk { margin: 0 0 10px; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.5; }
+.blk.text { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; }
+.blk.head { color: var(--ink-2); font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: 0.12em;
+  margin: 16px 0 6px; }
+.blk.head:first-child { margin-top: 2px; }
+.blk.error { color: var(--critical-text); border-left: 3px solid var(--critical); padding: 4px 10px; }
+.blk.answer { color: var(--ink); }
+.blk.info { color: var(--ink-3); font-size: 12px; }
+.blk.call { font-family: var(--mono); font-size: 12.5px; background: color-mix(in srgb, var(--tool) 10%, transparent);
+  border-left: 3px solid var(--tool); border-radius: 4px; padding: 6px 10px; }
+.blk.call .fn { font-weight: 700; }
+details.blk.thinking { color: var(--ink-2); }
+details.blk.thinking > summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--ink-3); list-style: none;
+  display: inline-flex; gap: 6px; align-items: center; user-select: none; }
+details.blk.thinking > summary::-webkit-details-marker { display: none; }
+details.blk.thinking > summary::before { content: "\25B8"; display: inline-block; transition: transform 0.12s; }
+details.blk.thinking[open] > summary::before { transform: rotate(90deg); }
+details.blk.thinking > div { border-left: 2px solid var(--think); padding: 2px 0 2px 12px; margin-top: 4px; opacity: 0.85; font-size: 12.5px; }
+.scrim { position: fixed; inset: 0; background: rgba(0,0,0,0.35); z-index: 9; display: none; }
+.scrim.on { display: block; }
+
+/* key dialog */
+dialog { background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 12px;
+  padding: 20px 22px; width: min(420px, 92vw); }
+dialog::backdrop { background: rgba(0,0,0,0.5); }
+dialog h3 { margin: 0 0 6px; font-size: 16px; }
+dialog p { margin: 0 0 12px; color: var(--ink-2); font-size: 13px; }
+dialog input { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--axis); background: var(--surface-2);
+  color: var(--ink); font: 14px var(--mono); }
+dialog .btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+dialog .btns button { padding: 6px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2); cursor: pointer; }
+dialog .btns button.pri { background: var(--accent); border-color: var(--accent); color: var(--page); font-weight: 600; }
+dialog .err { color: var(--critical-text); font-size: 12.5px; min-height: 18px; margin-top: 6px; }
+
+@media (max-width: 1280px) {
+  .main { grid-template-columns: 1fr; }
+  .charts { grid-template-columns: 1fr 1fr; }
+  .charts .chart:nth-child(3) { grid-column: 1 / 3; }
+}
+@media (max-width: 760px) {
+  .wrap { padding: 10px 10px 30px; }
+  .kpis { grid-template-columns: 1fr 1fr; gap: 10px; }
+  .kpi { padding: 10px 12px 12px; }
+  .kpi .value, .kpi.hero .value { font-size: 30px; }
+  .charts { grid-template-columns: 1fr; }
+  .charts .chart:nth-child(3) { grid-column: auto; }
+  .side { margin-left: 0; align-items: flex-start; }
+  .facts { justify-content: flex-start; }
+  .agent { grid-template-columns: 96px minmax(0, 1fr); }
+  .agent .ago { grid-column: 2; text-align: left; }
+  .slots { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before { animation: none !important; transition: none !important; }
+}
+</style>
+</head>
+<body>
+<div class="wrap" id="nibbler-dashboard">
+  <header class="top">
+    <div class="brand">
+      <h1><svg class="mark" viewBox="120 120 784 784" aria-hidden="true"><rect x="120" y="120" width="332" height="332" rx="90"/><rect x="572" y="120" width="332" height="332" rx="90"/><rect x="120" y="572" width="332" height="332" rx="90"/><rect x="602" y="602" width="272" height="272" rx="60" fill="none" stroke="currentColor" stroke-width="60"/></svg>Nibbler</h1>
+    </div>
+    <div class="side">
+      <div class="line">
+        <span class="status" id="h-status" data-s="" role="status" aria-live="polite"><span class="dot"></span><span id="h-status-t">connecting</span></span>
+        <span class="model" id="h-model">connecting&hellip;</span>
+      </div>
+      <div class="facts">
+        <span>up <b id="h-up">&ndash;</b></span>
+        <span>context <b id="h-ctx">&ndash;</b></span>
+        <span>slots <b id="h-slots">&ndash;</b></span>
+        <span id="h-build" title="build">&ndash;</span>
+        <button class="iconbtn" id="h-key" type="button" hidden title="Change or forget the API key">key</button>
+      </div>
+    </div>
+  </header>
+  <div class="banner" id="banner" role="alert"></div>
+
+  <section class="kpis" aria-label="Live figures">
+    <div class="card kpi hero"><div class="label"><span class="key" style="background:var(--write)"></span>Writing</div>
+      <div class="value"><span id="k-write">&ndash;</span><span class="unit">tok/s</span></div><div class="sub" id="k-write-s"></div></div>
+    <div class="card kpi"><div class="label"><span class="key" style="background:var(--read)"></span>Reading</div>
+      <div class="value"><span id="k-read">&ndash;</span><span class="unit">tok/s</span></div><div class="sub" id="k-read-s"></div></div>
+    <div class="card kpi"><div class="label"><span class="key" style="background:var(--run)"></span>Requests running</div>
+      <div class="value"><span id="k-run">&ndash;</span><span class="unit" id="k-run-of"></span></div><div class="sub" id="k-run-s"></div></div>
+    <div class="card kpi"><div class="label">Agents working</div>
+      <div class="value"><span id="k-agents">&ndash;</span></div><div class="sub" id="k-agents-s"></div></div>
+  </section>
+
+  <section class="charts-wrap" id="charts-wrap" aria-label="The last 5 minutes">
+    <div class="charts-head"><span>Last 5 minutes</span>
+      <span class="right"><button class="iconbtn" id="charts-toggle" type="button" aria-pressed="false">table</button></span></div>
+    <div class="charts">
+      <div class="card chart" id="c-write"></div>
+      <div class="card chart" id="c-read"></div>
+      <div class="card chart" id="c-run"></div>
+    </div>
+    <div class="card chart-table" id="charts-table"></div>
+  </section>
+
+  <div class="main">
+    <div class="col">
+      <section class="card" aria-label="Slots">
+        <div class="sect"><h2>Slots</h2><span class="note" id="slots-note"></span></div>
+        <div class="slots" id="slots"><div class="empty">waiting for the server&hellip;</div></div>
+      </section>
+      <section class="card" aria-label="Finished requests">
+        <div class="sect"><h2>Finished requests</h2><span class="note" id="fin-note"></span></div>
+        <div class="tbl-wrap" id="fin"><div class="empty">no requests yet</div></div>
+      </section>
+    </div>
+    <div class="col">
+      <section class="card" aria-label="Agents">
+        <div class="sect"><h2>Agents</h2><span class="note" id="agents-note"></span></div>
+        <div class="agents" id="agents"><div class="empty">no agents yet</div></div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<div class="scrim" id="scrim"></div>
+<aside class="panel" id="panel" aria-label="Agent" aria-hidden="true">
+  <div class="ph">
+    <div class="row"><span class="state" id="p-state"></span><span class="chip" id="p-kind"></span>
+      <button class="iconbtn x" id="p-close" type="button" title="Close (Esc)">close</button></div>
+    <h3 id="p-title"></h3>
+    <div class="meta" id="p-meta"></div>
+  </div>
+  <div class="pb" id="p-body"></div>
+  <button class="iconbtn follow" id="p-follow" type="button">follow &darr;</button>
+</aside>
+
+<dialog id="keydlg">
+  <form id="keyform" method="dialog">
+    <h3>API key</h3>
+    <p>This server needs its API key (started with --api-key). The page keeps it in this browser and sends it with every request.</p>
+    <input id="keyin" type="password" autocomplete="off" spellcheck="false" placeholder="key" aria-label="API key">
+    <div class="err" id="keyerr"></div>
+    <div class="btns"><button type="button" id="keyforget">forget</button><button type="submit" class="pri">use key</button></div>
+  </form>
+</dialog>
+
+<script>
+"use strict";
+(function () {
+  // ---- settings ----------------------------------------------------------------------------------------------------
+  const TICK_MS = 1500;            // /slots + /metrics while the page is visible
+  const TICK_HIDDEN_MS = 10000;    // ... while it is hidden
+  const AGENTS_MS = 3000;          // /api/agents (6 s while a detail is open: the detail is read every tick instead)
+  const AGENTS_HIDDEN_MS = 30000;
+  const WINDOW_S = 300;            // the charts' span
+  const AGENT_WINDOW_S = 3 * 3600; // agents active in the last 3 hours
+  const DONE_SHOW_MS = 6000;       // a finished request stays on its slot this long
+  const KEY_STORE = "nibbler.apiKey";
+
+  const $ = (id) => document.getElementById(id);
+
+  const nf0 = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
+  const nf1 = new Intl.NumberFormat(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  const ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ESC[c]);
+  const num = (v) => (typeof v === "number" && isFinite(v) ? v : 0);
+  const int = (v) => nf0.format(Math.round(num(v)));
+  const speed = (v) => (v == null || !isFinite(v) ? "–" : v < 100 ? nf1.format(v) : nf0.format(Math.round(v)));
+  function compact(v) {
+    v = num(v);
+    if (v >= 1e6) return (v / 1e6).toFixed(v >= 1e7 ? 0 : 1) + "M";
+    if (v >= 1e4) return (v / 1e3).toFixed(v >= 1e5 ? 0 : 1) + "K";
+    return nf0.format(Math.round(v));
+  }
+  function dur(s) {
+    s = Math.max(0, Math.round(s));
+    if (s < 60) return s + " s";
+    if (s < 3600) return Math.floor(s / 60) + " min" + (s < 600 && s % 60 ? " " + (s % 60) + " s" : "");
+    if (s < 86400) return Math.floor(s / 3600) + " h " + Math.floor((s % 3600) / 60) + " min";
+    return Math.floor(s / 86400) + " d " + Math.floor((s % 86400) / 3600) + " h";
+  }
+  const pct = (a, b) => (b > 0 ? Math.round((100 * a) / b) + "%" : "–");
+  const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+  // ---- state -------------------------------------------------------------------------------------------------------
+  const S = {
+    key: localStorage.getItem(KEY_STORE) || "",
+    needsKey: false,       // /health says the server has a key
+    waitingKey: false,     // polling paused until the user gives one
+    up: null,              // true, false (unreachable), null (not yet known)
+    props: null, propsAt: 0,
+    slots: [], metrics: null,
+    totals: null,          // { since, g, p, m, lastP }: written and read tokens and reading ms so far (llmtop's rule)
+    samples: [],           // { t (ms, this clock), g, p, run } over WINDOW_S
+    lastPoll: 0,
+    finished: new Map(),   // id -> request line of /metrics, kept beyond its 12 newest
+    firstMetrics: true,
+    doneBySlot: new Map(), // slot -> { at (ms), line }
+    skew: 0,               // server clock - this clock, seconds (from /api/agents "now")
+    agents: [], agentsAt: 0, agentsErr: "",
+    open: null,            // key of the agent whose detail is open
+    hidden: document.visibilityState === "hidden",
+  };
+  const serverNow = () => Date.now() / 1000 + S.skew;
+
+  // ---- fetching ----------------------------------------------------------------------------------------------------
+  class HttpError extends Error { constructor(status) { super("HTTP " + status); this.status = status; } }
+  async function get(path, timeoutMs) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs || 4000);
+    try {
+      const headers = {};
+      if (S.key) headers["Authorization"] = "Bearer " + S.key;
+      const r = await fetch(path, { headers, cache: "no-store", signal: ac.signal });
+      if (!r.ok) throw new HttpError(r.status);
+      return await r.json();
+    } finally { clearTimeout(timer); }
+  }
+
+  // ---- the API key -------------------------------------------------------------------------------------------------
+  function askKey(wrong) {
+    S.waitingKey = true;
+    setStatus("key", "API key needed");
+    const dlg = $("keydlg");
+    $("keyerr").textContent = wrong ? "The server refused this key." : "";
+    $("keyin").value = S.key;
+    if (!dlg.open) { try { dlg.showModal(); } catch (e) { dlg.setAttribute("open", ""); } }
+    $("keyin").focus();
+  }
+  $("keyform").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    S.key = $("keyin").value.trim();
+    if (S.key) localStorage.setItem(KEY_STORE, S.key); else localStorage.removeItem(KEY_STORE);
+    $("keydlg").close();
+    S.waitingKey = false;
+    S.props = null;
+    kick();
+  });
+  $("keyforget").addEventListener("click", () => {
+    S.key = ""; localStorage.removeItem(KEY_STORE); $("keyin").value = ""; $("keyin").focus();
+  });
+  $("h-key").addEventListener("click", () => askKey(false));
+  function onAuthFail() { askKey(!!S.key); }
+
+  // ---- the server poll: /metrics, then /slots (llmtop's order: see the totals below) -----------------------------
+  async function pollServer() {
+    let met = null, slots = null;
+    try {
+      met = await get("/metrics");
+      slots = await get("/slots");
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 401) { onAuthFail(); return false; }
+      S.up = false; S.totals = null; S.lastPoll = 0;
+      pushSample(null, null, null);
+      return true;
+    }
+    S.up = true;
+    const t = performance.now();
+    const dt = S.lastPoll ? (t - S.lastPoll) / 1000 : 0;
+    S.lastPoll = t;
+    S.slots = Array.isArray(slots) ? slots : [];
+    S.metrics = met;
+    // The speeds from the totals plus the tokens of the running requests. The totals are read before /slots and the
+    // sums never go down, so a request that ends between the two reads is counted once.
+    // Reading is over its own time: the tokens read since the last poll over the reading ms they took (totals.prompt_ms
+    // plus every slot's read_ms, which moves with prefill_done). Over the time between polls, a prompt read in whole
+    // chunks of 8,192 tokens (about 1.4 s each) showed 0 at one poll and 8,000+ at the next. While a chunk is under
+    // way neither moves: the last speed holds. A server without read_ms gets the old rule.
+    let g = null, p = null;
+    const tot = met && met.totals;
+    if (tot) {
+      let cg = num(tot.written), cp = num(tot.prompt) - num(tot.reused), cm = num(tot.prompt_ms);
+      // A server with read_ms writes it on every row, null on an idle one.
+      const timed = S.slots.some((s) => s && typeof s === "object" && "read_ms" in s);
+      let reading = false;
+      for (const s of S.slots) if (s.is_processing) {
+        cg += num(s.generated);
+        cp += Math.max(0, num(s.prefill_done) - num(s.reused));
+        cm += num(s.read_ms);
+        if (s.state === "prefill" && num(s.read_ms) > 0) reading = true;
+      }
+      if (S.totals && S.totals.since === tot.since && dt > 0) {
+        const dp = Math.max(0, cp - S.totals.p), dm = Math.max(0, cm - S.totals.m);
+        g = Math.max(0, cg - S.totals.g) / dt;
+        if (!timed) p = dp / dt;
+        else if (dm > 0) p = dp * 1000 / dm;
+        else p = reading ? S.totals.lastP : 0;
+        S.totals.lastP = p;
+        S.totals.g = Math.max(S.totals.g, cg); S.totals.p = Math.max(S.totals.p, cp); S.totals.m = Math.max(S.totals.m, cm);
+      } else {
+        S.totals = { since: tot.since, g: cg, p: cp, m: cm, lastP: 0 };   // first read, or the server restarted
+      }
+    }
+    const run = S.slots.filter((s) => s.is_processing).length;
+    if (g != null) pushSample(g, p, run);
+    takeFinished(met);
+    return true;
+  }
+
+  function pushSample(g, p, run) {
+    const now = Date.now();
+    S.samples.push({ t: now, g, p, run });
+    while (S.samples.length && S.samples[0].t < now - (WINDOW_S + 5) * 1000) S.samples.shift();
+  }
+
+  function takeFinished(met) {
+    const list = (met && Array.isArray(met.requests)) ? met.requests : [];
+    const now = Date.now();
+    for (const q of list) {
+      if (!q || !q.id || S.finished.has(q.id)) continue;
+      q._seen = now;
+      q._fresh = !S.firstMetrics;
+      S.finished.set(q.id, q);
+      if (!S.firstMetrics && q.slot != null) S.doneBySlot.set(q.slot, { at: now, line: q });
+    }
+    S.firstMetrics = false;
+    if (S.finished.size > 60) {
+      const keep = [...S.finished.values()].sort((a, b) => (b.time + b.duration_s) - (a.time + a.duration_s)).slice(0, 50);
+      S.finished = new Map(keep.map((q) => [q.id, q]));
+    }
+    for (const [slot, d] of S.doneBySlot) if (now - d.at > DONE_SHOW_MS) S.doneBySlot.delete(slot);
+  }
+
+  async function pollProps() {
+    try {
+      S.props = await get("/props");
+      S.propsAt = Date.now();
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 401) onAuthFail();
+    }
+  }
+
+  async function pollHealth() {
+    try {
+      const h = await get("/health", 3000);
+      S.needsKey = !!h.api_key;
+    } catch (e) { /* unreachable: the server poll says so */ }
+  }
+
+  // ---- agents: GET /api/agents (the monitor's requests grouped into conversations by the server) -----------------
+  async function pollAgents() {
+    S.agentsAt = Date.now();
+    try {
+      const a = await get("/api/agents?window=" + AGENT_WINDOW_S);
+      if (typeof a.now === "number") S.skew = a.now - Date.now() / 1000;
+      S.agents = Array.isArray(a.agents) ? a.agents : [];
+      S.agentsErr = "";
+    } catch (e) {
+      if (e instanceof HttpError && e.status === 401) { onAuthFail(); return; }
+      S.agentsErr = e instanceof HttpError && e.status === 404 ? "this server has no /api/agents" : "agents: " + e.message;
+    }
+  }
+
+  async function pollDetail() {
+    const key = S.open;
+    if (!key) return;
+    let d = null;
+    try { d = await get("/api/agents/detail?key=" + encodeURIComponent(key)); }
+    catch (e) {
+      if (e instanceof HttpError && e.status === 401) { onAuthFail(); return; }
+      if (e instanceof HttpError && e.status === 404) d = { key, lines: [{ kind: "info", s: "This agent is no longer in the monitor." }] };
+      else return;
+    }
+    if (S.open === key && d) renderDetail(d);
+  }
+
+  // ---- the loop ----------------------------------------------------------------------------------------------------
+  let timer = 0, running = false, again = false;
+  function kick() { clearTimeout(timer); timer = setTimeout(loop, 0); }
+  async function loop() {
+    if (running) { again = true; return; }
+    running = true;
+    const t0 = performance.now();
+    try {
+      if (!S.waitingKey) {
+        const ok = await pollServer();
+        if (ok && S.up && !S.waitingKey) {
+          if (!S.props || Date.now() - S.propsAt > 30000) { await pollHealth(); await pollProps(); }
+          // with a detail open the detail is read every tick and the list less often
+          const every = S.hidden ? AGENTS_HIDDEN_MS : S.open ? AGENTS_MS * 2 : AGENTS_MS;
+          if (Date.now() - S.agentsAt >= every - 50) await pollAgents();
+          if (S.open && !S.hidden) await pollDetail();
+        }
+        if (!S.up) { S.props = null; }
+      }
+      render();
+    } catch (e) {
+      console.error(e);
+    } finally {
+      running = false;
+    }
+    const period = S.hidden ? TICK_HIDDEN_MS : TICK_MS;
+    clearTimeout(timer);
+    timer = setTimeout(loop, again ? 0 : Math.max(100, period - (performance.now() - t0)));
+    again = false;
+  }
+  document.addEventListener("visibilitychange", () => {
+    S.hidden = document.visibilityState === "hidden";
+    if (!S.hidden) kick();
+  });
+
+  const lastHtml = new Map();
+  function setHtml(el, html) {
+    if (lastHtml.get(el) === html) return false;
+    lastHtml.set(el, html);
+    el.innerHTML = html;
+    return true;
+  }
+
+  // ---- rendering: header and figures ------------------------------------------------------------------------------
+  function setStatus(s, text) {
+    const el = $("h-status");
+    el.dataset.s = s;
+    $("h-status-t").textContent = text;
+  }
+
+  function render() {
+    const p = S.props;
+    const busy = S.slots.filter((s) => s.is_processing).length;
+    const total = p ? num(p.total_slots) : S.slots.length;
+    if (S.waitingKey) setStatus("key", "API key needed");
+    else if (S.up === false) setStatus("down", "unreachable");
+    else if (S.up) setStatus(busy ? "busy" : "ready", busy ? "busy" : "ready");
+    const banner = $("banner");
+    if (S.up === false) {
+      banner.textContent = "The server at " + location.host + " does not answer. The page keeps trying.";
+      banner.classList.add("on");
+    } else banner.classList.remove("on");
+
+    $("h-key").hidden = !(S.needsKey || S.waitingKey);
+    if (p) {
+      $("h-model").textContent = (p.model_alias || "") + " · " + location.host;
+      const ctx = p.default_generation_settings && p.default_generation_settings.n_ctx;
+      $("h-ctx").textContent = ctx ? int(ctx) : "–";
+      $("h-slots").textContent = int(total);
+      $("h-build").textContent = p.build_info || "";
+      document.title = "Nibbler · " + (busy ? busy + " running" : "ready");
+    }
+    const since = S.metrics && S.metrics.totals && S.metrics.totals.since;
+    $("h-up").textContent = since && S.up ? dur(serverNow() - since) : "–";
+
+    // figures
+    const last = S.samples.length ? S.samples[S.samples.length - 1] : null;
+    const live = S.up && last && last.g != null;
+    $("k-write").textContent = live ? speed(last.g) : "–";
+    $("k-read").textContent = live ? speed(last.p) : "–";
+    const peak = (k) => { let m = 0; for (const s of S.samples) if (s[k] != null && s[k] > m) m = s[k]; return m; };
+    $("k-write-s").textContent = S.samples.length ? "peak " + speed(peak("g")) + " in 5 min" : "";
+    $("k-read-s").textContent = S.samples.length ? "peak " + speed(peak("p")) + " in 5 min" : "";
+    $("k-run").textContent = S.up ? int(busy) : "–";
+    $("k-run-of").textContent = total ? "of " + int(total) : "";
+    const queued = S.metrics && S.metrics.engine ? num(S.metrics.engine.queued) : 0;
+    const tot = S.metrics && S.metrics.totals;
+    $("k-run-s").textContent = (queued ? int(queued) + " waiting · " : "") + (tot ? int(tot.requests) + " done since start" : "");
+    const working = S.agents.filter((a) => a.active).length;
+    $("k-agents").textContent = int(working);
+    $("k-agents-s").textContent = S.agents.length ? int(S.agents.length) + " in the last 3 hours" : "none in the last 3 hours";
+
+    for (const c of charts) c.render();
+    if (chartsAsTable) renderChartTable();
+    renderSlots(total);
+    renderFinished();
+    renderAgents();
+  }
+
+  // ---- charts (SVG by hand): one measure per chart, one scale each -------------------------------------------------
+  const svgNS = "http://www.w3.org/2000/svg";
+  function niceStep(max, ticks) {
+    const raw = max / ticks, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    for (const m of [1, 2, 2.5, 5, 10]) if (m * mag >= raw) return m * mag;
+    return 10 * mag;
+  }
+  function tickText(v, step) {
+    if (v >= 1e4) return compact(v);
+    if (v === 0) return "0";
+    let digits = 0;
+    while (digits < 3 && Math.abs(step * Math.pow(10, digits) - Math.round(step * Math.pow(10, digits))) > 1e-6) digits++;
+    return new Intl.NumberFormat(undefined, { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(v);
+  }
+  function makeChart(id, title, key, color, opts) {
+    const el = $(id);
+    el.innerHTML = '<div class="sect"><h2>' + esc(title) + '</h2><span class="right now"></span></div>' +
+      '<div class="plot" tabindex="0"><svg aria-hidden="true"></svg><div class="tip"></div></div>';
+    const plot = el.querySelector(".plot"), svg = el.querySelector("svg"), tip = el.querySelector(".tip");
+    const nowEl = el.querySelector(".now");
+    plot.setAttribute("role", "img");
+    let hover = null;   // index into the shown points, or null
+    let geom = null;
+    function points() {
+      const t0 = Date.now() - WINDOW_S * 1000;
+      return S.samples.filter((s) => s.t >= t0);
+    }
+    function render() {
+      const W = plot.clientWidth, H = plot.clientHeight;
+      if (!W || !H) return;
+      const pad = { l: 46, r: 14, t: 10, b: 24 };
+      const pts = points();
+      const now = Date.now(), t0 = now - WINDOW_S * 1000;
+      let max = 0;
+      for (const s of pts) if (s[key] != null && s[key] > max) max = s[key];
+      max = Math.max(max, opts.floor(), 1e-9);
+      const ticks = opts.integer ? Math.min(4, Math.max(1, Math.ceil(max))) : 4;
+      let step = niceStep(max, ticks);
+      if (opts.integer) step = Math.max(1, Math.ceil(step));
+      const yMax = Math.ceil(max / step - 1e-9) * step;
+      const x = (t) => pad.l + ((t - t0) / (WINDOW_S * 1000)) * (W - pad.l - pad.r);
+      const y = (v) => pad.t + (1 - v / yMax) * (H - pad.t - pad.b);
+      geom = { x, y, pts };
+      let g = "";
+      for (let v = 0; v <= yMax + 1e-9; v += step) {
+        const yy = Math.round(y(v)) + 0.5;
+        g += '<line x1="' + pad.l + '" x2="' + (W - pad.r) + '" y1="' + yy + '" y2="' + yy + '" stroke="var(' +
+          (v === 0 ? "--axis" : "--grid") + ')" stroke-width="1"/>';
+        g += '<text x="' + (pad.l - 8) + '" y="' + (yy + 4) + '" text-anchor="end" font-size="11" fill="var(--ink-2)" ' +
+          'style="font-variant-numeric:tabular-nums">' + esc(tickText(v, step)) + '</text>';
+      }
+      for (let m = 0; m <= WINDOW_S / 60; m++) {
+        const xx = x(t0 + m * 60000);
+        const label = m === WINDOW_S / 60 ? "now" : "−" + (WINDOW_S / 60 - m) + " min";
+        // Centred on the tick, even at the ends: a start-anchored first label ran into the second on the narrow chart.
+        g += '<text x="' + xx + '" y="' + (H - 6) + '" text-anchor="middle" font-size="11" fill="var(--ink-2)">' + label + '</text>';
+      }
+      // the line, broken where the server did not answer
+      let line = "", area = "", seg = [];
+      const flush = () => {
+        if (!seg.length) return;
+        let d = "";
+        seg.forEach((s, i) => {
+          const xx = x(s.t).toFixed(1), yy = y(s[key]).toFixed(1);
+          if (i === 0) d += "M" + xx + "," + yy;
+          else if (opts.step) d += "H" + xx + "V" + yy;
+          else d += "L" + xx + "," + yy;
+        });
+        line += d;
+        area += d + "V" + y(0).toFixed(1) + "H" + x(seg[0].t).toFixed(1) + "Z";
+        seg = [];
+      };
+      for (const s of pts) { if (s[key] == null) flush(); else seg.push(s); }
+      flush();
+      g += '<path d="' + area + '" fill="var(' + color + ')" fill-opacity="0.10" stroke="none"/>';
+      g += '<path d="' + line + '" fill="none" stroke="var(' + color + ')" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>';
+      const lastP = pts.length ? pts[pts.length - 1] : null;
+      if (lastP && lastP[key] != null)
+        g += '<circle cx="' + x(lastP.t).toFixed(1) + '" cy="' + y(lastP[key]).toFixed(1) + '" r="4" fill="var(' + color +
+          ')" stroke="var(--surface)" stroke-width="2"/>';
+      if (!pts.some((s) => s[key] != null))
+        g += '<text x="' + ((W + pad.l) / 2) + '" y="' + (H / 2) + '" text-anchor="middle" font-size="12" fill="var(--ink-3)">no data yet</text>';
+      if (hover != null && pts[hover] && pts[hover][key] != null) {
+        const s = pts[hover], xx = x(s.t).toFixed(1);
+        g += '<line x1="' + xx + '" x2="' + xx + '" y1="' + pad.t + '" y2="' + (H - pad.b) + '" stroke="var(--ink-3)" stroke-width="1"/>';
+        g += '<circle cx="' + xx + '" cy="' + y(s[key]).toFixed(1) + '" r="5" fill="var(' + color + ')" stroke="var(--surface)" stroke-width="2"/>';
+      }
+      svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+      svg.innerHTML = g;
+      const cur = lastP && lastP[key] != null ? lastP[key] : null;
+      nowEl.innerHTML = cur == null ? "" : "<b>" + esc(opts.fmt(cur)) + "</b> " + esc(opts.unit);
+      plot.setAttribute("aria-label", title + ", last 5 minutes" + (cur == null ? "" : ", now " + opts.fmt(cur) + " " + opts.unit));
+      showTip();
+    }
+    function showTip() {
+      const pts = geom ? geom.pts : [];
+      const s = hover != null ? pts[hover] : null;
+      if (!s || s[key] == null) { tip.style.display = "none"; return; }
+      tip.innerHTML = '<div class="v"><i style="background:var(' + color + ')"></i>' + esc(opts.fmt(s[key])) + " " + esc(opts.unit) +
+        '</div><div class="t">' + esc(dur((Date.now() - s.t) / 1000)) + " ago · " + esc(new Date(s.t).toLocaleTimeString()) + "</div>";
+      tip.style.display = "block";
+      const px = geom.x(s.t), W = plot.clientWidth, tw = tip.offsetWidth;
+      tip.style.left = Math.min(Math.max(0, px + 12 + tw > W ? px - tw - 12 : px + 12), Math.max(0, W - tw)) + "px";
+      tip.style.top = "4px";
+    }
+    function nearest(clientX) {
+      if (!geom || !geom.pts.length) return null;
+      const r = plot.getBoundingClientRect(), px = clientX - r.left;
+      let best = null, bd = Infinity;
+      geom.pts.forEach((s, i) => { if (s[key] == null) return; const d = Math.abs(geom.x(s.t) - px); if (d < bd) { bd = d; best = i; } });
+      return best;
+    }
+    plot.addEventListener("pointermove", (e) => { hover = nearest(e.clientX); render(); });
+    plot.addEventListener("pointerleave", () => { hover = null; render(); });
+    plot.addEventListener("blur", () => { hover = null; render(); });
+    plot.addEventListener("keydown", (e) => {
+      if (!geom || !geom.pts.length) return;
+      const n = geom.pts.length;
+      if (e.key === "ArrowLeft") hover = hover == null ? n - 1 : Math.max(0, hover - 1);
+      else if (e.key === "ArrowRight") hover = hover == null ? n - 1 : Math.min(n - 1, hover + 1);
+      else if (e.key === "Escape") hover = null;
+      else return;
+      e.preventDefault(); render();
+    });
+    if (window.ResizeObserver) new ResizeObserver(() => render()).observe(plot);
+    return { render };
+  }
+  const totalSlots = () => (S.props ? num(S.props.total_slots) : S.slots.length) || 1;
+  const charts = [
+    makeChart("c-write", "Writing", "g", "--write", { unit: "tok/s", fmt: speed, floor: () => 10 }),
+    makeChart("c-read", "Reading", "p", "--read", { unit: "tok/s", fmt: speed, floor: () => 100 }),
+    makeChart("c-run", "Requests running", "run", "--run", { unit: "running", fmt: int, floor: totalSlots, integer: true, step: true }),
+  ];
+
+  // The charts as a table: 15-second steps, newest first.
+  let chartsAsTable = false;
+  $("charts-toggle").addEventListener("click", () => {
+    chartsAsTable = !chartsAsTable;
+    $("charts-wrap").classList.toggle("as-table", chartsAsTable);
+    $("charts-toggle").textContent = chartsAsTable ? "charts" : "table";
+    $("charts-toggle").setAttribute("aria-pressed", String(chartsAsTable));
+    if (chartsAsTable) renderChartTable(); else for (const c of charts) c.render();
+  });
+  function renderChartTable() {
+    const now = Date.now(), rows = [];
+    for (let b = 0; b < WINDOW_S / 15; b++) {
+      const hi = now - b * 15000, lo = hi - 15000;
+      const in_ = S.samples.filter((s) => s.t > lo && s.t <= hi && s.g != null);
+      if (!in_.length) { rows.push("<tr><td class=l>" + (b * 15) + "–" + (b * 15 + 15) + " s ago</td><td class=dim colspan=3>no data</td></tr>"); continue; }
+      const avg = (k) => in_.reduce((a, s) => a + s[k], 0) / in_.length;
+      const mx = in_.reduce((a, s) => Math.max(a, s.run), 0);
+      rows.push("<tr><td class=l>" + (b * 15) + "–" + (b * 15 + 15) + " s ago</td><td>" + speed(avg("g")) + "</td><td>" +
+        speed(avg("p")) + "</td><td>" + int(mx) + "</td></tr>");
+    }
+    $("charts-table").innerHTML = '<div class="tbl-wrap"><table><thead><tr><th class=l>when</th><th>writing tok/s (mean)</th>' +
+      "<th>reading tok/s (mean)</th><th>requests running (most)</th></tr></thead><tbody>" + rows.join("") + "</tbody></table></div>";
+  }
+
+  // ---- slots -------------------------------------------------------------------------------------------------------
+  function renderSlots(total) {
+    const el = $("slots");
+    if (!S.slots.length) {
+      setHtml(el, '<div class="empty">' + (S.up === false ? "the server does not answer" : "waiting for the server…") + "</div>");
+      $("slots-note").textContent = "";
+      return;
+    }
+    const busy = S.slots.filter((s) => s.is_processing).length;
+    $("slots-note").textContent = busy ? busy + " of " + total + " busy" : "all idle";
+    const now = serverNow();
+    setHtml(el, S.slots.map((s) => {
+      const id = s.id;
+      const head = (st, color, label) => '<div class="h"><span class="n">slot ' + esc(id) + "</span>" +
+        (s.api && s.is_processing ? '<span title="' + esc(s.path || "") + '">' + esc(s.api) + "</span>" : "") +
+        '<span class="st"><span class="dot" style="background:var(' + color + ')"></span>' + label + "</span></div>";
+      if (!s.is_processing) {
+        const d = S.doneBySlot.get(id);
+        let body = '<div class="line" style="margin-top:10px">idle</div>';
+        if (d) {
+          const q = d.line;
+          body = '<div class="done"><span class="ok">✓</span>done <b>' + int(q.output_tokens) + "</b> tok" +
+            (q.decode_tok_s ? " · <b>" + speed(q.decode_tok_s) + "</b> t/s" : "") + "</div>" +
+            '<div class="line">' + esc(q.finish || "") + " · " + int(q.prompt_tokens) + " prompt · " + dur(q.duration_s) + "</div>";
+        }
+        return '<div class="slot idle">' + head("idle", "--ink-3", "idle") + body + "</div>";
+      }
+      const nP = num(s.prompt_tokens), done = num(s.prefill_done), reused = num(s.reused), nCtx = num(s.n_ctx);
+      const ctxLine = '<div class="meter thin" title="context used"><span style="width:' + Math.min(100, (100 * num(s.ctx_used)) / (nCtx || 1)).toFixed(1) +
+        '%;background:var(--ink-3)"></span></div><div class="line"><span>context <b>' + int(s.ctx_used) + "</b> (" + pct(num(s.ctx_used), nCtx) +
+        ")</span>" + (s.started ? "<span>" + dur(now - s.started) + "</span>" : "") + "</div>";
+      if (s.state === "prefill" || (num(s.generated) === 0 && done < nP)) {
+        const frac = nP > 0 ? done / nP : 0, cachedW = nP > 0 ? (100 * Math.min(reused, done)) / nP : 0;
+        const readW = Math.max(0, frac * 100 - cachedW);
+        return '<div class="slot">' + head("prefill", "--read", "reading") +
+          '<div class="big">' + Math.floor(frac * 100) + "%<small>of " + int(nP) + " prompt tokens</small></div>" +
+          '<div class="meter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + Math.floor(frac * 100) + '">' +
+          (cachedW > 0 ? '<span style="width:' + cachedW.toFixed(1) + '%;background:var(--read);opacity:0.45" title="cached"></span>' : "") +
+          '<span style="width:' + readW.toFixed(1) + '%;background:var(--read)"></span></div>' +
+          '<div class="line"><span><b>' + int(Math.max(0, done - reused)) + "</b> read</span>" +
+          (reused ? "<span><b>" + int(reused) + "</b> cached</span>" : "") + "</div>" + ctxLine + "</div>";
+      }
+      const gen = num(s.generated), maxT = num(s.max_tokens);
+      const acc = num(s.drafts_offered) > 0 ? pct(num(s.drafts_accepted), num(s.drafts_offered)) : null;
+      return '<div class="slot">' + head("decoding", "--write", "writing") +
+        '<div class="big">' + speed(num(s.tok_s)) + "<small>t/s</small></div>" +
+        '<div class="meter" title="tokens written of the cap"><span style="width:' + (maxT > 0 ? Math.min(100, (100 * gen) / maxT) : 0).toFixed(1) +
+        '%;background:var(--write)"></span></div>' +
+        '<div class="line"><span><b>' + int(gen) + "</b>" + (maxT > 0 ? " of " + compact(maxT) : "") + " written</span>" +
+        (acc ? "<span>drafts <b>" + acc + "</b></span>" : "") +
+        (s.ttft_s != null ? "<span>first token " + nf1.format(num(s.ttft_s)) + " s</span>" : "") + "</div>" + ctxLine + "</div>";
+    }).join(""));
+  }
+
+  // ---- finished requests -------------------------------------------------------------------------------------------
+  function renderFinished() {
+    const rows = [...S.finished.values()].sort((a, b) => (b.time + b.duration_s) - (a.time + a.duration_s)).slice(0, 25);
+    $("fin-note").textContent = rows.length ? "newest first" : "";
+    if (!rows.length) { setHtml($("fin"), '<div class="empty">no requests yet</div>'); return; }
+    const now = Date.now();
+    setHtml($("fin"), "<table><thead><tr><th class=l>ended</th><th>slot</th><th>prompt</th><th>cached</th><th>written</th>" +
+      "<th>read t/s</th><th>write t/s</th><th>first token</th><th>drafts</th><th>took</th><th class=l>finish</th></tr></thead><tbody>" +
+      rows.map((q) => {
+        const read = num(q.prompt_tokens) - num(q.reused);
+        const readTps = q.prompt_ms > 0 && read > 0 ? read / (q.prompt_ms / 1000) : null;
+        const fresh = q._fresh && now - q._seen < 3000;
+        const fin = String(q.finish || "");
+        return "<tr" + (fresh ? ' class="fresh"' : "") + "><td class=l>" + esc(clock(num(q.time) + num(q.duration_s))) + "</td><td>" +
+          (q.slot == null ? "–" : esc(q.slot)) + "</td><td>" + int(q.prompt_tokens) + "</td><td" + (q.reused ? "" : " class=dim") + ">" +
+          int(q.reused) + "</td><td>" + int(q.output_tokens) + "</td><td" + (readTps == null ? " class=dim" : "") + ">" + speed(readTps) +
+          "</td><td>" + speed(q.decode_tok_s || null) + "</td><td>" + (q.ttft_s != null ? nf1.format(q.ttft_s) + " s" : "–") + "</td><td" +
+          (num(q.drafts_offered) ? "" : " class=dim") + ">" + (num(q.drafts_offered) ? pct(num(q.drafts_accepted), num(q.drafts_offered)) : "–") +
+          "</td><td>" + nf1.format(num(q.duration_s)) + " s</td><td class=l><span class=\"fin " + esc(fin.replace(/[^a-z_]/g, "")) +
+          '"><i></i>' + esc(fin) + "</span></td></tr>";
+      }).join("") + "</tbody></table>");
+  }
+
+  // ---- agents ------------------------------------------------------------------------------------------------------
+  // A tool call has one colour: solid while the model writes it, a ring while the client runs it (out of the
+  // server's hands, like a finished agent's grey ring).
+  const STATES = {
+    waiting: { color: "--ink-3", label: "waiting" },
+    reading: { color: "--read", label: "reading" },
+    thinking: { color: "--think", label: "thinking" },
+    writing: { color: "--write", label: "writing" },
+    calling: { color: "--tool", label: "calling" },
+    tool: { color: "--tool", label: "running tool", ring: true },
+    done: { color: "--ink-3", label: "done", ring: true },
+    error: { color: "--critical", label: "error" },
+  };
+  function stateHtml(a) {
+    const st = STATES[a.state] || { color: "--ink-3", label: String(a.state || "?") };
+    const hollow = st.ring ? ";background:transparent;box-shadow:inset 0 0 0 2px var(" + st.color + ")" : "";
+    return '<span class="state' + (a.active && a.state !== "done" ? " active" : "") + (a.state === "error" ? " error" : "") +
+      '"><span class="dot" style="background:var(' +
+      st.color + ")" + hollow + '"></span>' + esc(st.label) + "</span>";
+  }
+  function agentMeta(a) {
+    const bits = [];
+    bits.push('<span class="chip' + (a.kind === "main" ? " main" : "") + '">' + esc(a.kind || "agent") + "</span>");
+    bits.push("<span>" + int(a.requests) + (num(a.requests) === 1 ? " request" : " requests") + "</span>");
+    bits.push("<span>" + int(a.tools) + (num(a.tools) === 1 ? " tool call" : " tool calls") + "</span>");
+    if (num(a.ctx_tokens)) bits.push("<span>context " + compact(a.ctx_tokens) + "</span>");
+    if (a.slot != null) bits.push("<span>slot " + esc(a.slot) + "</span>");
+    return bits.join("");
+  }
+  // The server's order: working agents first by when they began (rows do not swap while several stream), then the rest.
+  const sortedAgents = () => S.agents;
+  function renderAgents() {
+    const el = $("agents");
+    const list = sortedAgents();
+    const working = list.filter((a) => a.active).length;
+    $("agents-note").textContent = (S.agentsErr ? S.agentsErr + " · " : "") +
+      (list.length ? working + " working · " + list.length + " in 3 h" : "");
+    if (!list.length) {
+      setHtml(el, '<div class="empty">' + (S.up === false ? "the server does not answer" : "no agents in the last 3 hours") + "</div>");
+      return;
+    }
+    const now = serverNow();
+    const focused = document.activeElement && document.activeElement.dataset ? document.activeElement.dataset.key : null;
+    const changed = setHtml(el, list.slice(0, 60).map((a) => {
+      const ago = a.active && a.state !== "done" && a.state !== "tool" ? "now" : dur(now - num(a.last_at)) + " ago";
+      return '<div class="agent' + (a.key === S.open ? " sel" : "") + (!a.active ? " old" : "") + (a.state === "error" ? " err" : "") + '" role="button" tabindex="0" data-key="' +
+        esc(a.key) + '">' + stateHtml(a) + '<span class="title" title="' + esc(a.title) + '">' + esc(a.title || "(no task)") + "</span>" +
+        '<span class="ago">' + esc(ago) + "</span>" + '<div class="meta">' + agentMeta(a) + "</div></div>";
+    }).join(""));
+    if (wantOpen && list.some((a) => a.key === wantOpen)) { const k = wantOpen; wantOpen = null; openAgent(k); return; }
+    if (changed && focused) { const f = el.querySelector('[data-key="' + CSS.escape(focused) + '"]'); if (f) f.focus(); }
+    if (S.open) renderPanelHead();
+  }
+  $("agents").addEventListener("click", (e) => {
+    const row = e.target.closest(".agent");
+    if (row) openAgent(row.dataset.key);
+  });
+  $("agents").addEventListener("keydown", (e) => {
+    const row = e.target.closest(".agent");
+    if (!row) return;
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openAgent(row.dataset.key); }
+    else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const sib = e.key === "ArrowDown" ? row.nextElementSibling : row.previousElementSibling;
+      if (sib) sib.focus();
+    }
+  });
+
+  // ---- the agent's detail panel ------------------------------------------------------------------------------------
+  const body = $("p-body");
+  // an agent named in the URL (#agent=KEY) opens once the list has it: a reload keeps the panel
+  let wantOpen = /^#agent=(.+)$/.test(location.hash) ? decodeURIComponent(location.hash.slice(7)) : null;
+  let stick = true;   // follow the end while the user has not scrolled up
+  let blocks = [];    // [{ kind, s, el, textEl }]
+  function openAgent(key) {
+    if (S.open !== key) { body.textContent = ""; blocks = []; stick = true; }
+    S.open = key;
+    history.replaceState(null, "", "#agent=" + encodeURIComponent(key));
+    $("panel").classList.add("open"); $("panel").setAttribute("aria-hidden", "false");
+    $("scrim").classList.add("on");
+    renderPanelHead();
+    renderAgents();
+    pollDetail();
+    $("p-close").focus();
+  }
+  function closeAgent() {
+    const key = S.open;
+    S.open = null; blocks = []; body.textContent = "";
+    history.replaceState(null, "", location.pathname + location.search);
+    $("panel").classList.remove("open"); $("panel").setAttribute("aria-hidden", "true");
+    $("scrim").classList.remove("on");
+    renderAgents();
+    const row = key && $("agents").querySelector('[data-key="' + CSS.escape(key) + '"]');
+    if (row) row.focus();
+  }
+  $("p-close").addEventListener("click", closeAgent);
+  $("scrim").addEventListener("click", closeAgent);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.open && !$("keydlg").open) closeAgent(); });
+  function renderPanelHead() {
+    const a = S.agents.find((x) => x.key === S.open);
+    if (!a) return;
+    $("p-state").innerHTML = stateHtml(a);
+    $("p-kind").textContent = a.kind || "agent";
+    $("p-title").textContent = a.title || "(no task)";
+    const now = serverNow();
+    const meta = [int(a.requests) + (num(a.requests) === 1 ? " request" : " requests"),
+      int(a.tools) + (num(a.tools) === 1 ? " tool call" : " tool calls")];
+    if (num(a.ctx_tokens)) meta.push("context " + int(a.ctx_tokens) + " tokens");
+    if (a.slot != null) meta.push("slot " + a.slot);
+    if (a.started_at) meta.push("started " + clock(a.started_at));
+    if (a.last_at) meta.push("last " + (a.active && a.state !== "done" && a.state !== "tool" ? "now" : dur(now - a.last_at) + " ago"));
+    $("p-meta").textContent = meta.join(" · ");
+  }
+  body.addEventListener("scroll", () => {
+    stick = body.scrollTop + body.clientHeight >= body.scrollHeight - 24;
+    $("p-follow").classList.toggle("on", !stick);
+  });
+  $("p-follow").addEventListener("click", () => { stick = true; body.scrollTop = body.scrollHeight; $("p-follow").classList.remove("on"); });
+
+  // The server sends one line per line of text, with info lines as section heads ("task", "error", "thinking", ...).
+  // Consecutive lines of one kind make one block; a call line that starts with a tool name starts a new call; the
+  // lines after the "error" head are the error. Blocks are updated in place, so a folded thinking stays folded and
+  // the scroll position holds.
+  const HEADS = ["task", "latest instruction", "error", "thinking", "answer", "tool call", "tool calls"];
+  function toBlocks(lines) {
+    const out = [];
+    let section = "";
+    for (const l of lines || []) {
+      if (!l) continue;
+      let kind = ["text", "thinking", "answer", "call", "info"].includes(l.kind) ? l.kind : "info";
+      const s = String(l.s == null ? "" : l.s);
+      if (kind === "info" && HEADS.includes(s)) {
+        section = s;
+        if (s !== "thinking") out.push({ kind: "head", s });   // the thinking's fold says it
+        continue;
+      }
+      if (kind === "info" && section === "error") kind = "error";
+      const prev = out[out.length - 1];
+      const newCall = kind === "call" && /^[A-Za-z_][\w.:\-]*( {2}|$)/.test(s);
+      if (prev && prev.kind === kind && kind !== "info" && kind !== "head" && !newCall) prev.s += "\n" + s;
+      else out.push({ kind, s });
+    }
+    return out;
+  }
+  function makeBlock(b, isLast, active) {
+    let el, textEl;
+    if (b.kind === "thinking") {
+      el = document.createElement("details");
+      el.className = "blk thinking";
+      const sum = document.createElement("summary");
+      el.appendChild(sum);
+      textEl = document.createElement("div");
+      el.appendChild(textEl);
+      el.open = isLast && active;
+      sum.addEventListener("click", () => { el.dataset.user = "1"; });
+    } else if (b.kind === "call") {
+      el = document.createElement("div");
+      el.className = "blk call";
+      const fn = document.createElement("span");
+      fn.className = "fn";
+      el.appendChild(fn);
+      textEl = document.createElement("span");
+      el.appendChild(textEl);
+    } else {
+      el = document.createElement("div");
+      el.className = "blk " + b.kind;
+      textEl = el;
+    }
+    const blk = { kind: b.kind, s: null, el, textEl };
+    setBlock(blk, b.s);
+    return blk;
+  }
+  function setBlock(blk, s) {
+    if (blk.s === s) return;
+    blk.s = s;
+    if (blk.kind === "call") {
+      const m = /^(\S+) {0,2}([\s\S]*)$/.exec(s) || [s, s, ""];
+      blk.el.firstChild.textContent = m[1];
+      blk.textEl.textContent = m[2] ? "  " + m[2] : "";
+    } else blk.textEl.textContent = s;
+    if (blk.kind === "thinking") {
+      const words = s.trim() ? s.trim().split(/\s+/).length : 0;
+      blk.el.firstChild.textContent = "thinking · " + int(words) + " words";
+    }
+  }
+  function renderDetail(d) {
+    const want = toBlocks(d.lines);
+    const a = S.agents.find((x) => x.key === S.open);
+    const active = !!(a && a.active && a.state !== "done");
+    const wasStick = stick;
+    let i = 0;
+    for (; i < want.length && i < blocks.length; i++) {
+      if (blocks[i].kind !== want[i].kind) break;
+      setBlock(blocks[i], want[i].s);
+    }
+    for (let j = blocks.length - 1; j >= i; j--) blocks[j].el.remove();
+    blocks.length = i;
+    for (; i < want.length; i++) {
+      // an earlier thinking the user did not touch folds once something follows it
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.kind === "thinking" && prev.el.open && prev.el.dataset.user !== "1") prev.el.open = false;
+      const blk = makeBlock(want[i], i === want.length - 1, active);
+      body.appendChild(blk.el);
+      blocks.push(blk);
+    }
+    if (!want.length && !blocks.length) body.innerHTML = '<div class="empty">nothing to show yet</div>';
+    else { const e = body.querySelector(".empty"); if (e) e.remove(); }
+    if (wasStick) body.scrollTop = body.scrollHeight;
+  }
+
+  // ---- start -------------------------------------------------------------------------------------------------------
+  pollHealth().then(kick);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+# Held-out prompts for measuring a hot id ranking (nano_rows --rounds N --prompts tests\nano\hot_prompts_eval.txt): the
+# app's three new-code and four free prose tests (tools/appbench.py) and four more; none is in hot_prompts_build.txt.
+Write a header-only C++20 class template: a thread-safe LRU cache whose entries also expire after a TTL (std::chrono). Include doc comments, then a few GoogleTest tests.
+Write a C# 12 class: a thread-safe LRU cache whose entries also expire after a TTL (TimeProvider). Include XML doc comments, then a few xUnit tests.
+Write an ES2023 JavaScript module for Node 22: an LRU cache whose entries also expire after a TTL, with getOrLoad(key, loader) that runs the loader only once for concurrent calls. Include JSDoc comments, then a few node:test tests.
+Write a Python function that merges overlapping time intervals, with type hints, docstrings and pytest tests.
+Write a short story of about 800 words about a lighthouse keeper who finds a message in a bottle that is addressed to them. Literary style, no title.
+Write an essay of about 800 words on why cities should plant more trees. Use clear paragraphs and a short conclusion.
+Explain to a curious 14-year-old how a refrigerator keeps food cold. About 600 words, friendly tone, no bullet lists.
+Write a polite but firm letter to a landlord asking for a broken heating system to be repaired within a week. About 400 words.
+Explain how a compiler turns source code into machine code, for a beginner, in about 500 words.
+Write a short story about a violinist who loses her hearing and plays one last concert. About 600 words.

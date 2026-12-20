@@ -18,8 +18,7 @@ conversation cache, copy and MTP drafts, several requests at once, the dashboard
   GPU share). The Linux build compiles, but it has not been run on a DGX Spark.
 - No release and no installer yet. Build it from source.
 - The numbers above come from the Nibbler App's speed test on 2026-12-20 with every option that measured faster
-  (`tools/nano/start-nano.ps1 -Best`). Every run so far is listed in [src/nano/README.md](src/nano/README.md).
-- What is still planned, and what was tried and dropped: [src/nano/LEVERS.md](src/nano/LEVERS.md).
+  (`tools/nano/start-nano.ps1 -Best`).
 
 ## Running it
 

@@ -62,6 +62,10 @@ There is no permanent copy of the public tree on the build machine. The script w
 - `export.ps1` writes the tracked files of `master` with this machine's paths replaced and `tests\text\golden.bin`
   rebuilt. It fails if a private string is left; the private strings come from the machine at run time: the user
   name, git's email and its domain, LAN addresses.
+- What stays private is left out: the paths of `tools\release\not-public.txt` (.gitignore syntax: research notes
+  under docs/, the design records, the model descriptions in docs/spec/ and docs/nano/, the lab notes, the Nano
+  engine's measurement log and lever list, `AGENTS.md`, `BENCHMARKS.md`). The copy's `.gitignore` lists them, and
+  the export names every published link that pointed at one.
 - A fresh clone of the public repository, on the branch `development` (`-Branch`; made from `main` when it does not
   exist yet), takes that tree over (added, changed and deleted files). `main` changes only by the owner's pull
   request from `development`.

@@ -1,4 +1,5 @@
-# export.ps1 - writes a copy of the repository for a public release: the files git tracks at a commit, with this
+# export.ps1 - writes a copy of the repository for a public release: the files git tracks at a commit less those of
+# tools\release\not-public.txt (research notes, design records, agent instructions), with this
 # machine's paths replaced by placeholders and tests\text\golden.bin rebuilt from the cleaned texts, then checks every
 # file (text and binary) for private strings and fails if one is left. It publishes nothing; the private repository
 # is not changed. Plain ASCII source; runs in Windows PowerShell 5.1 and pwsh 7.
@@ -79,6 +80,47 @@ $rc = $LASTEXITCODE; Remove-Item -LiteralPath $tar -Force
 if ($rc -ne 0) { Say "Unpacking failed." Red; exit 1 }
 $sha = (& git -C $Repo rev-parse --short $Commit).Trim()
 Say "Exported $Commit ($sha) to $Out"
+
+# What stays private (tools\release\not-public.txt at the commit, .gitignore syntax): research notes, design records,
+# the agents' instructions. Removed from the copy, and listed in its .gitignore so that they do not come back.
+$listFile = Join-Path $Out 'tools\release\not-public.txt'
+$patterns = @()
+if (Test-Path -LiteralPath $listFile) {
+    $patterns = @(Get-Content -LiteralPath $listFile | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') })
+}
+# A pattern as a regex on the path from the root with / between folders: **/ any number of folders, * inside one.
+$rxs = @(foreach ($p in $patterns) {
+    $rx = [regex]::Escape($p.Trim('/')) -replace '\\\*\\\*/', '(?:.*/)?' -replace '\\\*', '[^/]*'
+    "^$rx(?:/|$)"
+})
+$dropped = New-Object System.Collections.Generic.List[string]
+foreach ($f in Get-ChildItem -LiteralPath $Out -Recurse -File) {
+    $rel = $f.FullName.Substring($Out.Length + 1).Replace('\', '/')
+    foreach ($rx in $rxs) { if ($rel -cmatch $rx) { $dropped.Add($rel); Remove-Item -LiteralPath $f.FullName -Force; break } }
+}
+Get-ChildItem -LiteralPath $Out -Recurse -Directory | Sort-Object { $_.FullName.Length } -Descending |
+    Where-Object { -not @(Get-ChildItem -LiteralPath $_.FullName -Force).Count } | Remove-Item -Force
+if ($patterns.Count) {
+    $gi = Join-Path $Out '.gitignore'
+    $block = "`n# Kept on the private server, not published (tools/release/not-public.txt)`n" + ($patterns -join "`n") + "`n"
+    [IO.File]::AppendAllText($gi, $block, (New-Object System.Text.UTF8Encoding($false)))
+    Say "  $($dropped.Count) files left out (tools\release\not-public.txt)"
+    # Links of the published Markdown that now lead nowhere: reported, not fatal (the text still reads).
+    $gone = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($d in $dropped) { [void]$gone.Add($d); $p = $d; while ($p.Contains('/')) { $p = $p.Substring(0, $p.LastIndexOf('/')); [void]$gone.Add($p) } }
+    foreach ($f in Get-ChildItem -LiteralPath $Out -Recurse -File -Filter '*.md') {
+        $rel = $f.FullName.Substring($Out.Length + 1).Replace('\', '/')
+        $dir = if ($rel.Contains('/')) { $rel.Substring(0, $rel.LastIndexOf('/')) } else { '' }
+        foreach ($m in [regex]::Matches([IO.File]::ReadAllText($f.FullName), '\]\(([^)#\s:]+)')) {
+            $parts = New-Object System.Collections.Generic.List[string]
+            foreach ($s in (($(if ($dir) { "$dir/" } else { '' }) + $m.Groups[1].Value) -split '/')) {
+                if ($s -eq '..') { if ($parts.Count) { $parts.RemoveAt($parts.Count - 1) } } elseif ($s -and $s -ne '.') { $parts.Add($s) }
+            }
+            $target = $parts -join '/'
+            if ($gone.Contains($target)) { Say "  link to a left-out file: ${rel}: $($m.Groups[1].Value)" Yellow }
+        }
+    }
+}
 
 # Replace the paths in the text files, in the forms they appear in (\, / and \\ in C strings and JSON); keep each
 # file's line endings and its BOM.

@@ -182,7 +182,7 @@ snapshot pool and the loader's buffers. In 0.4.6 and older each piece is one `cu
 3 GiB/s on a DGX Spark ([issue #7](https://github.com/HelgeMagnusKeck/Nibbler/issues/7): 6.5 s of a 9.9 s load)
 and at 0.75-2.9 GiB/s under WSL, one thread zeroing and pinning page by page. Since 0.4.7 the Linux version maps the
 memory, lets up to 16 threads fault its pages in, and pins it with one `cudaHostRegister`. Under WSL that pins
-20 GiB in 1.7-1.9 s instead of 7.0-10.0 s (A B B A, [lab/pin](../lab/pin/README.md)), and the GPU reads the memory
+20 GiB in 1.7-1.9 s instead of 7.0-10.0 s (A B B A, [lab/pin](../lab/pin/pin.cu)), and the GPU reads the memory
 as fast as before. Windows keeps `cudaHostAlloc`.
 
 The start log says how it went:

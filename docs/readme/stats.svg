@@ -1,35 +1,70 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="316" viewBox="0 0 1120 316" role="img" aria-label="Nibbler speeds: 1,249 tok/s rewriting a C++ file; 575 tok/s editing a file like an agent; 264 tok/s writing new code, one request; 572 tok/s 8 requests at once, in total; 8,382 tok/s prefill, reading a prompt; 411 tok/s mean speed of 15 writing tests">
-<rect width="1120" height="316" rx="14" fill="#111111"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="550" viewBox="0 0 1120 550" role="img" aria-label="Nibbler for Mistral 5 Nano, work in progress: Nano 95B-A7B Mistral 5 Nano Preview; RTX Spark N1X laptops, Windows on Arm; DGX Spark GB10, Linux (DGX OS); 64 GB GPU memory share it needs. Speeds: 290 tok/s rewriting a C++ file; 180 tok/s editing a file like an agent; 107 tok/s writing new code, one request; 328 tok/s 8 requests at once, in total; 5,587 tok/s prefill, reading a prompt; 138 tok/s mean speed of 15 writing tests. mistralai/NemoChonk-Nano-95B-A7B-Preview: 0.0098 KL vs BF16, nats (same top token 96.5 %); 143K context x 8 slots (143,360 tokens each)">
+<rect width="1120" height="550" rx="14" fill="#111111"/>
 <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif">
-<rect x="24.5" y="24.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
-<rect x="24.0" y="38.0" width="3" height="98.0" fill="#338ced"/>
-<text x="46.0" y="84.0" font-size="44" font-weight="600" fill="#efefef">1,249<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
-<text x="46.0" y="114.0" font-size="15" fill="#efefef">rewriting a C++ file</text>
-<text x="46.0" y="137.0" font-size="13" fill="#9c9c9c">3.5x Basalt, 15x llama.cpp</text>
-<rect x="387.2" y="24.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
-<rect x="386.7" y="38.0" width="3" height="98.0" fill="#338ced"/>
-<text x="408.7" y="84.0" font-size="44" font-weight="600" fill="#efefef">575<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
-<text x="408.7" y="114.0" font-size="15" fill="#efefef">editing a file like an agent</text>
-<text x="408.7" y="137.0" font-size="13" fill="#9c9c9c">1.8x Basalt, 7x llama.cpp</text>
-<rect x="749.8" y="24.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
-<rect x="749.3" y="38.0" width="3" height="98.0" fill="#338ced"/>
-<text x="771.3" y="84.0" font-size="44" font-weight="600" fill="#efefef">264<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
-<text x="771.3" y="114.0" font-size="15" fill="#efefef">writing new code, one request</text>
-<text x="771.3" y="137.0" font-size="13" fill="#9c9c9c">1.6x Basalt, 4.5x llama.cpp</text>
-<rect x="24.5" y="166.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
-<rect x="24.0" y="180.0" width="3" height="98.0" fill="#338ced"/>
-<text x="46.0" y="226.0" font-size="44" font-weight="600" fill="#efefef">572<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
-<text x="46.0" y="256.0" font-size="15" fill="#efefef">8 requests at once, in total</text>
-<text x="46.0" y="279.0" font-size="13" fill="#9c9c9c">1.2x Basalt, 4.3x llama.cpp</text>
-<rect x="387.2" y="166.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
-<rect x="386.7" y="180.0" width="3" height="98.0" fill="#e76624"/>
-<text x="408.7" y="226.0" font-size="44" font-weight="600" fill="#efefef">8,382<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
-<text x="408.7" y="256.0" font-size="15" fill="#efefef">prefill, reading a prompt</text>
-<text x="408.7" y="279.0" font-size="13" fill="#9c9c9c">5,582 tok/s at 1M tokens, 1.38x Basalt</text>
-<rect x="749.8" y="166.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
-<rect x="749.3" y="180.0" width="3" height="98.0" fill="#338ced"/>
-<text x="771.3" y="226.0" font-size="44" font-weight="600" fill="#efefef">411<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
-<text x="771.3" y="256.0" font-size="15" fill="#efefef">mean speed of 15 writing tests</text>
-<text x="771.3" y="279.0" font-size="13" fill="#9c9c9c">1.9x Basalt, 6.4x llama.cpp</text>
+<rect x="24.5" y="24.5" width="255.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="24.0" y="36.0" width="3" height="77.0" fill="#9c9c9c"/>
+<text x="44.0" y="70.0" font-size="30" font-weight="600" fill="#efefef">Nano<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="7">95B-A7B</tspan></text>
+<text x="44.0" y="95.0" font-size="14" fill="#efefef">Mistral 5 Nano Preview</text>
+<text x="44.0" y="113.0" font-size="12" fill="#9c9c9c">6.7B active, MXFP4 experts</text>
+<rect x="296.5" y="24.5" width="255.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="296.0" y="36.0" width="3" height="77.0" fill="#9c9c9c"/>
+<text x="316.0" y="70.0" font-size="30" font-weight="600" fill="#efefef">RTX Spark</text>
+<text x="316.0" y="95.0" font-size="14" fill="#efefef">N1X laptops, Windows on Arm</text>
+<text x="316.0" y="113.0" font-size="12" fill="#9c9c9c">where it is tested</text>
+<rect x="568.5" y="24.5" width="255.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="568.0" y="36.0" width="3" height="77.0" fill="#9c9c9c"/>
+<text x="588.0" y="70.0" font-size="30" font-weight="600" fill="#efefef">DGX Spark</text>
+<text x="588.0" y="95.0" font-size="14" fill="#efefef">GB10, Linux (DGX OS)</text>
+<text x="588.0" y="113.0" font-size="12" fill="#9c9c9c">builds, not run on a Spark yet</text>
+<rect x="840.5" y="24.5" width="255.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="840.0" y="36.0" width="3" height="77.0" fill="#9c9c9c"/>
+<text x="860.0" y="70.0" font-size="30" font-weight="600" fill="#efefef">64<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="7">GB</tspan></text>
+<text x="860.0" y="95.0" font-size="14" fill="#efefef">GPU memory share it needs</text>
+<text x="860.0" y="113.0" font-size="12" fill="#9c9c9c">61.4 GiB in use with -Best</text>
+<rect x="24.5" y="141.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="24.0" y="153.0" width="3" height="102.0" fill="#338ced"/>
+<text x="46.0" y="201.0" font-size="44" font-weight="600" fill="#efefef">290<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="46.0" y="231.0" font-size="15" fill="#efefef">rewriting a C++ file</text>
+<text x="46.0" y="254.0" font-size="13" fill="#9c9c9c">93 % of the drafts taken</text>
+<rect x="387.2" y="141.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="386.7" y="153.0" width="3" height="102.0" fill="#338ced"/>
+<text x="408.7" y="201.0" font-size="44" font-weight="600" fill="#efefef">180<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="408.7" y="231.0" font-size="15" fill="#efefef">editing a file like an agent</text>
+<text x="408.7" y="254.0" font-size="13" fill="#9c9c9c">copy drafts from the prompt</text>
+<rect x="749.8" y="141.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="749.3" y="153.0" width="3" height="102.0" fill="#338ced"/>
+<text x="771.3" y="201.0" font-size="44" font-weight="600" fill="#efefef">107<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="771.3" y="231.0" font-size="15" fill="#efefef">writing new code, one request</text>
+<text x="771.3" y="254.0" font-size="13" fill="#9c9c9c">MTP drafts, 99.5-106.8 in 3 tests</text>
+<rect x="24.5" y="283.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="24.0" y="295.0" width="3" height="102.0" fill="#338ced"/>
+<text x="46.0" y="343.0" font-size="44" font-weight="600" fill="#efefef">328<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="46.0" y="373.0" font-size="15" fill="#efefef">8 requests at once, in total</text>
+<text x="46.0" y="396.0" font-size="13" fill="#9c9c9c">41 tok/s each</text>
+<rect x="387.2" y="283.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="386.7" y="295.0" width="3" height="102.0" fill="#e76624"/>
+<text x="408.7" y="343.0" font-size="44" font-weight="600" fill="#efefef">5,587<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="408.7" y="373.0" font-size="15" fill="#efefef">prefill, reading a prompt</text>
+<text x="408.7" y="396.0" font-size="13" fill="#9c9c9c">4,501 tok/s at 128K tokens</text>
+<rect x="749.8" y="283.5" width="345.7" height="125.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="749.3" y="295.0" width="3" height="102.0" fill="#338ced"/>
+<text x="771.3" y="343.0" font-size="44" font-weight="600" fill="#efefef">138<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="8">tok/s</tspan></text>
+<text x="771.3" y="373.0" font-size="15" fill="#efefef">mean speed of 15 writing tests</text>
+<text x="771.3" y="396.0" font-size="13" fill="#9c9c9c">prose: 119, mean of 6</text>
+<rect x="24.5" y="425.5" width="671.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="24.0" y="437.0" width="3" height="77.0" fill="#e5b43c"/>
+<text x="46" y="463" font-size="13" font-weight="600" letter-spacing="1.5" fill="#e5b43c">WORK IN PROGRESS · PREVIEW MODEL</text>
+<text x="46" y="492" font-size="24" font-weight="600" fill="#efefef">mistralai/NemoChonk-Nano-95B-A7B-Preview</text>
+<text x="46" y="515" font-size="13" fill="#9c9c9c">Mistral 5 Ecosystem Open-Weight License · measured 2026-12-20 on the Surface Laptop Ultra</text>
+<rect x="712.5" y="425.5" width="183.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="712.0" y="437.0" width="3" height="77.0" fill="#9c9c9c"/>
+<text x="732" y="473" font-size="34" font-weight="600" fill="#efefef">0.0098</text>
+<text x="732" y="497" font-size="14" fill="#efefef">KL vs BF16, nats</text>
+<text x="732" y="515" font-size="12" fill="#9c9c9c">same top token 96.5 %</text>
+<rect x="912.5" y="425.5" width="183.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
+<rect x="912.0" y="437.0" width="3" height="77.0" fill="#9c9c9c"/>
+<text x="932" y="473" font-size="34" font-weight="600" fill="#efefef">143K</text>
+<text x="932" y="497" font-size="14" fill="#efefef">context x 8 slots</text>
+<text x="932" y="515" font-size="12" fill="#9c9c9c">143,360 tokens each</text>
 </g>
 </svg>

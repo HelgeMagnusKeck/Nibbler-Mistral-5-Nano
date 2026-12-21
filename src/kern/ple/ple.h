@@ -48,6 +48,9 @@ struct Gather {
     const int32_t* nrows;    // live rows, read after the PDL wait (clamped to the call's cap)
     uint16_t* e;             // out: [rows][2048] BF16 bits of scale * E4M3 (exact in f32, rounded once)
     int32_t* g;              // optional out (tests): [rows][16] table rows
+    // --ngram-ssd: [rows][16][128] E4M3 assembled on the host (row j, head h at staged + j * 2048 + h * 128);
+    // non-null: the hash is skipped and the rows come from here instead of `table` (the same bytes)
+    const uint8_t* staged = nullptr;
 };
 cudaError_t gather(const Gather& a, cudaStream_t stream, bool pdl = true);   // up to kMaxRows rows
 // Up to ncap rows (any ncap >= 1: windows and prompt chunks), one CTA per row.

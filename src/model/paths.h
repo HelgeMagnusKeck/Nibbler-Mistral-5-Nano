@@ -22,9 +22,10 @@ inline constexpr const char* kRootModel = "qwen4-nvfp4";
 inline constexpr const char* kRootDrafter = "dflash2";
 inline constexpr const char* kRootW4Dir = "w4";
 inline constexpr const char* kW4Name = "dense-nvfp4.safetensors";
-// The checkpoint's shards are model-00001-of-NNNNN.safetensors .. model-NNNNN-of-NNNNN.safetensors: 11 in RadixArk's
-// copy, 4 in NVIDIA's (same tensors). NNNNN is read from the folder; kShards only names the files when none is there.
-inline constexpr int kShards = 11;
+// The checkpoint's shards are model-00001-of-NNNNN.safetensors .. model-NNNNN-of-NNNNN.safetensors: 4 in NVIDIA's,
+// the one the installers put in place. NNNNN is read from the folder (the tests' references were made on an 11-shard
+// copy with the same tensors); kShards only names the files when none is there.
+inline constexpr int kShards = 4;
 
 // NNNNN of the first model-00001-of-NNNNN.safetensors in dir; kShards when there is none.
 inline int shard_count(const std::filesystem::path& dir) {

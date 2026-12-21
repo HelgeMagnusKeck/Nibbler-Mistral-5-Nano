@@ -393,6 +393,46 @@ void test_stream(const text::Tokenizer& tok, const std::string& repo) {
                "forced call: %s", r.body.substr(0, 400).c_str());
     }
 
+    // A call to a name the tools do not have goes out as the text the model wrote (here its thinking written after a
+    // [TOOL_CALLS], the form tool_choice required once produced); a real call after it stays a call.
+    for (int mixed = 0; mixed < 2; ++mixed) {
+        for (int stream = 0; stream < 2; ++stream) {
+            const std::string text = mixed ? "foreign mixed" : "foreign alone";
+            std::string body = chat_body(text, tools + ", \"reasoning_effort\": \"off\"" + (stream ? ", \"stream\": true" : ""));
+            J req(body);
+            chat::Encoder enc(tok);
+            chat::Prompt pr;
+            std::string err;
+            enc.encode(req.root(), pr, &err);
+            std::vector<int32_t> reply;
+            tok.encode_with_special("[TOOL_CALLS]I should read it.[/THINK][TOOL_CALLS]read_file[ARGS]{\"path\": \"a\"}", reply);
+            if (mixed) tok.encode_with_special("[TOOL_CALLS]read_file[ARGS]{\"path\": \"b\"}", reply);
+            reply.push_back(text::tekken::kEos);
+            rig.engine->script(pr.ids, reply);
+            r = rig.post("/v1/chat/completions", body);
+            std::string finish, content, names, args;
+            if (stream) {
+                s = read_chat_stream(r.body);
+                finish = s.finish;
+                content = s.content;
+                for (const auto& c : s.calls) names += c.name + ";", args += c.args + ";";
+            } else {
+                J fb(r.body);
+                const json::Value& fm = fb["choices"][0]["message"];
+                finish = fb["choices"][0]["finish_reason"].as_string();
+                content = fm["content"].as_string();
+                for (const json::Value& c : fm["tool_calls"].items())
+                    names += std::string(c["function"]["name"].as_string()) + ";", args += std::string(c["function"]["arguments"].as_string()) + ";";
+            }
+            const bool text_ok = content.find("[TOOL_CALLS]I should read it.[/THINK][TOOL_CALLS]read_file[ARGS]{\"path\": \"a\"}") != std::string::npos;
+            expect(r.status == 200 && text_ok &&
+                       (mixed ? finish == "tool_calls" && names == "read_file;" && args == "{\"path\": \"b\"};"
+                              : finish == "stop" && names.empty()),
+                   "call to a name not in the tools (%s%s): finish %s, calls '%s' (%s), content '%s'", text.c_str(),
+                   stream ? ", streamed" : "", finish.c_str(), names.c_str(), args.c_str(), content.substr(0, 120).c_str());
+        }
+    }
+
     // Logprobs with made-up numbers: n alternatives per token, the written token first.
     r = rig.post("/v1/chat/completions", chat_body("lp fake:tokens=5", "\"reasoning_effort\": \"off\", \"logprobs\": true, \"top_logprobs\": 3"));
     b.parse(r.body);
@@ -401,6 +441,19 @@ void test_stream(const text::Tokenizer& tok, const std::string& repo) {
     for (const json::Value& e : lpc.items())
         lp_ok = lp_ok && e["top_logprobs"].size() == 3 && e["top_logprobs"][0]["token"].as_string() == e["token"].as_string();
     expect(lp_ok, "logprobs: %s", r.body.substr(0, 300).c_str());
+    // The same on a raw completion (lever 46: tools/toolgate.py reads a call's second token this way); without
+    // logprobs the answer keeps its keys (the raw goldens below).
+    r = rig.post("/v1/completions", R"({"prompt": "lp fake:tokens=4", "max_tokens": 4, "logprobs": true, "top_logprobs": 2})");
+    b.parse(r.body);
+    const json::Value& lpr = b["choices"][0]["logprobs"]["content"];
+    bool lpr_ok = r.status == 200 && lpr.size() == 4;
+    for (const json::Value& e : lpr.items())
+        lpr_ok = lpr_ok && e["top_logprobs"].size() == 2 && e["top_logprobs"][0]["token"].as_string() == e["token"].as_string();
+    expect(lpr_ok, "raw logprobs: %s", r.body.substr(0, 300).c_str());
+    r = rig.post("/v1/completions", R"({"prompt": "lp fake:tokens=4", "max_tokens": 4, "logprobs": true, "top_logprobs": 2, "stream": true})");
+    expect(r.status == 200 && r.body.find("\"text_completion.chunk\"") != std::string::npos &&
+               r.body.find("\"logprobs\": {\"content\": [{\"token\"") != std::string::npos,
+           "raw logprobs, streamed: %s", r.body.substr(0, 300).c_str());
 
     // The engine fails in the middle: an error chunk and [DONE] in a stream, a 500 without.
     r = rig.post("/v1/chat/completions", chat_body("fail fake:fail=3 fake:tokens=50", "\"reasoning_effort\": \"off\", \"stream\": true"));

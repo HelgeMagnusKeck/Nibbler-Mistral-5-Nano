@@ -109,7 +109,7 @@ print(sum(1 for s in (slots if isinstance(slots, list) else []) if isinstance(s,
 # Every model file models.json names ("files", and each checkpoint it offers, whichever one is installed), as
 # "dir/name" lines, then the model folder of settings.json as "modelDir=<folder>"
 PY=$(cat <<'PYEOF'
-import json, os, sys
+import json, os, re, sys
 target = sys.argv[1]
 def load(name):
     with open(os.path.join(target, name), encoding='utf-8-sig') as f: return json.load(f)
@@ -122,6 +122,14 @@ try:
         key = '%s/%s' % (f['dir'], f['name'])
         if key not in seen and '..' not in key.split('/') and not key.startswith('/'):
             seen.add(key); print(key)
+    # RadixArk's checkpoint (11 shards), which earlier versions installed: models.json no longer names its shards, so
+    # the ones still in the install folder (a switch to NVIDIA's that did not finish) are told by their names
+    cp = (m.get('checkpoints') or {}).get('dir') or 'qwen4-nvfp4'
+    if '/' not in cp and cp not in ('', '.', '..') and os.path.isdir(os.path.join(target, 'models', cp)):
+        for n in sorted(os.listdir(os.path.join(target, 'models', cp))):
+            b = n[:-5] if n.endswith('.part') else n
+            if re.fullmatch(r'model-\d{5}-of-00011\.safetensors', b) and '%s/%s' % (cp, b) not in seen:
+                seen.add('%s/%s' % (cp, b)); print('%s/%s' % (cp, b))
 except Exception: pass
 try: print('modelDir=%s' % (load('settings.json').get('modelDir') or ''))
 except Exception: pass

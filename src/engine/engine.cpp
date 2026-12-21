@@ -21,6 +21,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -43,6 +44,10 @@ using Clock = std::chrono::steady_clock;
 // overrides it, and the server's --snapshots (Settings::snapshots) both.
 constexpr int kDefaultSnapshots = -1;
 
+// Snapshots along long reads at the server's default (2026-12-20): one per 8,192-token prompt chunk; a new question on
+// a 104K document then reads 6K tokens instead of all of it (README "Snapshots along long reads").
+constexpr int kDefaultSnapStride = 8192;
+
 // A start that runs out of memory with auto pools tries again with smaller ones, at most this many times: the memory
 // plan works from what Windows says, and a machine can still have less than it says (2026-12-18: a 128 GB machine
 // with an 80 GiB share failed at the first kernel after the pinned allocations with 64 snapshots and ran with 32).
@@ -54,34 +59,53 @@ engine::CoreOptions core_options(const Settings& s) {
     if (!s.model_dir.empty()) o.model_dir = s.model_dir;
     if (!s.drafter_dir.empty()) o.drafter_dir = s.drafter_dir;
     if (!s.w4_file.empty()) o.w4_file = s.w4_file;
+    o.w4_off = !s.w4;   // --no-w4
     o.slots = std::clamp(s.slots, 1, engine::kMaxWindowSlots);
     o.max_context = std::max(256, s.max_context / 256 * 256);
     o.kv_gib = s.kv_gib > 0 ? s.kv_gib : 0.0;   // 0: auto (memplan.h kKvAuto*)
     if (s.prompt_chunk > 0) o.prompt_chunk = s.prompt_chunk;   // Core::open refuses a non-bucket
-    if (s.prompt_r16) o.prompt_r16 = 1;   // else -1: NIBBLER_PROMPT_R16 decides (default off)
-    if (s.prompt_hc2) o.prompt_hc2 = 1;   // else -1: NIBBLER_PROMPT_HC2 decides (default off)
-    if (s.prompt_gdnc) o.prompt_gdnc = 1;   // else -1: NIBBLER_PROMPT_GDNC decides (off by default)
+    // The server's defaults since 2026-12-20 (docs/LEVERS.md 39, 41, 42; the core's own stay off, so the tests that
+    // open a Core keep their forms): a setting of -1 is `on` unless its variable is set, which the core then reads.
+    auto server_default = [](int32_t setting, const char* var, int on) {
+        if (setting >= 0) return static_cast<int>(setting);
+        const char* e = std::getenv(var);
+        return e && *e ? -1 : on;
+    };
+    // --tables-gpu is the 64 GB machines' start (docs/memory.md): there the share has well under 1 GiB to spare, so the
+    // two defaults that cost room, wide copy rounds (+0.49 GiB at one slot) and Key16 (5.3 % of the pool's tokens),
+    // stay off unless asked for.
+    const char* tg = std::getenv("NIBBLER_TABLES_GPU");
+    const bool tight = s.tables_gpu || (tg && std::string_view(tg) == "1");
+    o.prompt_r16 = server_default(s.prompt_r16, "NIBBLER_PROMPT_R16", 1);
+    o.prompt_hc2 = server_default(s.prompt_hc2, "NIBBLER_PROMPT_HC2", 1);
+    o.prompt_gdnc = server_default(s.prompt_gdnc, "NIBBLER_PROMPT_GDNC", 1);
     if (s.prompt_k4x2 >= 0) o.prompt_k4x2 = s.prompt_k4x2;   // else NIBBLER_PROMPT_K4X2 (on by default)
-    if (s.prompt_a16) o.prompt_a16 = 1;     // else -1: NIBBLER_PROMPT_A16 decides (off by default)
-    if (s.copy_wide >= 0) o.wide = s.copy_wide;   // else -1: NIBBLER_COPY_WIDE decides (off by default)
+    o.prompt_a16 = server_default(s.prompt_a16, "NIBBLER_PROMPT_A16", 1);   // acts only with kv8
+    o.wide = server_default(s.copy_wide, "NIBBLER_COPY_WIDE", tight ? 0 : 128);
     if (s.host_cache_gib >= 0) o.host_cache_gib = s.host_cache_gib;   // else NIBBLER_HOST_CACHE_GIB (off)
-    if (s.qsa_key16) o.qsa_key16 = 1;     // else -1: NIBBLER_QSA_KEY16 decides (off by default)
+    o.qsa_key16 = server_default(s.qsa_key16, "NIBBLER_QSA_KEY16", tight ? 0 : 1);
     if (s.tables_gpu) o.tables_gpu = 1;   // else -1: NIBBLER_TABLES_GPU decides (off by default)
+    o.ngram_ssd = s.ngram_ssd;            // the n-gram table on the SSD (off by default)
+    o.ngram_cache_mib = s.ngram_cache_mib;
     if (s.prompt_k8_min >= 0) o.prompt_k8_min = s.prompt_k8_min;   // else NIBBLER_PROMPT_K8_MIN / 4,096
-    // stage-2 groups: the gated set (core.h kStageServe; NIBBLER_KV8 adds or drops kv8) unless NIBBLER_STAGE2 /
+    // stage-2 groups: the gated set (core.h kStageServe) with kv8, the server's default since 2026-12-20 (docs/LEVERS.md
+    // 40; serve_stage2() applies NIBBLER_KV8 when the setting leaves it to the variable), unless NIBBLER_STAGE2 /
     // NIBBLER_STAGE choose
-    o.stage2 = (std::getenv("NIBBLER_STAGE2") || std::getenv("NIBBLER_STAGE"))
-                   ? -1
-                   : static_cast<int>(engine::serve_stage2() | (s.kv8 ? engine::kStageKv8 : 0u));
+    const int kv8 = server_default(s.kv8, "NIBBLER_KV8", 1);
+    unsigned groups = engine::serve_stage2();
+    if (kv8 == 1) groups |= engine::kStageKv8;
+    else if (kv8 == 0) groups &= ~engine::kStageKv8;
+    o.stage2 = (std::getenv("NIBBLER_STAGE2") || std::getenv("NIBBLER_STAGE")) ? -1 : static_cast<int>(groups);
     o.snapshots = kDefaultSnapshots;
     if (const char* e = std::getenv("NIBBLER_SNAPSHOTS")) o.snapshots = std::clamp(std::atoi(e), 0, 4096);
     if (s.snapshots >= 0) o.snapshots = std::min(s.snapshots, 4096);   // --snapshots wins over NIBBLER_SNAPSHOTS
     // snapshots along long reads (README "Snapshots along long reads"): the setting, else NIBBLER_SNAP_STRIDE, else
-    // off; the core sizes the auto snapshot pool by it, the batch takes it from here
+    // 8,192 (the server's default since 2026-12-20); the core sizes the auto snapshot pool by it, the batch takes it
+    // from here
     o.snap_stride = s.snap_stride;
     if (o.snap_stride < 0) {
         const char* e = std::getenv("NIBBLER_SNAP_STRIDE");
-        o.snap_stride = e && *e ? std::max(0, std::atoi(e)) : 0;
+        o.snap_stride = e && *e ? std::max(0, std::atoi(e)) : kDefaultSnapStride;
     }
     o.chunk_parts = o.slots > 1;
     o.multi_draft = o.slots > 1;
@@ -192,6 +216,7 @@ struct Request {
     engine::ThinkConfig think;
     std::string salt;                        // RequestSpec::cache_salt
     bool cache = true;                       // RequestSpec::cache_prompt
+    std::vector<int32_t> prediction;         // RequestSpec::prediction, at most the context's length
     Sink* sink = nullptr;
     std::atomic<bool> cancel{false};
     Clock::time_point submitted;
@@ -240,6 +265,9 @@ public:
         r->top_logprobs = std::min(spec.top_logprobs, kMaxTopLogprobs);
         r->salt.assign(spec.cache_salt);
         r->cache = spec.cache_prompt;
+        // the prediction (lookup drafts copy from it): more than the context holds could never be written
+        r->prediction.assign(spec.prediction.begin(),
+                             spec.prediction.begin() + std::min<ptrdiff_t>(std::ssize(spec.prediction), settings_.max_context));
         if (think_control_ && spec.think.thinking) {
             engine::ThinkConfig& t = r->think;
             t.thinking = true;
@@ -315,9 +343,10 @@ private:
             std::fflush(stderr);
         }
         n_ctx_ = std::min(core_->max_context(), core_->kv_tokens());
+        dense_w4_ = (core_->stage2() & engine::kStageDenseW4) != 0;
         cache_ = std::make_unique<engine::ConvCache>(*core_);
         engine::BatchConfig bc;
-        bc.snap_stride = o.snap_stride;   // core_options: the setting, else NIBBLER_SNAP_STRIDE, else off
+        bc.snap_stride = o.snap_stride;   // core_options: the setting, else NIBBLER_SNAP_STRIDE, else 8,192
         if (bc.snap_stride > 0 && core_->prompt_chunk() > 0)
             std::printf("engine: snap_stride %d (snapshots every %d tokens of a long read, and at the cached prefix's end)\n",
                         bc.snap_stride, (bc.snap_stride + core_->prompt_chunk() - 1) / core_->prompt_chunk() * core_->prompt_chunk());
@@ -384,6 +413,7 @@ private:
         cfg.max_tokens = r->max_tokens;
         cfg.n_ctx = n_ctx_;
         cfg.think = r->think;
+        cfg.prediction = std::move(r->prediction);
         // the server samples with speculative sampling (design A14, the user's choice 2026-12-08: about +7 % in think
         // mode, a seed no longer repeats the text); NIBBLER_SPEC=match brings back seed-exact output
         cfg.spec = std::getenv("NIBBLER_SPEC") ? -1 : 1;
@@ -430,6 +460,8 @@ private:
             f.prompt_ms = std::max(0.0, d.prompt_ms);
             f.predicted_ms = d.decode_ms;
             f.draft_n = static_cast<int32_t>(d.drafts_offered), f.draft_accepted = static_cast<int32_t>(d.drafts_accepted);
+            f.prediction_accepted = static_cast<int32_t>(d.prediction_accepted);
+            f.divergence = d.divergence;
             switch (d.finish) {
             case engine::kFinishStop: f.reason = FinishReason::stop; break;
             case engine::kFinishLength: f.reason = FinishReason::length; break;
@@ -458,6 +490,10 @@ private:
         s.round = round_;
         s.n_ctx = n_ctx_;
         s.total_slots = batch_ ? batch_->slots() : 0;
+        if (core_ && core_->ngram_on()) {
+            s.ngram_ssd = true;
+            core_->ngram_totals(&s.ngram_pages, &s.ngram_hits, &s.ngram_reads, &s.ngram_us);
+        }
         {
             std::lock_guard lock(mu_);
             s.queued = static_cast<int32_t>(incoming_.size()) + (batch_ ? batch_->queued() : 0);
@@ -490,10 +526,13 @@ private:
             s.cache.evictions = c.evictions, s.cache.snapshots_taken = c.snapshots_taken;
             s.cache.takeovers = c.takeovers, s.cache.forks = c.forks, s.cache.evictions_snapshots = c.evictions_snapshots;
             s.cache.evictions_pages = c.evictions_pages, s.cache.evictions_branched = c.evictions_branched;
-            s.cache.snapshots_thinned = c.snapshots_thinned;
+            s.cache.snapshots_thinned = c.snapshots_thinned, s.cache.snapshots_dropped = c.snapshots_dropped;
             s.cache.host_conversations = c.host_conversations, s.cache.host_saves = c.host_saves;
             s.cache.host_restores = c.host_restores;
+            s.cache.divergences = c.divergences, s.cache.divergence_tokens_lost = c.divergence_tokens_lost;
+            s.cache.divergence_last_at = c.divergence_last_at, s.cache.divergence_last_ideal = c.divergence_last_ideal;
         }
+        s.dense_w4 = dense_w4_;
         std::lock_guard lock(snap_mu_);
         snap_ = s;
     }
@@ -522,6 +561,7 @@ private:
     std::atomic<uint64_t> next_id_{1};
     mutable std::mutex snap_mu_;
     StatusSnapshot snap_;
+    bool dense_w4_ = true;   // the side file in use (set once after Core::open): StatusSnapshot::dense_w4
 };
 
 }  // namespace
@@ -597,13 +637,14 @@ std::string Engine::plan(const Settings& s, double device_before, int port) {
         w.key("engineOther").number(r.engine_parts[engine::kPartOther]);
         w.key("pinned").number(p.pinned_bytes).key("pinnedTables").number(r.pinned_tables);
         w.key("pinnedSnapshots").number(r.pinned_snapshots).key("pinnedHostTier").number(r.pinned_host);
-        w.key("pinnedBuffers").number(r.pinned_buffers);
+        w.key("pinnedBuffers").number(r.pinned_buffers).key("hostNgramCache").number(r.host_ngram_cache);
         w.key("freeShare").number(p.free_share).key("pinnedRoom").number(std::isfinite(p.pinned_room) ? p.pinned_room : -1.0);
         w.end_object();
         w.key("plan").begin_object();
         w.key("kvGib").number(p.kv_gib).key("kvAuto").boolean(p.kv_auto).key("kvTokens").integer(r.kv_tokens);
         w.key("snapshots").integer(p.snapshots).key("snapshotsAuto").boolean(p.snapshots_auto);
         w.key("context").integer(r.max_context).key("slots").integer(r.slots);
+        w.key("w4").boolean(r.dense_w4);   // dense_w4 on: --no-w4 and a missing side file turn it off
         w.key("why").string(p.why);
         w.end_object();
         w.key("advice").begin_object();

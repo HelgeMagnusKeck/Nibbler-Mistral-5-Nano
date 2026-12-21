@@ -77,6 +77,7 @@ header.top { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 24px
 .banner { display: none; margin: 0 0 14px; padding: 10px 14px; border-radius: 10px; background: var(--surface);
   border: 1px solid var(--border); border-left: 4px solid var(--critical); }
 .banner.on { display: block; }
+.banner.note { border-left-color: var(--warning); }
 
 /* KPI row */
 .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
@@ -271,6 +272,9 @@ dialog .err { color: var(--critical-text); font-size: 12.5px; min-height: 18px; 
     </div>
   </header>
   <div class="banner" id="banner" role="alert"></div>
+  <div class="banner note" id="w4note">Running without the dense W4 side file: writing is about 13&ndash;20&nbsp;% slower
+    and long prompts read more slowly (the prompt options need it). settings.json <code>"w4": true</code>, the Nibbler
+    app's setup, or <code>install.ps1 -W4</code> / <code>install.sh --w4</code> turns it on.</div>
 
   <section class="kpis" aria-label="Live figures">
     <div class="card kpi hero"><div class="label"><span class="key" style="background:var(--write)"></span>Writing</div>
@@ -626,6 +630,7 @@ dialog .err { color: var(--critical-text); font-size: 12.5px; min-height: 18px; 
       $("h-ctx").textContent = ctx ? int(ctx) : "–";
       $("h-slots").textContent = int(total);
       $("h-build").textContent = p.build_info || "";
+      $("w4note").classList.toggle("on", !!(S.up && p.nibbler && p.nibbler.dense_w4 === false));
       document.title = "Nibbler · " + (busy ? busy + " running" : "ready");
     }
     const since = S.metrics && S.metrics.totals && S.metrics.totals.since;

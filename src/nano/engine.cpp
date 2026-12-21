@@ -34,6 +34,7 @@
 #include "src/nano/forward.h"
 #include "src/nano/sample.h"
 #include "src/nano/sample_dev.h"
+#include "src/nano/slot_pick.h"
 #include "src/nano/weights.h"
 #include "src/text/tokenizer.h"
 
@@ -218,6 +219,7 @@ struct Slot {
     std::vector<int32_t> fq;
     size_t fq_at = 0;
     size_t forced_left() const { return fq.size() - fq_at; }
+    CacheDivergence divergence;   // lever 47: where the prompt left the conversation it continues (note_divergence)
 };
 
 // What a slot's caches hold between requests: the tokens at positions 0 .. pos - 1 (its snapshots are the Forward's).
@@ -225,14 +227,21 @@ struct Cached {
     std::vector<int32_t> ids;
     std::string salt;
     uint64_t used = 0;     // round of its last request (least recently used goes first)
+    int32_t prompt = 0;    // how many of ids its last request's prompt was (slot_pick.h same_ending; lever 47's cache_divergence)
     bool valid = false;    // false: nothing usable (never used, a request is running, or the last one failed)
 };
+
+// choose_slot (slot_pick.h): a takeover must reuse more than this many times the tokens it drops of the slot's idle
+// conversation, else the request takes an empty slot (or the least recently used one). The dropped part is read again
+// by its owner's next turn, and that turn may take the slot back and drop the taker's part in turn.
+constexpr int kSlotKeep = 4;
 
 // Where a request starts in a slot: from the slot's own position (live), a snapshot, or position 0.
 struct Pick {
     int r = 0;        // the first position read
     int snap = -1;    // the snapshot restored, -1: none
     int m = 0;        // tokens shared with the slot's cached ones (snapshots past it are stale afterwards)
+    int lost = 0;     // tokens of the slot's idle conversation past m: gone when the request takes the slot
     bool live = false;
 };
 
@@ -378,6 +387,7 @@ private:
         f.draft_n = static_cast<int32_t>(l.drafted);
         f.draft_accepted = static_cast<int32_t>(l.accepted);
         f.prediction_accepted = static_cast<int32_t>(l.pred_kept);
+        f.divergence = l.divergence;
         f.prompt_ms = l.prompt_ms > 0 ? l.prompt_ms : l.read_ms;
         if (l.generated > 0) f.predicted_ms = ms_between(l.decode_start, Clock::now());
         if (trace_ && o_.copy > 0)
@@ -396,6 +406,7 @@ private:
             const size_t pos = std::min(static_cast<size_t>(F_->pos(i)), l.history.size());
             c.ids.assign(l.history.begin(), l.history.begin() + static_cast<ptrdiff_t>(pos));
             c.salt = l.job->salt;
+            c.prompt = static_cast<int32_t>(std::min(pos, l.job->ids.size()));
             c.used = round_;
             c.valid = true;
         } else {
@@ -715,11 +726,17 @@ private:
     Pick pick_for(int i, const Job& j) const {
         Pick p;
         const Cached& c = cached_[static_cast<size_t>(i)];
+        if (c.valid) p.lost = static_cast<int>(c.ids.size());
         if (!o_.cache || !j.cache || !c.valid || c.salt != j.salt) return p;
         const size_t L = c.ids.size(), T = j.ids.size(), lim = std::min(L, T);
         size_t m = 0;
         while (m < lim && c.ids[m] == j.ids[m]) ++m;
         p.m = static_cast<int>(m);
+        p.lost = static_cast<int>(L - m);
+        // nobody comes back to what it drops when the prompt is the conversation's own next turn whose copy of the last
+        // answer differs from the written tokens (an answer cut at max_tokens is spelled anew), a new answer to its last
+        // prompt, or a new version of that prompt (an edit earlier on, the same end)
+        if (p.lost > 0 && (p.m >= c.prompt || same_ending(c.ids, c.prompt, j.ids))) p.lost = 0;
         if (L > 0 && m == L && T > L) {   // the prompt goes on from all of it: the slot's own state
             p.r = static_cast<int>(L), p.live = true;
             return p;
@@ -731,22 +748,21 @@ private:
         return p;
     }
 
-    // The free slot for job j: the most reused tokens; else an empty slot, then the least recently used one (other
-    // conversations stay cached longest).
+    // The free slot for job j (slot_pick.h): the reused tokens against what taking the slot destroys of its idle
+    // conversation, slot_keep_ times (0: the earlier rule, the most reused tokens); else an empty slot, then the least
+    // recently used one (other conversations stay cached longest).
     int choose_slot(const Job& j, Pick& out) const {
-        int best = -1;
-        for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
-            if (slots_[static_cast<size_t>(i)].job) continue;
-            const Pick p = pick_for(i, j);
-            bool better = best < 0;
-            if (!better && p.r != out.r) better = p.r > out.r;
-            else if (!better) {
-                const Cached &a = cached_[static_cast<size_t>(i)], &b = cached_[static_cast<size_t>(best)];
-                const bool ea = !a.valid || a.ids.empty(), eb = !b.valid || b.ids.empty();
-                better = ea != eb ? ea : a.used < b.used;
-            }
-            if (better) best = i, out = p;
+        std::array<SlotCand, 32> c{};
+        std::array<Pick, 32> p{};
+        const size_t S = slots_.size();
+        for (size_t i = 0; i < S; ++i) {
+            if (slots_[i].job) continue;
+            p[i] = pick_for(static_cast<int>(i), j);
+            const Cached& a = cached_[i];
+            c[i] = SlotCand{true, !a.valid || a.ids.empty(), p[i].r, p[i].lost, a.used};
         }
+        const int best = pick_slot(std::span<const SlotCand>(c.data(), S), slot_keep_);
+        if (best >= 0) out = p[static_cast<size_t>(best)];
         return best;
     }
 
@@ -786,9 +802,40 @@ private:
         return false;
     }
 
+    // Lever 47 (engine_api.h cache_divergence, as the Qwen engine's ConvCache::find): the idle conversation the request
+    // in slot i continues (the longest common prefix with its salt, the newest of equals; slot i's own still counts,
+    // start_slot has not dropped it yet), compared where the match stopped; counted, and kept for its Finish. p.r: where
+    // the read restarts.
+    void note_divergence(int i, const Pick& p) {
+        Slot& l = slots_[static_cast<size_t>(i)];
+        const Job& j = *l.job;
+        if (!o_.cache || !j.cache) return;
+        int parent = -1;
+        size_t lcp = 0;
+        for (size_t k = 0; k < cached_.size(); ++k) {
+            const Cached& c = cached_[k];
+            if (!c.valid || c.salt != j.salt) continue;
+            const size_t lim = std::min(c.ids.size(), j.ids.size());
+            size_t m = 0;
+            while (m < lim && c.ids[m] == j.ids[m]) ++m;
+            if (m > 0 && (m > lcp || (m == lcp && c.used > cached_[static_cast<size_t>(parent)].used)))
+                parent = static_cast<int>(k), lcp = m;
+        }
+        if (parent < 0) return;
+        const Cached& c = cached_[static_cast<size_t>(parent)];
+        CacheDivergence d = cache_divergence(c.ids, c.prompt, j.ids, static_cast<int32_t>(lcp));
+        if (d.ideal < 0) return;
+        d.resume = p.r;
+        d.lost = std::max(0, d.end - d.resume);
+        ++cstats_.divergences, cstats_.divergence_tokens_lost += d.lost;
+        cstats_.divergence_last_at = d.at, cstats_.divergence_last_ideal = d.ideal;
+        l.divergence = d;
+    }
+
     // A new request in slot i: from the slot's position, a snapshot, or position 0.
     void start_slot(int i, const Pick& p) {
         Slot& l = slots_[static_cast<size_t>(i)];
+        note_divergence(i, p);
         l.state = SlotState::prefill;
         l.history = l.job->ids;
         if (o_.copy > 0) {
@@ -815,7 +862,13 @@ private:
             ++cstats_.lookups;
             if (p.r > 0) ++cstats_.hits, cstats_.tokens_reused += p.r;
         }
-        if (c.valid && !c.ids.empty() && p.r == 0) ++cstats_.evictions;   // another conversation takes the slot
+        // another conversation takes the slot: all of the idle one, or (a takeover for a snapshot inside a shared part)
+        // what it held past that part, which its owner's next turn reads again (evictions_branched)
+        if (c.valid && !c.ids.empty() && (p.r == 0 || p.lost > 0)) ++cstats_.evictions, cstats_.evictions_branched += p.r > 0;
+        if (slot_trace_)
+            std::printf("nano slot: request %llu (%zu ids) -> slot %d: reads from %d (shares %d), drops %d tokens of an idle conversation%s\n",
+                        static_cast<unsigned long long>(l.job->id), l.job->ids.size(), i, p.r, p.m, c.valid ? p.lost : 0,
+                        p.live ? " (live)" : ""), std::fflush(stdout);
         c.valid = false;
         c.used = round_;
         l.reused = l.prefill_done = l.cut = p.r;
@@ -1238,6 +1291,11 @@ private:
     std::array<double, kCopyBuckets> copy_kept_w_ = {4, 4, 4, 4, 4}, copy_refused_w_ = {1, 1, 1, 1, 1};
     const bool rule_double_ = std::getenv("NIBBLER_NANO_COPY_RULE") && std::string_view(std::getenv("NIBBLER_NANO_COPY_RULE")) == "double";
     bool trace_ = std::getenv("NIBBLER_NANO_COPY_TRACE") != nullptr;   // a line per request on its copy rounds
+    // choose_slot: a takeover's loss counts this many times against its reuse (EngineOptions::slot_keep, < 0:
+    // NIBBLER_NANO_SLOT_PICK, else kSlotKeep; 0: the earlier rule). NIBBLER_NANO_SLOT_TRACE: a line per request
+    const int slot_keep_ = o_.slot_keep >= 0 ? o_.slot_keep
+                           : std::getenv("NIBBLER_NANO_SLOT_PICK") ? std::max(0, std::atoi(std::getenv("NIBBLER_NANO_SLOT_PICK"))) : kSlotKeep;
+    const bool slot_trace_ = std::getenv("NIBBLER_NANO_SLOT_TRACE") != nullptr;
 };
 
 }  // namespace

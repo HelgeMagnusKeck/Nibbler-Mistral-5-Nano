@@ -11,6 +11,7 @@
 // kv_gib that grows it too, and on unified memory the auto KV pool past 16 GiB up to every slot's context.
 // And issue #4: the 64 GB machine with a 48 GiB share as its --plan reported it, where the plan now keeps the CUDA
 // graphs and the driver's headroom free above the block, also for a pool of a set size.
+// And --ngram-ssd: its page cache counted as plain RAM (PoolAsk::host_plain).
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -672,6 +673,43 @@ void test_issue4() {
 
 }  // namespace
 
+// --ngram-ssd: the n-gram table (19.07 GiB) leaves the block, and its page cache (PoolAsk::host_plain, 1 GiB by
+// default) is plain RAM: taken from the free RAM before the pinned memory, not from the shared segment; on unified
+// memory from the one free figure the block also comes out of.
+void test_ngram_ssd() {
+    std::printf("64 GB machine, --tables-gpu with the n-gram table on the SSD (--ngram-ssd)\n");
+    const double ngram_table = 160003584.0 * 128;   // 1,250,028 rows of 128 bytes in each of 128 shards
+    PoolAsk a = small_start(true);
+    a.device_fixed -= ngram_table;
+    a.host_plain = 1.0 * kGiB;
+    PoolPlan p = plan_pool(laptop64(32), a);
+    std::printf("  32 GiB share: %s\n", p.ok ? p.why.c_str() : p.error.c_str());
+    expect(p.ok && p.device_bytes < 26 * kGiB, "32 GiB share: fits with the table on the SSD (block under 26 GiB)");
+    PoolAsk b = a;
+    b.host_plain = 0;
+    expect(std::abs(plan_pool(laptop64(32), b).pinned_room - p.pinned_room) < 1.0,
+           "32 GiB share: the page cache leaves the pinned room alone when the shared segment is the limit");
+
+    // little free RAM: the pinned memory fits without the page cache, not with it; the refusal names the cache
+    SystemMemory m = laptop64(48);
+    m.ram_free = gib(1.1);
+    expect(plan_pool(m, b).ok, "1.1 GiB free RAM, no page cache: fits");
+    p = plan_pool(m, a);
+    std::printf("  1.1 GiB free RAM, 1 GiB page cache: %s\n", p.error.c_str());
+    expect(!p.ok && has(p.error, "not enough free memory (RAM)") && has(p.error, "n-gram page cache"),
+           "1.1 GiB free RAM, 1 GiB page cache: refused, the cache named");
+    expect(has(p.error, "--ngram-cache-mib"), "the refusal says how to make the cache smaller");
+
+    // unified memory: the cache comes out of what the block may take
+    PoolAsk u = server_defaults();
+    u.kv_gib = 4;
+    const PoolPlan u0 = plan_pool(unified128(110), u);
+    u.host_plain = 1.0 * kGiB;
+    const PoolPlan u1 = plan_pool(unified128(110), u);
+    expect(u0.ok && u1.ok && std::abs((u0.free_share - u1.free_share) - 1.0 * kGiB) < 1.0,
+           "unified: the block's free figure is 1 GiB less with the page cache");
+}
+
 int main() {
     const auto t0 = std::chrono::steady_clock::now();
     test_this_machine();
@@ -688,6 +726,7 @@ int main() {
     test_memory_failure();
     test_running_server();
     test_issue4();
+    test_ngram_ssd();
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("engine_memplan_tests: %lld checks, %lld failed (%.2f s)\n", g_checks, g_fails, s);
     return g_fails == 0 ? 0 : 1;

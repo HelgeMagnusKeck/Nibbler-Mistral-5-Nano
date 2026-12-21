@@ -61,7 +61,8 @@ inline constexpr double kUnifiedKeepGiB = 10.0;
 // 4, cache.h, and the newer turn of an agent often opens a second one beside its older idle one before that goes), at
 // least 64, half as many again with snap_stride (its long reads cut more of them), at most kSnapAutoMax, as far as the
 // pinned total still leaves kPinnedGrowRoomGiB of both the free RAM and the free shared segment (else in steps of 16
-// down to 32). A full pool evicts whole idle conversations (ConvCache::alloc_snap), so too few cost cold reads.
+// down to 32). A full pool takes idle conversations' older entries first and evicts whole idle conversations only
+// when each is down to the entry it resumes from (ConvCache::alloc_snap, since 2026-12-20), so too few still cost cold reads.
 // (Before 2026-12-20: 64 only when the auto KV pool grew; a fixed kv_gib kept 32.) A machine short of pinned room gets
 // fewer, down to kSnapAutoMin, before it is refused.
 // 2026-12-18: a 128 GB machine with an 80 GiB share (46.5 GiB for Windows) failed with "out of memory" at the first
@@ -102,6 +103,8 @@ struct PoolAsk {
                                  // room says whether the start would fit with them moved
     double pinned_buffers = 0;   // pinned buffers: the loader's read ring, the token history, the small ones
     double pinned_host = 0;      // the conversation cache's host tier
+    double host_plain = 0;       // plain (pageable) host memory the start takes besides: --ngram-ssd's page cache. It
+                                 // comes out of the free RAM before the pinned memory, not out of the shared segment
     double snapshot_bytes = 0;   // one entry of the snapshot pool (pinned)
     double kv_gib = 0;           // asked: 0 = auto
     int snapshots = -1;          // asked: -1 = auto

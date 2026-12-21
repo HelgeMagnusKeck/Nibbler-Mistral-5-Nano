@@ -6,8 +6,6 @@
 #   install.ps1 -Target D:\Nibbler       another folder
 #   install.ps1 -Source E:\LLM [-Link]   model files from a folder (found by file name, checked by sha256);
 #                                        -Link: hard links instead of copies when the folder is on the same drive
-#   install.ps1 -Checkpoint radixark     which quantized checkpoint (models.json "checkpoints": nvidia, the default, or
-#                                        radixark); without it the one already installed is kept
 #   install.ps1 -ModelDir D:\Models\Qwen4   the model folder: keep the checkpoint (43.7 GB of the 45) in this folder
 #                                        instead of the install folder. Files already there are used where they are
 #                                        (checked by sha256), missing ones are fetched into it, and a copy in the
@@ -15,6 +13,15 @@
 #                                        in settings.json ("modelDir", which the Nibbler app's setup writes too), so
 #                                        a rerun keeps it; -NoModelDir puts the checkpoint back in the install folder
 #                                        (taken from the model folder, whose files stay)
+#   The checkpoint is NVIDIA's (models.json "checkpoints"). RadixArk's, which earlier versions could install (11 shards,
+#   model-000NN-of-00011.safetensors), is no longer supported: in the install folder NVIDIA's is fetched in its place
+#   (asked first; -Unattended takes yes) and RadixArk's files go once NVIDIA's are all there; a model folder that holds
+#   it is refused, and nothing in it is touched
+#   install.ps1 -NoW4                    without the dense W4 side file (models\w4, 0.8 GB): it is not downloaded, and
+#                                        settings.json says "w4": false (the server starts with --no-w4: the dense
+#                                        matrices in 8-bit, slower writing). A side file already there stays where it is.
+#                                        -W4 turns it on again (downloads it if missing or wrong, "w4": true). Without
+#                                        either the setting is kept (absent: on); asked once when it is not set yet
 #   install.ps1 -Port 8086               the server's port (kept in settings.json)
 #   install.ps1 -NoShortcuts             no Start Menu or desktop shortcuts; -DesktopShortcuts: Start/Stop on the desktop
 #   install.ps1 -Autostart               start Nibbler (minimized) when this user signs in to Windows; asked otherwise
@@ -30,9 +37,10 @@ param(
     [string]$Target = '',
     [string]$Source = '',
     [switch]$Link,
-    [string]$Checkpoint = '',
     [string]$ModelDir = '',
     [switch]$NoModelDir,
+    [switch]$W4,
+    [switch]$NoW4,
     [int]$Port = 0,
     [switch]$NoShortcuts,
     [switch]$DesktopShortcuts,
@@ -169,9 +177,10 @@ function Initialize-Native {
 # check before anything is installed; afterwards the installed nibbler.exe --plan answers with the settings.
 # What a start with the installer's defaults needs (192K context, 8 slots, 32 snapshots; nibbler.exe --plan,
 # 2026-12-18): the device block with the vision tower and the smallest KV pool ~27 GiB (so a share of at least 32 GB),
-# and 22.75 GiB of pinned Windows RAM (tables 20.26, snapshots 2.33, buffers 0.16).
-$DeviceNeedGiB = 27.0
-$PinnedNeedGiB = 22.75
+# and 22.75 GiB of pinned Windows RAM (tables 20.26, snapshots 2.33, buffers 0.16). Since 2026-12-20 wide copy rounds
+# are on by default: +0.56 GiB in the block, snapshots of 77.2 MiB (32: 2.41 GiB).
+$DeviceNeedGiB = 27.6
+$PinnedNeedGiB = 22.83
 
 # The numbers Windows gives (as src/gpu/counters.cpp system_memory reads them), in bytes, 0 where unknown: $Share and
 # $Installed as the checks found them, $Adapter from [NibblerSetup.Native]::AdapterMemory.
@@ -255,11 +264,20 @@ function Get-PlanArguments($Settings, [string]$Models) {
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $a = '--plan --models "{0}" --ctx {1} --slots {2}' -f $Models, [int]$Settings['ctx'], [int]$Settings['slots']
     if ([double]$Settings['kvGib'] -gt 0) { $a += ' --kv-gib ' + ([double]$Settings['kvGib']).ToString($inv) }
+    if ($Settings['w4'] -eq $false) { $a += ' --no-w4' }   # without the dense W4 side file (-NoW4, the app's setup)
     if ("$($Settings['hostCacheGib'])".Trim() -ne '' -and [double]$Settings['hostCacheGib'] -gt 0) { $a += ' --host-cache-gib ' + ([double]$Settings['hostCacheGib']).ToString($inv) }
     if ([int]$Settings['promptChunk'] -gt 0) { $a += ' --prompt-chunk ' + [int]$Settings['promptChunk'] }
-    if ($Settings['kv8'] -eq $true) { $a += ' --kv8' }
-    if ($Settings['qsaKey16'] -eq $true) { $a += ' --qsa-key16' }
+    # kv8, Key16, wide copy rounds and the snapshot stride are the server's defaults since 2026-12-20: false / 0 turn
+    # them off
+    if ($Settings['kv8'] -eq $true) { $a += ' --kv8' } elseif ($Settings['kv8'] -eq $false) { $a += ' --no-kv8' }
+    if ($Settings['qsaKey16'] -eq $true) { $a += ' --qsa-key16' } elseif ($Settings['qsaKey16'] -eq $false) { $a += ' --no-qsa-key16' }
+    if ("$($Settings['copyWide'])".Trim() -ne '' -and [int]$Settings['copyWide'] -ge 0) { $a += ' --copy-wide ' + [int]$Settings['copyWide'] }
+    if ("$($Settings['snapStride'])".Trim() -ne '' -and [int]$Settings['snapStride'] -ge 0) { $a += ' --snap-stride ' + [int]$Settings['snapStride'] }
     if ($Settings['tablesGpu'] -eq $true) { $a += ' --tables-gpu' }
+    if ($Settings['ngramSsd'] -eq $true) {
+        $a += ' --ngram-ssd'
+        if ("$($Settings['ngramCacheMib'])".Trim() -ne '' -and [int]$Settings['ngramCacheMib'] -gt 0) { $a += ' --ngram-cache-mib ' + [int]$Settings['ngramCacheMib'] }
+    }
     if ("$($Settings['snapshots'])".Trim() -ne '' -and [int]$Settings['snapshots'] -ge 0) { $a += ' --snapshots ' + [int]$Settings['snapshots'] }
     if ($Settings['images'] -eq $false) { $a += ' --no-vision' }
     if ($null -ne $Settings['imageMaxPixels']) { $a += ' --image-max-pixels ' + [long]$Settings['imageMaxPixels'] }
@@ -434,10 +452,10 @@ function Get-ModelPath($F) {
     if ($ModelFolder -and [string]$F.dir -eq $CpDir) { return (Join-Path $ModelFolder ([string]$F.name)) }
     return (Join-Path $ModelsDir ("{0}\{1}" -f $F.dir, $F.name))
 }
-# The checkpoint: models.json's "checkpoints" offers more than one for the folder checkpoints.dir ("files" lists the
-# first one for installers that do not know the choice). -Checkpoint, else the one whose files are already there
-# (in the model folder; else, when that is new, in the install folder), else checkpoints.default. Its files replace
-# those of checkpoints.dir in "files".
+# The checkpoint: models.json's "checkpoints" names it for the folder checkpoints.dir ("files" lists it too, for
+# installers that do not know "checkpoints"): the choice whose files are already there (in the model folder; else,
+# when that is new, in the install folder), else checkpoints.default. Its files replace those of checkpoints.dir in
+# "files". Since RadixArk's checkpoint is no longer offered, the one choice is NVIDIA's.
 $Choice = $null
 if ($Manifest.checkpoints) {
     $cp = $Manifest.checkpoints
@@ -450,12 +468,16 @@ if ($Manifest.checkpoints) {
     }
     $complete = @(Get-CompleteIn $(if ($ModelFolder) { $ModelFolder } else { $OwnCpDir }))
     foreach ($m in $MovedFrom) { if (-not $complete.Count) { $complete = @(Get-CompleteIn $m) } }
-    if ($Checkpoint) {
-        $Choice = $choices | Where-Object { $_.id -eq $Checkpoint } | Select-Object -First 1
-        if (-not $Choice) { Stop-Install ("-Checkpoint {0}: models.json offers {1}" -f $Checkpoint, (($choices | ForEach-Object { $_.id }) -join ', ')) }
-    } elseif ($complete.Count) { $Choice = $complete[0] }
+    if ($complete.Count) { $Choice = $complete[0] }
     else { $Choice = $choices | Where-Object { $_.id -eq $cp.default } | Select-Object -First 1 }
     if ($Choice) { $Files = @($Files | Where-Object { $_.dir -ne $cp.dir }) + @($Choice.files) }
+    # RadixArk's checkpoint (11 shards), which earlier versions could install, is no longer supported. Its shards are
+    # told by their names, as models.json no longer lists them.
+    function Get-OldShards([string]$Folder) {
+        if (-not $Folder) { return @() }
+        @(Get-ChildItem -LiteralPath $Folder -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^model-\d{5}-of-00011\.safetensors(\.part)?$' })
+    }
     # The server loads every *.safetensors of the checkpoint's folder. In the install folder whatever is not this
     # checkpoint's is removed at the end; a model folder is the user's, so one that holds other model files is refused
     if ($ModelFolder -and $Choice -and (Test-Path -LiteralPath $ModelFolder -PathType Container)) {
@@ -463,12 +485,52 @@ if ($Manifest.checkpoints) {
         $foreign = @(Get-ChildItem -LiteralPath $ModelFolder -File -Force -ErrorAction SilentlyContinue | Where-Object {
             ($_.Name -like '*.safetensors' -or $_.Name -like '*.safetensors.part') -and
                 -not $mine.ContainsKey(($_.Name -replace '\.part$', '').ToLowerInvariant()) })
+        if ((Get-OldShards $ModelFolder).Count) {
+            Stop-Install ('The model folder {0} holds RadixArk''s checkpoint (11 shards, model-00001-of-00011.safetensors ...), which this version of Nibbler no longer supports: it runs NVIDIA''s checkpoint ({1}). Nothing was changed, and the files in {0} are yours: Nibbler never deletes them. Give an empty folder for NVIDIA''s checkpoint (-ModelDir <folder>), or -NoModelDir for the install folder.' -f
+                $ModelFolder, (GB ($Choice.files | Measure-Object -Property size -Sum).Sum))
+        }
         if ($foreign.Count) {
             Stop-Install ('The model folder {0} holds model files that are not the {1} checkpoint''s ({2}{3}): the server would load them too. Nothing was changed. Give a folder that is empty or holds only that checkpoint (-ModelDir <folder>), or -NoModelDir for the install folder.' -f
                 $ModelFolder, $Choice.name, (($foreign | Select-Object -First 3 | ForEach-Object { $_.Name }) -join ', '), $(if ($foreign.Count -gt 3) { ', ...' } else { '' }))
         }
     }
-} elseif ($Checkpoint) { Stop-Install "-Checkpoint: this package's models.json offers no choice of checkpoint" }
+    # RadixArk's checkpoint in the install folder: this installer's own files. NVIDIA's takes its place (a download of
+    # its size unless -Source has it), and RadixArk's files go once NVIDIA's are all there (below).
+    $oldShards = @(Get-OldShards $OwnCpDir)
+    if ($oldShards.Count -and $Choice -and -not $complete.Count) {
+        $oldBytes = [int64]0; foreach ($x in $oldShards) { $oldBytes += $x.Length }
+        Say ('RadixArk''s checkpoint in {0} ({1} files, {2}) is no longer supported: this version of Nibbler runs NVIDIA''s checkpoint ({3}).' -f
+            $OwnCpDir, $oldShards.Count, (GB $oldBytes), (GB ($Choice.files | Measure-Object -Property size -Sum).Sum)) Yellow
+        if (-not (Ask '  Fetch NVIDIA''s checkpoint now? RadixArk''s files are removed once it is complete.' $true)) {
+            Stop-Install 'Nothing was changed. Run the installer again to switch to NVIDIA''s checkpoint.'
+        }
+    }
+}
+# The dense W4 side file (models.json's file in "w4"): settings.json "w4", which the Nibbler app's setup writes too.
+# -W4 / -NoW4 set it; without either the setting is kept (absent: on), and when it is not set yet and the file is not
+# there, the user is asked once (the answer is kept). Off: the file is not fetched, one already there is left where it
+# is (turning it on again needs no download; the server does not read it with --no-w4), and the totals leave it out.
+$W4Dir = 'w4'
+$SideFiles = @($Files | Where-Object { [string]$_.dir -eq $W4Dir })
+$OldW4 = $null
+try { $OldW4 = (Get-Content -Raw -LiteralPath (Join-Path $TargetFull 'settings.json') -ErrorAction Stop | ConvertFrom-Json).w4 } catch { }
+if ($W4 -and $NoW4) { Stop-Install '-W4 and -NoW4: give one of them' }
+if ($NoW4) { $UseW4 = $false }
+elseif ($W4) { $UseW4 = $true }
+elseif ($OldW4 -is [bool]) { $UseW4 = $OldW4 }
+else {
+    $UseW4 = $true
+    $sideThere = @($SideFiles | Where-Object {
+        $i = Get-Item -LiteralPath (Join-Path $ModelsDir ("{0}\{1}" -f $_.dir, $_.name)) -ErrorAction SilentlyContinue
+        -not ($i -and $i.Length -eq [int64]$_.size) }).Count -eq 0
+    if ($SideFiles.Count -and -not $sideThere) {
+        $sideBytes = [int64]0; foreach ($f in $SideFiles) { $sideBytes += [int64]$f.size }
+        # the number: src/kern/prod/README.md "W4 defaults" (2026-12-09, A B B A): one request 154.5 -> 186.0 tok/s
+        # (+20 %), four at once 350 -> 394 (+13 %)
+        $UseW4 = Ask ("  Download the dense W4 side file ({0})? Writing is 13-20 % faster with it (measured 2026-12-09); without it the dense matrices run in 8-bit and long prompts read without the prompt options, more slowly." -f (GB $sideBytes)) $true
+    }
+}
+if (-not $UseW4) { $Files = @($Files | Where-Object { [string]$_.dir -ne $W4Dir }) }
 $TotalBytes = [int64]0; foreach ($f in $Files) { $TotalBytes += [int64]$f.size }
 if ($Package) { Say ("Version {0}, into {1}" -f $Package.version, $TargetFull) } else { Say "Into $TargetFull" }
 
@@ -709,6 +771,8 @@ if (Test-Path -LiteralPath $settingsFile) {
 if ($Port -gt 0) { $settings['port'] = $Port }
 # the model folder, for start-nibbler.ps1 (--model-dir), the Nibbler app and the next run of this installer
 if ($ModelFolder) { $settings['modelDir'] = $ModelFolder } elseif ($settings.Contains('modelDir')) { $settings.Remove('modelDir') }
+# the dense W4 side file on or off, for start-nibbler.ps1 (--no-w4), the Nibbler app and the next run of this installer
+$settings['w4'] = [bool]$UseW4
 Write-Text $settingsFile (($settings | ConvertTo-Json) + "`r`n")
 $listen = [string]$settings.listen
 $dashboard = "http://{0}:{1}/" -f (Get-UrlHost $listen), $settings.port
@@ -717,8 +781,9 @@ Say ("  settings.json: port {0}, context {1}, {2} slots, listening on {3}{4}" -f
 # ---- The model files ----------------------------------------------------------------------------------------------
 Say ''
 Say ("Model files ({0} files, {1})" -f $Files.Count, (GB $TotalBytes)) White
-if ($Choice) { Say ("  checkpoint {0} ({1}); another: install.ps1 -Checkpoint <{2}>" -f $Choice.name, $Choice.id, (($Manifest.checkpoints.choices | ForEach-Object { $_.id }) -join '|')) }
+if ($Choice) { Say ("  checkpoint {0} ({1})" -f $Choice.name, $Choice.repo) }
 if ($ModelFolder) { Say ('  model folder {0}: the checkpoint''s files are kept there (settings.json "modelDir"; -NoModelDir for the install folder)' -f $ModelFolder) }
+if (-not $UseW4 -and $SideFiles.Count) { Say '  without the dense W4 side file (settings.json "w4": false; the server starts with --no-w4): writing is about 13-20 % slower and long prompts read more slowly; install.ps1 -W4 fetches it' }
 $CacheFile = Join-Path $ModelsDir '.verified.json'
 $Cache = @{}
 if (Test-Path -LiteralPath $CacheFile) {
@@ -866,6 +931,8 @@ foreach ($f in $Files) {
 # checkpoint's shards) must go, but only once every file of this one is in place, so a failed download or switch
 # leaves the files that worked (as the app's ModelInstaller does)
 $known = @{}; foreach ($f in $Files) { $known[('{0}\{1}' -f $f.dir, $f.name).ToLowerInvariant()] = $true }
+# a side file that is off stays checked in the cache: turning it on again needs no new hash
+foreach ($f in $SideFiles) { $known[('{0}\{1}' -f $f.dir, $f.name).ToLowerInvariant()] = $true }
 # With a model folder the checkpoint's copy in the install folder is no longer read: every checkpoint's files there
 # and any other *.safetensors go, once every file is in place. The files of a model folder that is given up stay.
 if ($ModelFolder -and $Bad.Count -eq 0) {

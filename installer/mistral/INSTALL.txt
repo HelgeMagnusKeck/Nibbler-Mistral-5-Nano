@@ -1,0 +1,39 @@
+Nibbler for Mistral 5 Nano - a server for Mistral 5 Nano 95B-A7B on NVIDIA RTX Spark laptops (preview)
+=====================================================================================================
+https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano
+
+The model is a preview, and so is this server. It is tested on one RTX Spark laptop with a 64 GB GPU share.
+
+What it needs
+  - A Windows 11 on Arm laptop with the NVIDIA N1X (RTX Spark) GPU and 128 GB of memory
+  - A 64 GB GPU share: NVIDIA app > System > Advanced > GPU memory
+  - NVIDIA graphics driver 616.41 or newer
+  - The model, mistralai/NemoChonk-Nano-95B-A7B-Preview from Hugging Face (4 safetensors shards, 63 GB, with
+    params.json and tekken.json). It is not part of this package and keeps its own license, the Mistral 5
+    Ecosystem Open-Weight License.
+
+The easy way: the Nibbler App
+  The Nibbler App (https://github.com/HelgeMagnusKeck/Nibbler-App, 0.3.8 or newer) installs this server and the
+  model for you: in its setup, choose Mistral 5 Nano (or both models). It starts and stops the server, shows its
+  speed and switches between the Qwen and the Mistral server.
+
+By hand
+  1. Unpack this zip to a folder.
+  2. Download the model's files into a folder of your own, for example D:\Models\Mistral-5-Nano.
+  3. In a terminal in the unpacked folder:
+
+     bin\nibbler.exe --models D:\Models\Mistral-5-Nano --port 8086 --slots 8 --ctx 262144 --trunk8 --head8
+         --head-screen --prompt-a8 2 --prompt-moe4 --prompt-t4x2 --kv8 --moe-sparse --mtp 1 --mtp-hot 32768
+         --copy 32 --snapshots 3 --snap-stride 8192
+
+     (one line; these are the Nibbler App's settings). The server answers on http://127.0.0.1:8086 with the
+     OpenAI and Anthropic APIs, and its dashboard is at that address. Loading takes 10 to 20 seconds once the
+     files are in the disk cache, longer the first time. Ctrl+C stops it.
+  bin\nibbler.exe --help lists every option.
+
+Files
+  bin\nibbler.exe          the server
+  LICENSE                  the MIT License (the server's code)
+  THIRD-PARTY-NOTICES.md   what is not Nibbler's work and its licenses
+  package.json             the version
+  SHA256SUMS               the SHA-256 of every file

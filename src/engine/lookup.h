@@ -21,20 +21,35 @@ public:
     void push(int32_t token);
     void push(std::span<const int32_t> tokens);
     std::span<const int32_t> tokens() const { return seq_; }
+    // A side text (RequestSpec::prediction, src/engine/README.md "Prediction field"), set once right after the
+    // prompt: its places count as newer than the prompt's and older than the tokens pushed after it, so the newest-first
+    // walk reaches it before the prompt's many repeats of common tokens and ties go to it. A match never runs across its
+    // ends and proposes only its own next tokens. It is not part of tokens(): the sequence stays prompt + written.
+    void set_side(std::span<const int32_t> side);
 
     // The longest suffix of the sequence that also ends at an earlier position j (newest j on ties), and the tokens
-    // that followed it there: seq[j + 1 .. n - 1] (avail of them; they may overlap the suffix itself).
+    // that followed it there: seq[j + 1 .. n - 1] (avail of them; they may overlap the suffix itself), or with `side`,
+    // side[j + 1 .. end].
     struct Match {
         int length = 0;    // 0: the last token never occurred before
-        int start = 0;     // index of the first proposed token
+        int start = 0;     // index of the first proposed token (in the side text when `side`)
         int avail = 0;
+        bool side = false; // found in the side text
     };
     Match find() const;
+    // The tokens a match proposes (avail of them).
+    std::span<const int32_t> proposal(const Match& m) const {
+        const std::vector<int32_t>& v = m.side ? side_ : seq_;
+        return std::span<const int32_t>(v).subspan(static_cast<size_t>(m.start), static_cast<size_t>(m.avail));
+    }
 
 private:
+    // Places are indices into seq_ (>= 0) or side places k coded as -2 - k; -1: none.
     std::vector<int32_t> seq_;
-    std::vector<int32_t> prev_;                   // previous index with the same token, -1 if none
-    std::unordered_map<int32_t, int32_t> last_;   // token -> its newest index
+    std::vector<int32_t> prev_;                   // previous place with the same token, -1 if none
+    std::vector<int32_t> side_;
+    std::vector<int32_t> side_prev_;              // the same for the side text's places
+    std::unordered_map<int32_t, int32_t> last_;   // token -> its newest place
 };
 
 // How many drafts to offer: maximise the expected tokens per millisecond of the round,

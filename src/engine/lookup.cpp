@@ -10,7 +10,19 @@ namespace fp4::engine {
 void PromptLookup::clear() {
     seq_.clear();
     prev_.clear();
+    side_.clear();
+    side_prev_.clear();
     last_.clear();
+}
+
+void PromptLookup::set_side(std::span<const int32_t> side) {
+    side_.assign(side.begin(), side.end());
+    side_prev_.resize(side_.size());
+    for (size_t k = 0; k < side_.size(); ++k) {
+        const auto it = last_.find(side_[k]);
+        side_prev_[k] = it == last_.end() ? -1 : it->second;
+        last_[side_[k]] = -2 - static_cast<int32_t>(k);
+    }
 }
 
 void PromptLookup::push(int32_t token) {
@@ -27,15 +39,29 @@ void PromptLookup::push(std::span<const int32_t> tokens) {
 PromptLookup::Match PromptLookup::find() const {
     Match best;
     const int n = static_cast<int>(seq_.size());
-    if (n < 2) return best;
+    if (n < 1) return best;
     const int32_t* s = seq_.data();
+    const int32_t* side = side_.data();
+    const int sn = static_cast<int>(side_.size());
     int tries = 0;
-    for (int j = prev_[static_cast<size_t>(n) - 1]; j >= 0 && tries < kMaxTries; j = prev_[static_cast<size_t>(j)], ++tries) {
-        int len = 1;   // s[j] == s[n - 1]
-        while (len < kMaxMatch && j - len >= 0 && s[j - len] == s[n - 1 - len]) ++len;
-        if (len > best.length) {
-            best = {len, j + 1, n - 1 - j};
-            if (len == kMaxMatch) break;
+    for (int32_t p = prev_[static_cast<size_t>(n) - 1]; p != -1 && tries < kMaxTries; ++tries) {
+        int len = 1;   // the token at p equals s[n - 1]
+        if (p >= 0) {
+            const int j = p;
+            while (len < kMaxMatch && j - len >= 0 && s[j - len] == s[n - 1 - len]) ++len;
+            if (len > best.length) {
+                best = {len, j + 1, n - 1 - j, false};
+                if (len == kMaxMatch) break;
+            }
+            p = prev_[static_cast<size_t>(j)];
+        } else {   // a place in the side text: the match stays inside it, and its last token proposes nothing
+            const int k = -2 - p;
+            while (len < kMaxMatch && k - len >= 0 && n - 1 - len >= 0 && side[k - len] == s[n - 1 - len]) ++len;
+            if (k + 1 < sn && len > best.length) {
+                best = {len, k + 1, sn - 1 - k, true};
+                if (len == kMaxMatch) break;
+            }
+            p = side_prev_[static_cast<size_t>(k)];
         }
     }
     return best;

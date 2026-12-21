@@ -32,12 +32,18 @@ Install
                                 is copied), missing ones are downloaded into it, and a copy in the install folder
                                 is removed. A folder with other *.safetensors files is refused.
                                 --no-model-dir: back to the install folder
-     --checkpoint radixark      the other quantized checkpoint (default: nvidia)
+     --no-w4                    without the dense W4 side file (0.8 GB): not downloaded, settings.json "w4": false;
+                                writing is slower (13-20 % faster with it, measured 2026-12-09 on the laptop), and
+                                long prompts read without the prompt options, more slowly. One already there stays. --w4: with it again (downloaded if missing). Without either,
+                                the setting is kept; a first install asks (yes by default)
      --port 8086                another port for the server
      --autostart                start Nibbler with your user session (the installer asks; no by default);
                                 --no-autostart turns it off again
      --unattended               ask nothing;  --verify: check every model file again;  --force: skip failed checks
   Running the installer again repairs or updates an installation; model files that are already right are kept.
+  The model is NVIDIA's checkpoint. An installation with RadixArk's checkpoint (11 shards, earlier versions)
+  gets NVIDIA's in its place: the installer asks, downloads it and then removes RadixArk's files from the
+  install folder. A model folder of your own that holds RadixArk's is refused and left as it is.
 
 Use
   In a terminal:        ~/.local/share/nibbler/start-nibbler.sh           (Ctrl+C stops it)
@@ -63,9 +69,12 @@ Settings
   (requests at once), listen (127.0.0.1; 0.0.0.0 for the local network, then also set apiKey; start-nibbler.sh
   then also prints the address other machines use: "From other machines: http://<address>:8085/") and apiKey. More
   keys, each optional (absent means the server's default): kvGib (conversation cache, GiB), modelDir (the
-  checkpoint's folder when it is not in the install folder; --model-dir above sets it), w4File, promptK8
+  checkpoint's folder when it is not in the install folder; --model-dir above sets it), w4 (false: without the
+  dense W4 side file; --no-w4 / --w4 above set it), w4File, promptK8
   ("on"/"off"), alias, thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists),
-  snapshots (resume points of the conversation cache, 74.4 MiB each; absent: automatic) and buildInfo; the comment at the top of start-nibbler.sh lists all of them. They apply at the next start.
+  snapshots (resume points of the conversation cache, 74.4 MiB each; absent: automatic), ngramSsd (true: the 19 GB n-gram
+  table stays on the SSD behind a page cache of ngramCacheMib MiB, default 1024; writing about 9 % and long reads about
+  15 % slower) and buildInfo; the comment at the top of start-nibbler.sh lists all of them. They apply at the next start.
 
 Uninstall
   ~/.local/share/nibbler/uninstall.sh. It stops the server, removes the service and the program, and asks whether

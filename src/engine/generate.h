@@ -48,6 +48,8 @@ struct GenConfig {
                                         // (output independent of drafting), 1 speculative sampling ("rs": drafts drawn
                                         // from the drafter's q); -1: from NIBBLER_SPEC (match, rs), else 0. The server (engine.cpp) sets 1.
                                         // Greedy requests are the same in both
+    std::vector<int32_t> prediction;    // RequestSpec::prediction: a side text for the lookup drafts (lookup.h
+                                        // set_side), right after the prompt; empty: none
 };
 
 // Where a round's drafts came from.
@@ -117,6 +119,7 @@ public:
     int rounds() const { return rounds_; }
     int64_t drafts_offered() const { return offered_; }
     int64_t drafts_accepted() const { return accepted_; }
+    int64_t prediction_accepted() const { return pred_kept_; }   // of those: drafts proposed from GenConfig::prediction
     int rounds_of(int source) const { return by_source_[source]; }
     std::span<const int32_t> sequence() const { return lookup_.tokens(); }
 
@@ -148,6 +151,7 @@ private:
     int generated_ = 0, rounds_ = 0;
     int by_source_[3]{};
     int64_t offered_ = 0, accepted_ = 0;
+    int64_t pred_kept_ = 0;             // kept drafts that came from the prediction (a lookup match in the side text)
     std::vector<int32_t> rows_;
     // the plan of the round in flight (plan -> finish)
     Proposal plan_{};

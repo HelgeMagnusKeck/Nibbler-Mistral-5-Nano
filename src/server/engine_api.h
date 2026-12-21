@@ -4,6 +4,7 @@
 // Mistral 5 Nano's tekken ids (src/text/tokenizer.h text::tekken).
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <expected>
@@ -109,9 +110,11 @@ struct RequestSpec {
     // cache (no match, no snapshots, the conversation is not kept), so a benchmark's cold reads do not push real
     // conversations out. True: the cache as always.
     bool cache_prompt = true;
-    // OpenAI's `prediction` (2026-12-20), tokenized: text the answer is expected to repeat largely (an edited file).
-    // An engine with copy drafts copies from it as from the prompt; drafts are only checked against the tokens the
-    // model chooses, so the tokens never change. Empty: none. Engines without copy drafts ignore it.
+    // OpenAI's `prediction` (predicted outputs, 2026-12-20), tokenized: text the answer is expected to repeat largely
+    // (an edited file). An engine with copy drafts copies from it as from the prompt (Qwen: the prompt-lookup drafts,
+    // src/engine/README.md "Prediction field"; Mistral 5 Nano: --copy, src/nano/README.md); drafts are only checked
+    // against the tokens the model chooses, so the tokens never change. Empty: none. Engines without copy drafts
+    // ignore it.
     std::span<const int32_t> prediction;
 };
 
@@ -121,6 +124,63 @@ enum class FinishReason : uint8_t {
     cancelled,  // cancel(): nothing was delivered after the round the flag was latched in (A12)
     error,      // the engine failed; Finish::error says why
 };
+
+// Where a request's prompt left the cached conversation it continues before the point the model's own text reached
+// (docs/LEVERS.md 47, src/server/README.md "Cache divergence"): a client that sends earlier turns back changed, or a
+// template that renders them other than the model wrote them, makes the cache match only up to the first difference,
+// and the rest is read again. The engine fills it in for every request whose lookup found such a conversation; the
+// server logs it with NIBBLER_CACHE_TRACE=1 (the snippets are conversation text: the local log only).
+struct CacheDivergence {
+    static constexpr int kBefore = 4, kSnip = 16;
+    int32_t ideal = -1;           // < 0: none. The conversation's length: its prompt + the reply the model wrote (all
+                                  // but the last token, which the next turn reads again): where a client that sends
+                                  // everything back unchanged resumes
+    int32_t at = 0;               // the first position where the prompt's ids differ from the conversation's
+    int32_t prompt = 0;           // the conversation's own prompt length: at >= prompt lies in its last reply
+    int32_t end = 0;              // where the conversation's text ends in the new prompt (its last tokens found again
+                                  // after `at`; else min(ideal, prompt size)): the part a client that changed nothing
+                                  // would not have had read
+    int32_t resume = 0;           // where the read restarted (the cache's snapshot at or before `at`)
+    int32_t lost = 0;             // end - resume: tokens read again that the cache held before the change
+    // ids from at - before_n: the conversation's and the new prompt's (equal for the first before_n)
+    int32_t before_n = 0, cached_n = 0, fresh_n = 0;
+    std::array<int32_t, kSnip> cached{}, fresh{};
+};
+
+// The divergence of `prompt` from a cached conversation (`cached`, whose own prompt had `conv_prompt` ids) given their
+// common prefix `lcp` (the cache's match computes it anyway). None (ideal -1) when the prompt continues the whole
+// conversation, or is a prefix of it (a retry), or is not this conversation's next turn: then the difference lies
+// before the conversation's last reply and that reply's last ids do not come back later in the prompt (another
+// conversation that shares a system prompt, an edit that threw the rest away). Costs nothing on the normal path; on a
+// divergence one scan of the prompt for the reply's last ids. resume and lost are the caller's.
+inline CacheDivergence cache_divergence(std::span<const int32_t> cached, int32_t conv_prompt,
+                                        std::span<const int32_t> prompt, int32_t lcp) {
+    CacheDivergence d;
+    const auto n = static_cast<int32_t>(cached.size()), p = static_cast<int32_t>(prompt.size());
+    if (lcp >= n || lcp >= p || n <= 0) return d;
+    constexpr int32_t kTail = 12;   // the reply's last ids: long enough not to turn up by chance in other text
+    const int32_t k = std::min(kTail, n - lcp - 1);
+    int32_t end = -1;
+    if (k >= 8) {
+        const std::span<const int32_t> tail = cached.subspan(static_cast<size_t>(n - k));
+        for (int32_t q = lcp + 1; q + k <= p && end < 0; ++q)
+            if (prompt[static_cast<size_t>(q)] == tail[0] &&
+                std::equal(tail.begin(), tail.end(), prompt.begin() + q))
+                end = q + k;
+    }
+    if (end < 0) {
+        if (lcp < conv_prompt) return d;   // not this conversation's next turn (see above)
+        end = std::min(n, p);
+    }
+    d.ideal = n, d.at = lcp, d.prompt = conv_prompt, d.end = end;
+    d.before_n = std::min(lcp, CacheDivergence::kBefore);
+    const int32_t from = lcp - d.before_n;
+    d.cached_n = std::min(n - from, CacheDivergence::kSnip);
+    d.fresh_n = std::min(p - from, CacheDivergence::kSnip);
+    std::copy_n(cached.begin() + from, d.cached_n, d.cached.begin());
+    std::copy_n(prompt.begin() + from, d.fresh_n, d.fresh.begin());
+    return d;
+}
 
 // The end of a request with the engine's own clocks (S14 2.13): prompt_ms covers the read of the prompt tokens
 // that were not cached; predicted_ms runs from the start of decoding to the end; decoded_n is the engine's own
@@ -138,6 +198,8 @@ struct Finish {
     int32_t prediction_accepted = 0;  // of draft_accepted: drafts copied from RequestSpec::prediction and kept
     bool clocks = true;             // false: no timings are reported for this request
     const char* error = nullptr;    // FinishReason::error: a static sentence
+    CacheDivergence divergence{};   // lever 47 (2026-12-20): a trailing member with defaults (an engine that leaves it:
+                                    // none)
 };
 
 // While the prompt is read: tokens processed so far (the cached part counted in), out of total.
@@ -196,11 +258,16 @@ struct CacheStatus {
     int64_t evictions = 0;                        // conversations dropped (or moved to the host tier) for room
     int64_t snapshots_taken = 0;
     // why (ConvCache::Stats): hits in place / branched; evictions for a snapshot entry / KV pages, and of those the
-    // conversations a later request had branched off; older snapshots let go inside a conversation
+    // conversations a later request had branched off; older snapshots let go inside a conversation; entries a full
+    // pool took from idle conversations instead of evicting one (each keeps the one its next turn resumes from)
     int64_t takeovers = 0, forks = 0, evictions_snapshots = 0, evictions_pages = 0, evictions_branched = 0;
-    int64_t snapshots_thinned = 0;
+    int64_t snapshots_thinned = 0, snapshots_dropped = 0;
     int32_t host_conversations = 0;               // host tier (--host-cache-gib): conversations kept there now
     int64_t host_saves = 0, host_restores = 0;    // copies out and back
+    // lever 47 (CacheDivergence): requests that left the conversation they continue before its ideal point, the tokens
+    // that cost (CacheDivergence::lost, summed), and the newest one's positions (-1: none yet)
+    int64_t divergences = 0, divergence_tokens_lost = 0;
+    int32_t divergence_last_at = -1, divergence_last_ideal = -1;
 };
 
 // A copy, cheap enough to take for every status request (about 5 KB, no allocation).
@@ -211,6 +278,12 @@ struct StatusSnapshot {
     int32_t queued = 0;             // submitted requests waiting for a slot
     std::array<SlotStatus, kMaxSlots> slots{};
     CacheStatus cache{};            // 2026-12-20: a trailing member with defaults (an engine that leaves it: zeros)
+    bool dense_w4 = true;           // 2026-12-20: false when the dense W4 side file is not in use (--no-w4, or missing
+                                    // or wrong): /props nibbler.dense_w4, the dashboard says what it costs
+    // --ngram-ssd (all 0 without it): 4 KiB table pages requested, served from the page cache, read from the SSD,
+    // and the host microseconds spent staging rows, since start
+    bool ngram_ssd = false;
+    uint64_t ngram_pages = 0, ngram_hits = 0, ngram_reads = 0, ngram_us = 0;
 };
 
 // The engine's settings. nibbler.exe fills model_dir, max_context, slots and kv_gib for the Mistral 5 Nano engine;
@@ -219,26 +292,35 @@ struct Settings {
     std::string model_dir;          // the checkpoint folder (Mistral 5 Nano: params.json, tekken.json, the shards)
     std::string drafter_dir;        // Qwen: the DFlash 2 drafter folder
     std::string w4_file;            // Qwen: the dense_w4 side file (NIBBLER_W4_FILE overrides it)
+    bool w4 = true;                 // Qwen: false: dense_w4 off on purpose (--no-w4, settings.json "w4": false;
+                                    // CoreOptions::w4_off): the side file is not opened or hashed, no warning; the
+                                    // dense matrices stay K8 / BF16 as without the file. Wins over w4_file and
+                                    // NIBBLER_W4_FILE
     int32_t max_context = 524288;
     int32_t slots = 8;
     double kv_gib = 0;              // the KV pool (the conversation cache) in GiB; 0: auto, from the free GPU share
     int32_t prompt_chunk = 0;       // largest prompt chunk in rows; 0: the engine's default (8,192). 16,384 reads long
                                     // prompts in half as many chunks for ~1.2 GB more GPU memory (the KV pool gets less)
-    bool kv8 = false;               // the conversation cache as 8-bit codes (kStageKv8, gate-passed): long prompts read
-                                    // faster and twice the context fits, writing speed about the same (2026-12-16)
-    bool prompt_r16 = false;        // long prompts' chunks keep the hyper-connection streams in BF16 (CoreOptions::
-                                    // prompt_r16): reads long prompts faster, changes the numbers slightly; false: the
-                                    // engine's default (off; NIBBLER_PROMPT_R16=1 turns it on)
-    bool prompt_hc2 = false;        // with prompt_r16: the faster hyper-connection kernels in long prompts' chunks
-                                    // (CoreOptions::prompt_hc2); false: the engine's default (off unless
-                                    // NIBBLER_PROMPT_HC2=1)
-    bool prompt_a16 = false;        // long prompts' attention with q and P at 16 bits (CoreOptions::prompt_a16; needs
-                                    // kv8): the 8-bit prompt chunks only; false: the engine's default (off unless
-                                    // NIBBLER_PROMPT_A16=1)
-    bool prompt_gdnc = false;       // prompt chunks run the GDN scan in chunked form on tensor cores (CoreOptions::
+    int32_t kv8 = -1;               // the conversation cache as 8-bit codes (kStageKv8, gate-passed): long prompts read
+                                    // faster and 1.86x the context fits, writing speed about the same (2026-12-16); the
+                                    // server's default since 2026-12-20 (docs/LEVERS.md 40): 1 on, 0 off (16-bit), -1: on
+                                    // unless NIBBLER_KV8 is set, which then decides (serve_stage2)
+    // The four prompt options below, Key16, wide copy rounds and snap_stride are the server's defaults since
+    // 2026-12-20 (docs/LEVERS.md 39, 41, 42): -1 means on (128 rows, 8,192 tokens) unless the option's environment
+    // variable is set, which then decides as the core reads it; 0 turns them off, 1 (or a number) on.
+    int32_t prompt_r16 = -1;        // long prompts' chunks keep the hyper-connection streams in BF16 (CoreOptions::
+                                    // prompt_r16, gate-passed): reads long prompts faster, changes the numbers
+                                    // slightly; 1 on, 0 off, -1: on unless NIBBLER_PROMPT_R16 is set
+    int32_t prompt_hc2 = -1;        // with prompt_r16: the faster hyper-connection kernels in long prompts' chunks
+                                    // (CoreOptions::prompt_hc2, gate-passed); 1 on, 0 off, -1: on unless
+                                    // NIBBLER_PROMPT_HC2 is set
+    int32_t prompt_a16 = -1;        // long prompts' attention with q and P at 16 bits (CoreOptions::prompt_a16, gate-
+                                    // passed; it acts only with kv8): the 8-bit prompt chunks only; 1 on, 0 off, -1:
+                                    // on unless NIBBLER_PROMPT_A16 is set
+    int32_t prompt_gdnc = -1;       // prompt chunks run the GDN scan in chunked form on tensor cores (CoreOptions::
                                     // prompt_gdnc, gate-passed 2026-12-16): the 8-bit prompt chunks only (reads of
-                                    // prompt_k8_min tokens and more); false: the engine's default (off unless
-                                    // NIBBLER_PROMPT_GDNC=1)
+                                    // prompt_k8_min tokens and more); 1 on, 0 off, -1: on unless NIBBLER_PROMPT_GDNC
+                                    // is set
     int32_t prompt_k4x2 = -1;       // the 8-bit prompt chunks run the routed experts with two 4-bit terms per
                                     // activation (CoreOptions::prompt_k4x2): reads long prompts faster, closer to
                                     // 16-bit than 8-bit inputs; 1 on, 0 off, -1: the engine's default (on unless
@@ -246,7 +328,7 @@ struct Settings {
     int32_t copy_wide = -1;         // wide copy rounds (CoreOptions::wide): after a confirmed copy from the prompt a
                                     // one-slot round may verify up to this many rows (0 off, 64, 128): with 128
                                     // rewrites and edits +8-61 %, other writing unchanged; greedy the same tokens,
-                                    // sampled the same distribution (2026-12-17); -1: NIBBLER_COPY_WIDE, else off
+                                    // sampled the same distribution (2026-12-17); -1: NIBBLER_COPY_WIDE, else 128
     double prompt_slice_ms = -1;    // prompt work between two decode rounds while other slots write (BatchConfig::
                                     // prompt_slice_ms, 2026-12-20): the reading slot goes on with further chunk parts
                                     // until this many ms have passed; 0: one chunk part (4 layers) per decode round,
@@ -255,14 +337,14 @@ struct Settings {
     int32_t snap_stride = -1;       // snapshots along long reads (BatchConfig::snap_stride, 2026-12-17): a snapshot
                                     // every this many tokens of a read and where a prompt leaves the cached prefix, so
                                     // a new question about the same long document resumes near its end (0 off);
-                                    // -1: NIBBLER_SNAP_STRIDE, else off
+                                    // -1: NIBBLER_SNAP_STRIDE, else 8,192
     double host_cache_gib = -1;     // the conversation cache's host tier (CoreOptions::host_cache_gib): GiB of pinned
                                     // Windows RAM for conversations evicted from the GPU pool, copied back instead of
                                     // read again, same tokens (2026-12-17); 0 off; -1: NIBBLER_HOST_CACHE_GIB, else off
-    bool qsa_key16 = false;         // Key16 (CoreOptions::qsa_key16): an f16 copy of the attention index keys (660 B
+    int32_t qsa_key16 = -1;         // Key16 (CoreOptions::qsa_key16): an f16 copy of the attention index keys (660 B
                                     // per token inside the KV pool) from which decode selects the same keys with fewer
-                                    // bytes: faster writing at long context, same tokens (2026-12-17); false: the
-                                    // engine's default (off unless NIBBLER_QSA_KEY16=1)
+                                    // bytes: faster writing at long context, same tokens (2026-12-17); 1 on, 0 off,
+                                    // -1: on unless NIBBLER_QSA_KEY16 is set
     int32_t prompt_k8_min = -1;     // prompts of this many tokens and more read on the 8-bit path (CoreOptions::
                                     // prompt_k8_min; 0: every prompt): lower reads short prompts faster, writing speed
                                     // about the same (2026-12-16); -1: the engine's default (4,096, or
@@ -274,6 +356,8 @@ struct Settings {
                                     // GPU share instead of pinned Windows RAM (CoreOptions::tables_gpu): experimental, for 64 GB
                                     // machines, whose GPU maps too little of Windows' RAM; same tokens. false: the
                                     // engine's default (off unless NIBBLER_TABLES_GPU=1)
+    bool ngram_ssd = false;         // the PLE n-gram table stays on the SSD (engine::CoreOptions::ngram_ssd)
+    int32_t ngram_cache_mib = 1024; // its page cache
 };
 
 // The model view (GET /api/routes, src/server/README.md "Model view"): per token a decode round ran through the model,

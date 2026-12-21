@@ -1,8 +1,10 @@
 # public-commit.ps1 - prepares the next commit of the public GitHub repository in a temporary folder and pushes
 # nothing. export.ps1 writes the cleaned tree of a commit (it fails if a private string is left), a fresh clone of
 # the public repository takes the tree over (robocopy /MIR, its .git kept), and the commit gets the author of the
-# clone's last commit: the owner's name with the GitHub noreply address, never this machine's git identity. There is
-# no permanent copy of the public tree on the build machine. The owner pushes when publishing (docs\release.md).
+# public repository's first commit: the owner's name with the GitHub noreply address, never this machine's git identity.
+# It refuses when the public branch has a commit the source lacks (an outside pull request not yet brought over),
+# since the new tree would undo it. There is no permanent copy of the public tree on the build machine. The owner
+# pushes when publishing (docs\release.md).
 # Plain ASCII source; runs in Windows PowerShell 5.1 and pwsh 7.
 #   public-commit.ps1 -Message "Nibbler 0.1.3"
 #   public-commit.ps1 -Message "README: ..." -Commit master -ModelDir <models>\qwen4-nvfp4
@@ -73,22 +75,41 @@ if ($Clone) {
     if ($LASTEXITCODE -ne 0) { Say "git checkout $Branch failed. Folder: $Work" Red; exit 1 }
 }
 
-# 3. The clone's files become the export's (added, changed and deleted files; .git stays)
+# 3. The publishing identity, and no outside commit lost. The identity is the author of the repository's first commit,
+# the owner's name with the GitHub noreply address (a contributor's commit merged with a merge commit keeps the
+# contributor's own noreply address as author and committer, so "the newest such commit" would pick the contributor).
+# Every commit committed under another address (an outside pull request, an edit on GitHub's website) must already be
+# in the source commit's history, brought over with `git cherry-pick -x` (its "cherry picked from commit <sha>" line):
+# the tree below replaces the whole public tree and would undo it otherwise.
+$root = ((& git -C $pub log --max-parents=0 --format='%an%x09%ae' | Out-String) -split "`n")[0].TrimEnd("`r").Split("`t")
+$name = $root[0]; $mail = if ($root.Count -eq 2) { $root[1] } else { '' }
+if ($mail -notlike '*@users.noreply.github.com') { Say "The public repository's first commit has no GitHub noreply author address; not committing. Folder: $Work" Red; exit 1 }
+$repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$missing = @()
+foreach ($l in (& git -C $pub log --no-merges --format='%H%x09%ce%x09%an%x09%s' | Out-String) -split "`n") {
+    $f = $l.TrimEnd("`r").Split("`t")
+    if ($f.Count -lt 4 -or $f[1] -eq $mail) { continue }
+    $hit = (& git -C $repo log $Commit -1 --format=%H -F --grep "cherry picked from commit $($f[0])" | Out-String).Trim()
+    if (-not $hit) { $missing += "  $($f[0].Substring(0, 12))  $($f[2]): $($f[3])" }
+}
+if ($missing.Count) {
+    Say "The public branch has commits the source does not ($Commit); this commit would undo them:" Red
+    $missing | ForEach-Object { Say $_ Red }
+    Say "Bring each over first: git fetch $Remote $Branch; git cherry-pick -x <sha> (docs\release.md, Outside contributions). Folder: $Work" Red
+    exit 1
+}
+
+# 4. The clone's files become the export's (added, changed and deleted files; .git stays)
 & robocopy $tree $pub /MIR /XD .git /NFL /NDL /NJH /NJS /NP | Out-Null
 if ($LASTEXITCODE -ge 8) { Say "robocopy failed (exit $LASTEXITCODE). Folder: $Work" Red; exit 1 }
 
-# 4. The commit, with the source commit's file modes and the author of the public history's last commit that is not a
-# merge (a GitHub noreply address only; the owner's pull request merges carry the address GitHub has for the account)
+# 5. The commit, with the source commit's file modes and the publishing identity of step 3
 & git -C $pub add -A
-$modes = Set-SourceModes (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) $Commit $pub
+$modes = Set-SourceModes $repo $Commit $pub
 if ($null -eq $modes) { Say "Setting the file modes failed. Folder: $Work" Red; exit 1 }
 foreach ($m in $modes) { Say "  mode $m" }
 if (-not (& git -C $pub status --porcelain)) { Say 'The public repository already has this tree: nothing to commit.' Yellow; exit 0 }
-$name = (& git -C $pub log -1 --no-merges --format=%an | Out-String).Trim()
-$mail = (& git -C $pub log -1 --no-merges --format=%ae | Out-String).Trim()
-if ($mail -notlike '*@users.noreply.github.com') {
-    Say "The last public commit's author address is not a GitHub noreply address; not committing. Folder: $Work" Red; exit 1
-}
+
 & git -C $pub -c "user.name=$name" -c "user.email=$mail" commit -q -m $Message
 if ($LASTEXITCODE -ne 0) { Say "git commit failed. Folder: $Work" Red; exit 1 }
 

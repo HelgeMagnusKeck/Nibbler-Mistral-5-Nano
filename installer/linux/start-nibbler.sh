@@ -16,9 +16,11 @@
 # that holds the checkpoint's files when they are not in models/qwen4-nvfp4: --model-dir), promptK8 ("on"/"off":
 # NIBBLER_PROMPT_K8), alias, images (false: --no-vision), imageMaxPixels, imageCacheMib, imageFetch (false:
 # --no-image-fetch), thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists), buildInfo,
-# promptChunk, kv8, promptR16, promptHc2, promptGdnc, promptK4x2 (false: --no-prompt-k4x2), promptA16, promptK8Min,
-# copyWide, snapStride, promptSliceMs, hostCacheGib, qsaKey16, tablesGpu (experimental, for 64 GB machines), snapshots
-# (entries; absent: auto). A key that is absent leaves the server's default.
+# promptChunk, kv8, promptR16, promptHc2, promptGdnc, promptK4x2, promptA16 and qsaKey16 (false: --no-prompt-r16 ..
+# --no-qsa-key16; the server's default is on for all six since 2026-12-20), promptK8Min, copyWide and snapStride (0:
+# off; absent: the server's 128 rows and 8,192 tokens), promptSliceMs, hostCacheGib, tablesGpu (experimental, for 64 GB
+# machines), ngramSsd (true: --ngram-ssd, the n-gram table on the SSD) and ngramCacheMib (MiB, with ngramSsd), snapshots (entries; absent: auto), w4 (false: --no-w4, the dense W4 side file is not read; absent or true:
+# it is used). A key that is absent leaves the server's default.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -80,20 +82,29 @@ kv = number(s.get('kvGib'), float)
 if kv and kv > 0: a += ['--kv-gib', text(kv)]
 chunk = number(s.get('promptChunk'), int)
 if chunk and chunk > 0: a += ['--prompt-chunk', chunk]
-if s.get('kv8') is True: a += ['--kv8']
-if s.get('promptR16') is True: a += ['--prompt-r16']
-if s.get('promptHc2') is True: a += ['--prompt-hc2']
-if s.get('promptGdnc') is True: a += ['--prompt-gdnc']
+# on by default since 2026-12-20 (as promptK4x2 since 0.4.2): true says so, false turns it off
+def switch(key, flag):
+    global a
+    if s.get(key) is True: a += [flag]
+    elif s.get(key) is False: a += [flag.replace('--', '--no-', 1)]
+switch('kv8', '--kv8')
+switch('promptR16', '--prompt-r16')
+switch('promptHc2', '--prompt-hc2')
+switch('promptGdnc', '--prompt-gdnc')
 if s.get('promptK4x2') is False: a += ['--no-prompt-k4x2']
-if s.get('promptA16') is True: a += ['--prompt-a16']
+switch('promptA16', '--prompt-a16')
 wide = number(s.get('copyWide'), int)
-if wide and wide > 0: a += ['--copy-wide', wide]
+if wide is not None and wide >= 0: a += ['--copy-wide', wide]
 stride = number(s.get('snapStride'), int)
-if stride and stride > 0: a += ['--snap-stride', stride]
+if stride is not None and stride >= 0: a += ['--snap-stride', stride]
 slice_ms = number(s.get('promptSliceMs'), float)
 if slice_ms and slice_ms > 0: a += ['--prompt-slice-ms', text(slice_ms)]
-if s.get('qsaKey16') is True: a += ['--qsa-key16']
+switch('qsaKey16', '--qsa-key16')
 if s.get('tablesGpu') is True: a += ['--tables-gpu']
+if s.get('ngramSsd') is True:
+    a += ['--ngram-ssd']
+    cache_mib = number(s.get('ngramCacheMib'), int)
+    if cache_mib and cache_mib > 0: a += ['--ngram-cache-mib', cache_mib]
 snaps = number(s.get('snapshots'), int)
 if snaps is not None and snaps >= 0: a += ['--snapshots', snaps]
 k8min = number(s.get('promptK8Min'), int)
@@ -107,8 +118,10 @@ if fake:
 else:
     a += ['--models', models]
     if model_dir: a += ['--model-dir', model_dir]
+    # without the side file on purpose (install.sh --no-w4, the app's setup): no --w4-file, no note about it
+    if s.get('w4') is False: a += ['--no-w4']
     # a missing side file is not fatal: the server then reads the models root's own W4 file
-    if w4:
+    elif w4:
         if os.path.isfile(w4): a += ['--w4-file', w4]
         else: notes.append('Note: the W4 file %s does not exist; the server uses the one in its models folder.' % w4)
 # the rest of nibbler's options; a key that is absent leaves the server's default (0 is a value: thinkingLoop 0 and

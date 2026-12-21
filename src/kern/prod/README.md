@@ -924,6 +924,95 @@ fewer tokens per round (v1's first session: -0.1 %). On new code, equal runs dif
   interval above zero) and the speed bar (C# -13 % and JS -9 %, drafts kept -2.4 / -1.4 points; C++ even). Neither
   public file matches the default yet. `kW4DefaultFile` / `kW4DefaultSha` stay on the default file.
 
+### W4 side file from public text, v3: a bigger mix, and the gap measured again (2026-12-20, branch pr-w4pub3): passes both bars
+
+Aim: docs/LEVERS.md lever 2, a public side file as good as the private one (`w4-own-20261209-full`, 41af76fd...,
+fitted on a corpus with Claude Code transcripts that is not published). Installs load v1 (5c2bc46f...). Build pw4
+(master 7ba1965), serving set + dense_w4 with the default skip list throughout; only the 77 loaded matrices are compared.
+
+**Why the private file looked better: mostly noise.** Measured again before anything new was fitted:
+
+- The pipeline reproduces: v1's corpus halves read again by `w4_calib` and solved again give v1's values exactly; the
+  gate reproduces both files' numbers above to the last digit (private +0.00038, v1 +0.00460 forced output dNLL).
+- The two files are different GPTQ solutions of equal size: |private - v1| is 0.08 of |W| per matrix while each one's
+  error is 0.096 of |W|; 23-26 % of the code bytes and 4-7 % of the E4M3 scales differ, evenly over all types.
+- Drafts kept over many prompts (`tools/w4cal/draftprobe.py`, new): the app's three new-code prompts (1,536 tokens)
+  plus 24 held-out ones (12 other tasks x C++ / C# / JS, 1,024 tokens), the app's request body (seed 42, default
+  sampling, no thinking), branch server on the installed NVIDIA checkpoint, `--ctx 65536 --slots 2`. Equal runs of
+  one file and prompt differ by up to 0.8 tokens per round (C++ 01 with v1: 4.11 and 3.28), so three prompts cannot
+  show a 6-10 % gap. A B B A (private, v1, v1, private), tokens per round over the 27 prompts: 3.90 / 3.89 / 3.83 /
+  3.87; drafts kept 59.0 / 58.3 / 59.1 / 58.7 %; the three speed-test prompts alone 3.97 / 4.37 / 4.02 / 3.90. With
+  the second session below (four runs of each): v1 - private -0.8 % tokens per round (standard error 1.7 %): no gap.
+- Layer-wise proxy tr(D H D^T) / tr(W H W^T) on Hessians of held-out model text (the 27 answers above, 30,893
+  tokens): v1 is 0.87-0.89 x the private file's in every type (per layer 0.84-0.90), so on the text the speed bar
+  writes, v1's values are the closer ones.
+- The gate gap (forced output dNLL, v1 - private +0.0042 [+0.0001, +0.0082], `tools/w4cal/paired.py`, new) by group
+  of output positions: score +0.0075 over 1,941 positions (of it the English and German essays inside a JSON string,
+  one document each: v1 0.000 / +0.017 against -0.012 / -0.008, single-document intervals +-0.02-0.03; the two code
+  documents favour v1), code +0.011 (437), copy +0.0009 (1,622), prose -0.0007, chat and document Q&A -0.0012. Two or
+  three documents carry it; the steadier numbers favour v1 (KLD < 2048 -0.0015, all positions -0.0012).
+
+**Corpus v3** (public text only: no transcripts, no user documents, nothing from this machine beyond this repo's
+tracked files; manifests with relative names in `D:\Models\w4-pub3-20261220\calib\`). Three parts, Hessians per part
+(`NIBBLER_W4_HESS_SET=gdn_in,attn_in,attn_o`, the kinds the 77 loaded matrices read), summed by rows:
+
+| Part | What | Tokens read (A / B) |
+| --- | --- | --- |
+| v1 | v1's corpus unchanged (stdlib, pydoc, Nibbler, 518K model-written tokens) | 540,727 / 535,081 |
+| pub | `corpus.py --pub-root` (new source (e)): 15 public repositories, release tarballs of a tag (curl.exe): Newtonsoft.Json, Humanizer, Polly (C#), lodash, express, axios (JS), zod, ky (TS), fmt (C++), ripgrep (Rust), cobra (Go), gson (Java), the Rust book in English, German (rustbook-de) and Chinese (trpl-zh-cn); MIT, BSD-3-Clause, Apache-2.0 | 300,246 / 316,913 |
+| gen3 | `generate3.py` (new; server with dense_w4 off, 8 at once): 211 of its 330 conversations, 485,421 tokens written: new code in the speed test's form (70, tasks not among draftprobe's), multi-turn code edits returning whole files (42), JSON answers (35), long-document Q&A 4K-12K tokens incl. German / Chinese chapters (43), agent sessions of up to 14 requests on the stdlib, Nibbler and the public repositories (38); long categories in pieces of up to 48,000 characters, read with `w4_calib --seq 16384` | 564,658 / 557,905 |
+
+2,815,530 tokens in all (v1: 1,075,808). Solver as before (`w4cal.py`, damp 0.1, offsets -4..+1; new: `NIBBLER_MODEL_DIR`
+for the checkpoint, `<dir>@<w>` weights a Hessian folder), types gdn_in, attn_q/k/v/ik, attn_o (80 matrices,
+430 s); gdn_out and the shared expert, which the skip list keeps K8, are v1's bytes (`--merge`).
+
+Gate (paired = candidate - private on the same blocks, 90 %; free: output dNLL (95 % bound), safe steps lost):
+
+| | private | v1 | v1 + pub (97e840cc...) | **v3: v1 + pub + gen3 (7c48f390...)** |
+| --- | --- | --- | --- | --- |
+| forced output dNLL | +0.0004 | +0.0046 | +0.0031 | **+0.0035** |
+| paired - private | | +0.0042 [+0.0001, +0.0082] | +0.0027 [-0.0025, +0.0076] | +0.0031 [-0.0011, +0.0074] |
+| forced mean KLD < 2048 | 0.0330 | 0.0315 | 0.0318 | **0.0302** (paired -0.0028 [-0.0061, +0.0004]) |
+| forced dNLL, all positions | -0.0215 | -0.0226 | -0.0230 | **-0.0284** (paired -0.0069 [-0.0114, -0.0023]) |
+| forced top-1, F decided | 0.9942 | 0.9942 | | 0.9946 |
+| free output dNLL (95 % bound) | -0.0012 (+0.0083) | -0.0032 (+0.0083) | -0.0035 (+0.0051) | -0.0013 (+0.0107) |
+| free safe steps lost | 0.57 % (24) | 0.83 % (35) | 0.67 % (28) | 0.83 % (35) |
+| free gate | PASS | PASS | PASS | PASS |
+| proxy on held-out new code (x private) | 1 | 0.87-0.89 | 0.87-0.89 | 0.86-0.89 |
+
+v3 is within the budget (+0.0035 <= +0.005, free gate passes) and closer to stage 1 than the private file on every
+steady number (KLD, all positions, top-1); on the budget's output positions it is +0.0031 behind, an interval that
+includes zero (by group: score +0.0096, prose +0.0033; code -0.0052, chat and document Q&A -0.0060, copy 0.000).
+Identity with v3: `forward_tests window` 17,968 checks, `gate_probe identity`: pass.
+
+Speed bar (draftprobe, one session, order private, v3, v1, v1, v3, private, 15 s pauses; means of the two runs):
+
+| | private | v3 | v1 |
+| --- | --- | --- | --- |
+| 27 prompts: tokens per round | 3.896 | 3.982 (+2.2 %) | 3.812 (-2.2 %) |
+| 27 prompts: drafts kept | 60.0 % | 60.6 % | 58.8 % |
+| 27 prompts: tok/s | 223.6 | 224.1 | 213.0 |
+| speed test's 3 prompts: tok/s | 232.8 | 243.5 (+4.6 %) | 226.3 |
+| speed test's 3 prompts: tokens per round / kept | 3.98 / 62.0 % | 4.16 / 64.6 % | 4.13 / 61.5 % |
+| C++ / C# / JS new code tok/s | 216.9 / 224.2 / 257.4 | 224.7 / 241.0 / 265.0 | 195.4 / 254.8 / 228.8 |
+
+Per prompt (the two runs averaged), v3 - private +3.0 % tokens per round (standard error 1.5 %), v3 - v1 +0.17
+tokens per round (standard error 0.055). tok/s moves with the machine (other agents' builds: v1's two runs 241 and 212
+on the speed-test prompts at the same tokens per round), so tokens per round is the number to read.
+
+- Result: v3 passes both bars: the quality budget, and at least the private file's drafts kept on new code (on the
+  three speed-test prompts and on the 24 held-out ones). File `D:\Models\w4-pub3-20261220\dense-nvfp4.safetensors`
+  (764,667,344 bytes, sha256 7c48f3905f74ca8b83eb083b028b1a5b640f305d33f3d1b35b853142af11ef3b, the default's 780
+  tensor names and shapes), public manifest `dense-nvfp4.manifest.json` next to it (relative names only) and `calib\`
+  (the three corpus parts with their manifests, generate3's JSONL).
+- Shipped 2026-12-20 (branch pr-w4ship): the file, its manifest and the four corpus manifests (not the texts) are on
+  Hugging Face (HelgeKeck/Qwen4-35B-A3B-NVFP4-Nibbler, model card `installer/hf/README.md`), the hash is in core.cpp
+  `kW4Known` beside v1's and the private file's, and installer/models.json pins the new commit. Installs of older
+  releases keep downloading v1 from their pinned commit.
+- Not done: the other 119 of generate3's 330 conversations (another ~250K written tokens) and weighting the parts
+  (`@w`); the speed bar at 2 / 4 / 8 requests and on rewrites (rewrites copy, the drafts do not depend on the file
+  there: v1's sessions above).
+
 ## A4 rows: NVFP4 weights x two-term NVFP4 activation rows (`a4.cuh`, `a4.cu`; 2026-12-18, src/nano `prompt_t4x2`)
 
 ```cpp

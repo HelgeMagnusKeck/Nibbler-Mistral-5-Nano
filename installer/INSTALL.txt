@@ -28,11 +28,18 @@ Install
                                is copied), missing ones are downloaded into it, and a copy in the install folder
                                is removed. A folder with other *.safetensors files is refused.
                                -NoModelDir: back to the install folder
+     -NoW4                     without the dense W4 side file (0.8 GB): not downloaded, settings.json "w4": false;
+                               writing is slower (13-20 % faster with it, measured 2026-12-09), and long prompts
+                               read without the prompt options, more slowly. One already there stays. -W4: with it again (downloaded if missing). Without either, the setting is
+                               kept; a first install asks (yes by default)
      -Port 8086                another port for the server
      -DesktopShortcuts         Start and Stop on the desktop too;  -NoShortcuts: no shortcuts at all
      -Autostart                start Nibbler when you sign in to Windows (the installer asks; no by default)
      -Unattended               ask nothing;  -Verify: check every model file again;  -Force: skip failed checks
   Running the installer again repairs or updates an installation; model files that are already right are kept.
+  The model is NVIDIA's checkpoint. An installation with RadixArk's checkpoint (11 shards, earlier versions)
+  gets NVIDIA's in its place: the installer asks, downloads it and then removes RadixArk's files from the
+  install folder. A model folder of your own that holds RadixArk's is refused and left as it is.
 
 Use
   Start Menu > Nibbler > Start Nibbler. The model loads in about 10-15 s; the server then listens on
@@ -48,12 +55,14 @@ Settings
   settings.json in the install folder: port, ctx (context length in tokens), slots (requests at once), listen
   (127.0.0.1; 0.0.0.0 for the local network, then also set apiKey) and apiKey. More keys, each optional (absent
   means the server's default): kvGib (conversation cache, GiB), modelDir (the checkpoint's folder when it is not
-  in the install folder; -ModelDir above sets it), w4File, promptK8 ("on"/"off"), alias, images
+  in the install folder; -ModelDir above sets it), w4 (false: without the dense W4 side file; -NoW4 / -W4
+  above set it), w4File, promptK8 ("on"/"off"), alias, images
   (false turns images off), imageMaxPixels, imageCacheMib, imageFetch (false: picture links are not downloaded),
   thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists) and buildInfo. They apply at
   the next start. snapshots (resume points of the conversation cache, 74.4 MiB of RAM each; absent: automatic) and
   tablesGpu (true: experimental, for 64 GB machines: the model's tables in the GPU memory share; set the share to
-  48 GB). What each setting costs in memory: docs/memory.md in the source repository.
+  48 GB). ngramSsd (true: the 19 GB n-gram table stays on the SSD behind a page cache of ngramCacheMib MiB, default
+  1024; for 64 GB machines, writing about 9 % and long reads about 15 % slower). What each setting costs in memory: docs/memory.md in the source repository.
 
 Uninstall
   Start Menu > Nibbler > Uninstall Nibbler. It asks whether to keep the model files (kept by default). A model

@@ -159,7 +159,8 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
             if (t.dtype != model::DType::f8_e4m3 || t.ndim != 2) return fail("{} is {} {}", n, model::dtype_name(t.dtype), t.shape_text());
             if (shard_bytes < 0) shard_bytes = static_cast<int64_t>(t.bytes);
             if (static_cast<int64_t>(t.bytes) != shard_bytes) return fail("n-gram shards differ in size ({})", n);
-            pl = {p.ngram_region, static_cast<uint64_t>(k) * t.bytes, tw, Layout::as_stored, 0};
+            // --ngram-ssd: the table stays in the files (src/engine/ngram_ssd.h reads its rows); nothing is placed
+            if (!options.skip_ngram) pl = {p.ngram_region, static_cast<uint64_t>(k) * t.bytes, tw, Layout::as_stored, 0};
             ++shards;
         } else if (parse_expert(n, layer, expert, proj, kind)) {
             if (layer < 0 || layer >= L || expert < 0 || expert >= E) return fail("expert tensor out of range: {}", n);
@@ -189,7 +190,7 @@ Result<LoadPlan> make_plan(const LoadOptions& options) {
     }
     if (p.regions[p.embedding_region].bytes == 0) return fail("the checkpoint has no embed_tokens");
     if (shards != c.split_ngram_parts) return fail("{} n-gram shards found, config says {}", shards, c.split_ngram_parts);
-    p.regions[p.ngram_region].bytes = static_cast<uint64_t>(shards) * static_cast<uint64_t>(shard_bytes);
+    if (!options.skip_ngram) p.regions[p.ngram_region].bytes = static_cast<uint64_t>(shards) * static_cast<uint64_t>(shard_bytes);
     for (size_t i = 0; i < filled.size(); ++i)
         if (!filled[i]) return fail("expert tensor missing: layer {} expert {} matrix {} kind {}", i / 12 / E, i / 12 % E, i / 4 % 3, i % 4);
 

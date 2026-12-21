@@ -15,54 +15,70 @@
 #                                      or the Nibbler app's setup chose
 #   start-nibbler.ps1 -PrintOnly       prints nibbler.exe's arguments and starts nothing (for tests)
 #   start-nibbler.ps1 -W4File <path>   another dense W4 side file (dense-nvfp4.safetensors), e.g. this machine's own
+#   start-nibbler.ps1 -NoW4            without the dense W4 side file (--no-w4): the dense matrices in 8-bit, slower
+#                                      writing; the file is not read and need not be there. Wins over -W4File;
+#                                      installed: settings.json "w4": false
 #   start-nibbler.ps1 -PromptChunk 16384  long prompts in 16K chunks (maybe 1-2 % faster reading, ~1.2 GB more GPU memory)
-#   start-nibbler.ps1 -Kv8             the conversation cache as 8-bit codes (long prompts read faster, writing about the same)
-#   start-nibbler.ps1 -PromptR16       prompts on the 8-bit path (4,096 tokens and more, -PromptK8Min) keep the model's
-#                                      inner streams in 16-bit while read (~5 % faster reading, numbers change slightly)
-#   start-nibbler.ps1 -PromptGdnc      prompts on the 8-bit path read with the GDN scan in chunked form on tensor cores
-#                                      (--prompt-gdnc; ~4-5 % faster reading, numbers change slightly)
+#   start-nibbler.ps1 -NoKv8           the conversation cache in 16-bit (--no-kv8; the server's default since 2026-12-20 is
+#                                      8-bit codes: long prompts read faster, 1.86x the tokens, writing about the same)
+#   start-nibbler.ps1 -NoPromptR16     prompts on the 8-bit path (4,096 tokens and more, -PromptK8Min) keep the model's
+#                                      inner streams in 32-bit while read (--no-prompt-r16; the server's default since
+#                                      2026-12-20 is 16-bit: ~5 % faster reading, numbers change slightly)
+#   start-nibbler.ps1 -NoPromptHc2     those prompts' hyper-connection reads on the older kernels (--no-prompt-hc2; the
+#                                      server's default since 2026-12-20 is the faster ones, with 16-bit streams)
+#   start-nibbler.ps1 -NoPromptGdnc    prompts on the 8-bit path read with the exact token-by-token GDN scan
+#                                      (--no-prompt-gdnc; the server's default since 2026-12-20 is the chunked form on
+#                                      tensor cores: ~4-5 % faster reading, numbers change slightly)
 #   start-nibbler.ps1 -NoPromptK4x2    prompts on the 8-bit path run the routed experts' inputs in 8-bit
 #                                      (--no-prompt-k4x2; the server's default since 0.4.2 is two 4-bit terms:
 #                                      ~4-5 % faster reading, numbers closer to 16-bit)
-#   start-nibbler.ps1 -PromptA16       with -Kv8: prompts on the 8-bit path attend with 16-bit q and weights
-#                                      (--prompt-a16; ~1-2 % faster reading at 32K, numbers change slightly)
+#   start-nibbler.ps1 -NoPromptA16     prompts on the 8-bit path attend in the exact form (--no-prompt-a16; the server's
+#                                      default since 2026-12-20 is 16-bit q and weights with -Kv8: ~1-2 % faster reading
+#                                      at 32K, numbers change slightly; without -Kv8 it does nothing)
 #   start-nibbler.ps1 -PromptK8Min 0   prompts of this many tokens and more read on the 8-bit path (--prompt-k8-min;
 #                                      default 4096, 0: every prompt): short prompts read 10-20 % faster, writing
 #                                      about the same
-#   start-nibbler.ps1 -CopyWide 128    after a confirmed copy from the prompt, one request's round may verify up to
-#                                      this many rows (--copy-wide; 0 off, 64, 128): with 128 rewrites and edits
-#                                      8-61 % faster, other writing unchanged; greedy output the same
-#   start-nibbler.ps1 -SnapStride 8192 long reads also keep a snapshot every this many tokens and where a prompt
-#                                      leaves the cached prefix (--snap-stride; 0 off): a new question about the same
-#                                      long document resumes near its end instead of reading it again
+#   start-nibbler.ps1 -CopyWide 0      after a confirmed copy from the prompt, one request's round may verify up to
+#                                      this many rows (--copy-wide; 0 off, 64, 128; the server's default since
+#                                      2026-12-20 is 128): with 128 rewrites and edits 8-61 % faster, other writing
+#                                      unchanged; greedy output the same; 0 saves 0.6 GB of the GPU share
+#   start-nibbler.ps1 -SnapStride 0    long reads also keep a snapshot every this many tokens and where a prompt
+#                                      leaves the cached prefix (--snap-stride; 0 off; the server's default since
+#                                      2026-12-20 is 8192): a new question about the same long document resumes near
+#                                      its end instead of reading it again
 #   start-nibbler.ps1 -PromptSliceMs 600  while other requests write, a prompt read goes on for up to this many ms
 #                                      between two of their rounds (--prompt-slice-ms; 0: one chunk part per round, the
 #                                      default): many agents with long prompts get their first tokens sooner
 #   start-nibbler.ps1 -HostCacheGib 8  keep conversations the GPU cache evicts in this many GiB of Windows RAM (pinned,
 #                                      taken at start; --host-cache-gib; 0 off): a later turn copies them back instead
 #                                      of reading the prompt again, the same tokens
-#   start-nibbler.ps1 -QsaKey16        decode selects the attention's keys from a 16-bit copy of the index keys
-#                                      (--qsa-key16; +660 B per token inside the KV pool): faster writing at long
-#                                      context, the same tokens
+#   start-nibbler.ps1 -NoQsaKey16      decode selects the attention's keys from the 32-bit index keys alone
+#                                      (--no-qsa-key16; the server's default since 2026-12-20 is a 16-bit copy, +660 B
+#                                      per token inside the KV pool: faster writing at long context, the same tokens)
 #   start-nibbler.ps1 -TablesGpu       experimental, for 64 GB machines: the lookup tables (embedding, n-gram table, codebooks;
 #                                      20.3 GiB) in the GPU share instead of pinned Windows RAM (--tables-gpu), for
 #                                      when Windows lets the GPU map too little of its RAM; the share needs ~20 GiB more
+#   start-nibbler.ps1 -NgramSsd        for 64 GB machines: the 19 GiB n-gram table stays in the checkpoint files on the
+#                                      SSD behind a page cache (--ngram-ssd; -NgramCacheMib N, default 1024): about 18 GB
+#                                      less Windows RAM, writing about 9 % and long reads about 15 % slower, the same tokens
 #   start-nibbler.ps1 -Snapshots 8     the snapshot pool's entries (--snapshots; resume points of the conversation
 #                                      cache, 74.4 MiB of pinned RAM each; 0 none); -1: auto (the default)
 # Installed by installer\install.ps1 (bin\nibbler.exe next to this script): that nibbler.exe, the model files in
 # models\, the defaults from settings.json (the options above still win), the log in logs\nibbler-<port>.log.
 # settings.json keys, as the Nibbler app's settings page writes them: port, ctx, slots, listen, apiKey, kvGib, w4File,
+# w4 (false: --no-w4, no side file; absent or true: the side file is used),
 # modelDir (the folder that holds the checkpoint's files when they are not in models\qwen4-nvfp4: --model-dir),
 # promptK8 ("on"/"off"), alias, images (false: --no-vision), imageMaxPixels, imageCacheMib, imageFetch (false:
 # --no-image-fetch), thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists), buildInfo,
 # promptChunk (16384: long prompts in 16K chunks, ~1.2 GB more GPU memory; absent or 0: the server's 8,192), kv8 (true:
-# the conversation cache as 8-bit codes), promptR16 (true: long prompts' inner streams in 16-bit, --prompt-r16),
-# promptHc2 (true: with promptR16 the faster hyper-connection kernels, --prompt-hc2),
-# promptGdnc (true: prompts read with the GDN scan in chunked form, --prompt-gdnc), promptK4x2 (false: --no-prompt-k4x2; on by default),
-# promptA16 (true: --prompt-a16), promptK8Min (tokens, --prompt-k8-min;
-# absent: the server's 4,096), copyWide (rows, --copy-wide; absent or 0: off), snapStride (tokens, --snap-stride;
-# absent or 0: off), promptSliceMs (ms, --prompt-slice-ms; absent or 0: the server's default), hostCacheGib (GiB of Windows RAM, --host-cache-gib; absent or 0: off),
-# qsaKey16 (true: --qsa-key16), tablesGpu (true: --tables-gpu, experimental, for 64 GB machines),
+# the conversation cache as 8-bit codes), promptR16 (false: long prompts' inner streams in 32-bit, --no-prompt-r16;
+# on by default since 2026-12-20, as promptHc2, promptGdnc, promptA16 and qsaKey16), promptHc2 (false:
+# --no-prompt-hc2), promptGdnc (false: --no-prompt-gdnc), promptK4x2 (false: --no-prompt-k4x2; on by default),
+# promptA16 (false: --no-prompt-a16), promptK8Min (tokens, --prompt-k8-min;
+# absent: the server's 4,096), copyWide (rows, --copy-wide; 0 off; absent: the server's 128), snapStride (tokens,
+# --snap-stride; 0 off; absent: the server's 8,192), promptSliceMs (ms, --prompt-slice-ms; absent or 0: the server's default), hostCacheGib (GiB of Windows RAM, --host-cache-gib; absent or 0: off),
+# qsaKey16 (false: --no-qsa-key16), tablesGpu (true: --tables-gpu, experimental, for 64 GB machines), ngramSsd (true:
+# --ngram-ssd) and ngramCacheMib (MiB, --ngram-cache-mib; with ngramSsd only),
 # snapshots (entries, --snapshots; absent: auto);
 # a key that is absent leaves the server default.
 param(
@@ -78,36 +94,48 @@ param(
                                 # %LOCALAPPDATA%\Nibbler\models; empty: the build's development folders (src/model/paths.h)
     [string]$W4File = '',       # the dense W4 side file (dense-nvfp4.safetensors) instead of the models root's (--w4-file);
                                 # installed: settings.json "w4File", as the Nibbler app passes it
+    [switch]$NoW4,              # dense_w4 off (--no-w4): the side file is not read; installed: settings.json "w4": false
     [string]$ModelDir = '',     # another checkpoint folder (--model-dir) instead of the models root's qwen4-nvfp4
     [int]$PromptChunk = 0,      # largest prompt chunk (--prompt-chunk): 16384 reads long prompts faster for ~1.2 GB more GPU memory;
                                 # 0: the server's default (8,192); installed: settings.json "promptChunk"
-    [switch]$Kv8,               # the conversation cache as 8-bit codes (--kv8): long prompts read faster, writing about
-                                # the same; installed: settings.json "kv8": true
+    [switch]$Kv8,               # the conversation cache as 8-bit codes (--kv8, the server's default since 2026-12-20):
+                                # long prompts read faster, writing about the same; installed: settings.json "kv8": true
+    [switch]$NoKv8,             # the conversation cache in 16-bit (--no-kv8); installed: settings.json "kv8": false
+    # The prompt options and Key16 are on by default since 2026-12-20: the -No switches (settings.json false) turn them
+    # off; the plain switches (settings.json true) say on explicitly, as older servers needed
     [switch]$PromptR16,         # long prompts keep the hyper-connection streams in 16-bit (--prompt-r16): faster reading,
-                                # slightly other numbers; installed: settings.json "promptR16": true
-    [switch]$PromptHc2,         # with -PromptR16: those prompts' hyper-connection reads run the faster kernels
-                                # (--prompt-hc2); installed: settings.json "promptHc2": true
-    [switch]$PromptGdnc,        # prompts read with the GDN scan in chunked form on tensor cores (--prompt-gdnc, under
-                                # test); installed: settings.json "promptGdnc": true
+                                # slightly other numbers; the server's default
+    [switch]$NoPromptR16,       # those streams in 32-bit (--no-prompt-r16); installed: settings.json "promptR16": false
+    [switch]$PromptHc2,         # with 16-bit streams: those prompts' hyper-connection reads run the faster kernels
+                                # (--prompt-hc2); the server's default
+    [switch]$NoPromptHc2,       # the older hc kernels (--no-prompt-hc2); installed: settings.json "promptHc2": false
+    [switch]$PromptGdnc,        # prompts read with the GDN scan in chunked form on tensor cores (--prompt-gdnc); the
+                                # server's default
+    [switch]$NoPromptGdnc,      # the exact token-by-token scan (--no-prompt-gdnc); installed: settings.json "promptGdnc": false
     [switch]$NoPromptK4x2,      # prompts' routed experts with 8-bit inputs, not two 4-bit terms (--no-prompt-k4x2;
                                 # the server's default is on); installed: settings.json "promptK4x2": false
-    [switch]$PromptA16,         # with kv8: prompts' attention with 16-bit q and weights (--prompt-a16); installed:
-                                # settings.json "promptA16": true
+    [switch]$PromptA16,         # with kv8: prompts' attention with 16-bit q and weights (--prompt-a16); the server's default
+    [switch]$NoPromptA16,       # the exact attention form (--no-prompt-a16); installed: settings.json "promptA16": false
     [int]$PromptK8Min = -1,     # prompts of this many tokens and more read on the 8-bit path (--prompt-k8-min; 0: every
                                 # prompt); -1: the server's default (4,096); installed: settings.json "promptK8Min"
-    [int]$CopyWide = -1,        # wide copy rounds: 0 off, 64 or 128 rows (--copy-wide); -1: the server's default (off);
+    [int]$CopyWide = -1,        # wide copy rounds: 0 off, 64 or 128 rows (--copy-wide); -1: the server's default (128);
                                 # installed: settings.json "copyWide"
     [int]$SnapStride = -1,      # snapshots along long reads every this many tokens (--snap-stride; 0 off); -1: the
-                                # server's default (off); installed: settings.json "snapStride"
+                                # server's default (8,192); installed: settings.json "snapStride"
     [double]$PromptSliceMs = -1,  # prompt work between two decode rounds in ms (--prompt-slice-ms; 0: one chunk part);
                                 # -1: the server's default (0); installed: settings.json "promptSliceMs"
     [double]$HostCacheGib = -1, # host tier of the conversation cache in GiB of Windows RAM (--host-cache-gib); 0 off,
                                 # -1: the server's default (off); installed: settings.json "hostCacheGib"
     [switch]$QsaKey16,          # decode selects from a 16-bit copy of the attention index keys (--qsa-key16): faster
-                                # writing at long context, same tokens; installed: settings.json "qsaKey16": true
+                                # writing at long context, same tokens; the server's default
+    [switch]$NoQsaKey16,        # no 16-bit copy (--no-qsa-key16): 5 % more tokens in the cache; installed: settings.json
+                                # "qsaKey16": false
     [int]$Snapshots = -1,       # snapshot pool entries (--snapshots; 0 none); -1: auto; installed: settings.json "snapshots"
     [switch]$TablesGpu,         # the lookup tables in the GPU share instead of pinned Windows RAM (--tables-gpu):
                                 # experimental, for 64 GB machines; installed: settings.json "tablesGpu": true
+    [switch]$NgramSsd,          # the n-gram table on the SSD behind a page cache (--ngram-ssd); installed: settings.json
+                                # "ngramSsd": true
+    [int]$NgramCacheMib = 0,    # its page cache in MiB (--ngram-cache-mib, 64..65536); 0: the server's 1024
     [switch]$Fake,              # tests only: the fake engine (no GPU, no weights; it still reads the tokenizer)
     [switch]$Minimized,         # the server window starts minimized
     [switch]$PrintOnly          # tests only: print nibbler.exe's arguments, start nothing
@@ -133,6 +161,7 @@ if ($Installed) {
         if (-not $PSBoundParameters.ContainsKey('Listen') -and $s.listen) { $Listen = [string]$s.listen }
         if (-not $PSBoundParameters.ContainsKey('ApiKey') -and $s.apiKey) { $ApiKey = [string]$s.apiKey }
         if (-not $PSBoundParameters.ContainsKey('W4File') -and $s.w4File) { $W4File = [string]$s.w4File }
+        if (-not $PSBoundParameters.ContainsKey('NoW4') -and $s.w4 -eq $false) { $NoW4 = $true }
         if (-not $PSBoundParameters.ContainsKey('ModelDir') -and $s.modelDir) { $ModelDir = [string]$s.modelDir }
         if (-not $PSBoundParameters.ContainsKey('PromptK8') -and $s.promptK8 -in 'on', 'off') { $PromptK8 = [string]$s.promptK8 }
         # The rest of nibbler.exe's options, under the names the Nibbler app's settings page writes; a key that is
@@ -149,17 +178,22 @@ if ($Installed) {
         foreach ($o in @($s.trustedOrigins)) { if ($o) { $more += ' --trusted-origin ' + (Q ([string]$o)) } }
         if ($s.buildInfo) { $more += ' --build-info ' + (Q ([string]$s.buildInfo)) }
         if (-not $PSBoundParameters.ContainsKey('PromptChunk') -and $null -ne $s.promptChunk) { $PromptChunk = [int]$s.promptChunk }
-        if (-not $PSBoundParameters.ContainsKey('Kv8') -and $s.kv8 -eq $true) { $Kv8 = $true }
-        if (-not $PSBoundParameters.ContainsKey('PromptR16') -and $s.promptR16 -eq $true) { $PromptR16 = $true }
-        if (-not $PSBoundParameters.ContainsKey('PromptHc2') -and $s.promptHc2 -eq $true) { $PromptHc2 = $true }
-        if (-not $PSBoundParameters.ContainsKey('PromptGdnc') -and $s.promptGdnc -eq $true) { $PromptGdnc = $true }
+        # on by default since 2026-12-20: true says so, false turns it off, absent leaves the server's default
+        $bound = $PSBoundParameters   # the script's: a script block has its own
+        $given = { param($a, $b) $bound.ContainsKey($a) -or $bound.ContainsKey($b) }
+        if (-not (& $given 'Kv8' 'NoKv8')) { if ($s.kv8 -eq $true) { $Kv8 = $true } elseif ($s.kv8 -eq $false) { $NoKv8 = $true } }
+        if (-not (& $given 'PromptR16' 'NoPromptR16')) { if ($s.promptR16 -eq $true) { $PromptR16 = $true } elseif ($s.promptR16 -eq $false) { $NoPromptR16 = $true } }
+        if (-not (& $given 'PromptHc2' 'NoPromptHc2')) { if ($s.promptHc2 -eq $true) { $PromptHc2 = $true } elseif ($s.promptHc2 -eq $false) { $NoPromptHc2 = $true } }
+        if (-not (& $given 'PromptGdnc' 'NoPromptGdnc')) { if ($s.promptGdnc -eq $true) { $PromptGdnc = $true } elseif ($s.promptGdnc -eq $false) { $NoPromptGdnc = $true } }
         if (-not $PSBoundParameters.ContainsKey('NoPromptK4x2') -and $s.promptK4x2 -eq $false) { $NoPromptK4x2 = $true }
-        if (-not $PSBoundParameters.ContainsKey('PromptA16') -and $s.promptA16 -eq $true) { $PromptA16 = $true }
+        if (-not (& $given 'PromptA16' 'NoPromptA16')) { if ($s.promptA16 -eq $true) { $PromptA16 = $true } elseif ($s.promptA16 -eq $false) { $NoPromptA16 = $true } }
         if (-not $PSBoundParameters.ContainsKey('CopyWide') -and "$($s.copyWide)".Trim() -ne '') { $CopyWide = [int]$s.copyWide }
         if (-not $PSBoundParameters.ContainsKey('SnapStride') -and "$($s.snapStride)".Trim() -ne '') { $SnapStride = [int]$s.snapStride }
         if (-not $PSBoundParameters.ContainsKey('PromptSliceMs') -and "$($s.promptSliceMs)".Trim() -ne '') { $PromptSliceMs = [double]$s.promptSliceMs }
-        if (-not $PSBoundParameters.ContainsKey('QsaKey16') -and $s.qsaKey16 -eq $true) { $QsaKey16 = $true }
+        if (-not (& $given 'QsaKey16' 'NoQsaKey16')) { if ($s.qsaKey16 -eq $true) { $QsaKey16 = $true } elseif ($s.qsaKey16 -eq $false) { $NoQsaKey16 = $true } }
         if (-not $PSBoundParameters.ContainsKey('TablesGpu') -and $s.tablesGpu -eq $true) { $TablesGpu = $true }
+        if (-not $PSBoundParameters.ContainsKey('NgramSsd') -and $s.ngramSsd -eq $true) { $NgramSsd = $true }
+        if (-not $PSBoundParameters.ContainsKey('NgramCacheMib') -and "$($s.ngramCacheMib)".Trim() -ne '') { $NgramCacheMib = [int]$s.ngramCacheMib }
         if (-not $PSBoundParameters.ContainsKey('Snapshots') -and "$($s.snapshots)".Trim() -ne '') { $Snapshots = [int]$s.snapshots }
         if (-not $PSBoundParameters.ContainsKey('PromptK8Min') -and "$($s.promptK8Min)".Trim() -ne '') { $PromptK8Min = [int]$s.promptK8Min }
         if (-not $PSBoundParameters.ContainsKey('HostCacheGib') -and "$($s.hostCacheGib)".Trim() -ne '') { $HostCacheGib = [double]$s.hostCacheGib }
@@ -221,17 +255,18 @@ $serverArgs = "--port $Port --ctx $Ctx --slots $Slots --host $Listen"
 if ($ApiKey) { $serverArgs += " --api-key $(Q $ApiKey)" }
 if ($KvGib -gt 0) { $serverArgs += ' --kv-gib ' + $KvGib.ToString([Globalization.CultureInfo]::InvariantCulture) }
 if ($PromptChunk -gt 0) { $serverArgs += ' --prompt-chunk ' + $PromptChunk }
-if ($Kv8) { $serverArgs += ' --kv8' }
-if ($PromptR16) { $serverArgs += ' --prompt-r16' }
-if ($PromptHc2) { $serverArgs += ' --prompt-hc2' }
-if ($PromptGdnc) { $serverArgs += ' --prompt-gdnc' }
+if ($NoKv8) { $serverArgs += ' --no-kv8' } elseif ($Kv8) { $serverArgs += ' --kv8' }
+if ($NoPromptR16) { $serverArgs += ' --no-prompt-r16' } elseif ($PromptR16) { $serverArgs += ' --prompt-r16' }
+if ($NoPromptHc2) { $serverArgs += ' --no-prompt-hc2' } elseif ($PromptHc2) { $serverArgs += ' --prompt-hc2' }
+if ($NoPromptGdnc) { $serverArgs += ' --no-prompt-gdnc' } elseif ($PromptGdnc) { $serverArgs += ' --prompt-gdnc' }
 if ($NoPromptK4x2) { $serverArgs += ' --no-prompt-k4x2' }
-if ($PromptA16) { $serverArgs += ' --prompt-a16' }
-if ($CopyWide -gt 0) { $serverArgs += ' --copy-wide ' + $CopyWide }
-if ($SnapStride -gt 0) { $serverArgs += ' --snap-stride ' + $SnapStride }
+if ($NoPromptA16) { $serverArgs += ' --no-prompt-a16' } elseif ($PromptA16) { $serverArgs += ' --prompt-a16' }
+if ($CopyWide -ge 0) { $serverArgs += ' --copy-wide ' + $CopyWide }
+if ($SnapStride -ge 0) { $serverArgs += ' --snap-stride ' + $SnapStride }
 if ($PromptSliceMs -gt 0) { $serverArgs += ' --prompt-slice-ms ' + $PromptSliceMs.ToString([Globalization.CultureInfo]::InvariantCulture) }
-if ($QsaKey16) { $serverArgs += ' --qsa-key16' }
+if ($NoQsaKey16) { $serverArgs += ' --no-qsa-key16' } elseif ($QsaKey16) { $serverArgs += ' --qsa-key16' }
 if ($TablesGpu) { $serverArgs += ' --tables-gpu' }
+if ($NgramSsd) { $serverArgs += ' --ngram-ssd'; if ($NgramCacheMib -gt 0) { $serverArgs += ' --ngram-cache-mib ' + $NgramCacheMib } }
 if ($Snapshots -ge 0) { $serverArgs += ' --snapshots ' + $Snapshots }
 if ($PromptK8Min -ge 0) { $serverArgs += ' --prompt-k8-min ' + $PromptK8Min }
 if ($HostCacheGib -gt 0) { $serverArgs += ' --host-cache-gib ' + $HostCacheGib.ToString([Globalization.CultureInfo]::InvariantCulture) }
@@ -248,8 +283,10 @@ elseif ($Models) { $serverArgs += ' --models ' + (Q $Models) }
 # Another checkpoint folder with the models root's drafter and side file: the installation's model folder
 # (settings.json "modelDir"), or NVIDIA's 4-shard copy for A/B runs
 if ($ModelDir -and -not $Fake) { $serverArgs += ' --model-dir ' + (Q $ModelDir) }
+# Without the side file on purpose: no --w4-file (--no-w4 would win anyway), and no note about a missing one
+if ($NoW4 -and -not $Fake) { $serverArgs += ' --no-w4' }
 # A missing side file is not fatal, as in the Nibbler app: the server then reads the models root's own W4 file
-if ($W4File -and -not $Fake) {
+if ($W4File -and -not $Fake -and -not $NoW4) {
     if (Test-Path -LiteralPath $W4File -PathType Leaf) { $serverArgs += ' --w4-file ' + (Q $W4File) }
     else { Write-Host "Note: the W4 file $W4File does not exist; the server uses the one in its models folder." -ForegroundColor Yellow }
 }
@@ -306,6 +343,7 @@ while (((Get-Date) - $t0).TotalSeconds -lt $WaitSec) {
         $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 "http://${pollHost}:$Port/health"
         if ($r.StatusCode -eq 200) {
             Write-Host ("Nibbler is ready on port {0} after {1:N0} s." -f $Port, ((Get-Date) - $t0).TotalSeconds) -ForegroundColor Green
+            if ($NoW4 -and -not $Fake) { Write-Host 'Without the dense W4 side file: writing is about 13-20 % slower and long prompts read more slowly. settings.json "w4": true (or install.ps1 -W4) turns it on.' -ForegroundColor Yellow }
             Write-Host "Dashboard: http://${pollHost}:$Port/"
             if ($Listen -in '0.0.0.0', '::') {
                 $lan = Get-LanAddress

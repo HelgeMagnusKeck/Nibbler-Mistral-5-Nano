@@ -1,17 +1,15 @@
 #!/bin/bash
-# package.sh - makes the Linux release for the DGX Spark: a staging folder and Nibbler-<version>-linux-arm64.tar.gz
-# with bin/nibbler from a build, the installer (install.sh, uninstall.sh, models.json), the start and stop scripts,
-# spark-check.py (the first-run check, docs/linux-spark-tests.md),
-# the licenses, INSTALL.txt, package.json and SHA256SUMS. It refuses a program that needs a shared library which is
-# neither the base system's nor the GPU driver's (readelf, ldd), runs it once with --fake (no GPU) and stops it with
-# SIGTERM, and refuses to make the archive when the program or a text file holds a private string. It builds nothing.
-# The Linux twin of package.ps1.
+# package.sh - makes the Linux release of Nibbler for Mistral 5 Nano: a staging folder and
+# Nibbler-Mistral-<version>-linux-arm64.tar.gz with bin/nibbler from a build, INSTALL.txt (installer/mistral/linux),
+# LICENSE, THIRD-PARTY-NOTICES.md, package.json and SHA256SUMS. A program-only package: no installer scripts and no
+# models.json (the Nibbler App installs it and the model; by hand INSTALL.txt says how). It refuses a program that
+# needs a shared library which is neither the base system's nor the GPU driver's (readelf, ldd), runs it once with
+# --help (no GPU: it must name Mistral 5 Nano and the version), and refuses to make the archive when the program or a
+# text file holds a private string. It builds nothing. The Linux twin of package.ps1.
 #   tools/release/package.sh                     the build relbuild (tools/release/build-release.sh), into
 #                                                <build root>/release
-#   tools/release/package.sh --build srve --version 0.4.8 --out ~/release
-#   --tokenizer-dir <folder>   the checkpoint folder for the smoke test (the fake engine reads tiktoken.model);
-#                              default: NIBBLER_MODEL_DIR, else NIBBLER_MODELS/qwen4-nvfp4
-#   --smoke-port 8089          the smoke test's port;  --no-smoke: no smoke test;  --no-tar: stage only
+#   tools/release/package.sh --build relmistral --version 0.4.10 --out ~/release
+#   --no-smoke: no --help check;  --no-tar: stage only
 #   --allow-private-exe        package a development build anyway (only for tests: it names this machine's folders)
 set -euo pipefail
 
@@ -53,7 +51,7 @@ if [ -z "$version" ]; then
 fi
 [ -n "$version" ] || fail 'No version: src/server/server.h has no kVersion (--version).'
 out=${out:-$build_root/release}
-name=Nibbler-$version-linux-arm64
+name=Nibbler-Mistral-$version-linux-arm64
 stage=$out/$name
 archive=$stage.tar.gz
 say "Packaging $exe as $name"
@@ -122,10 +120,7 @@ mkdir -p -- "$stage/bin"
 cp -- "$exe" "$stage/bin/nibbler"
 chmod 755 "$stage/bin/nibbler"
 # repository path -> mode; every one goes to the top of the package under its own name. Plain ASCII with LF line ends.
-payload=(installer/linux/install.sh:755 installer/linux/uninstall.sh:755 installer/linux/start-nibbler.sh:755
-         installer/linux/stop-nibbler.sh:755 installer/linux/spark-check.py:755 installer/linux/INSTALL.txt:644
-         installer/models.json:644
-         installer/THIRD-PARTY-NOTICES.md:644 LICENSE:644)
+payload=(installer/mistral/linux/INSTALL.txt:644 installer/THIRD-PARTY-NOTICES.md:644 LICENSE:644)
 for entry in "${payload[@]}"; do
     from=$root/${entry%:*}
     to=$stage/$(basename "$from")
@@ -135,12 +130,8 @@ for entry in "${payload[@]}"; do
     chmod "${entry#*:}" "$to"
 done
 # The modes must hold: a folder on a Windows drive (WSL's /mnt/c) keeps none, and the scripts would not run
-if [ "$(stat -c %a "$stage/install.sh")" != 755 ] || [ "$(stat -c %a "$stage/LICENSE")" != 644 ]; then
+if [ "$(stat -c %a "$stage/bin/nibbler")" != 755 ] || [ "$(stat -c %a "$stage/LICENSE")" != 644 ]; then
     fail "$out does not keep file modes (a Windows drive?): give --out a folder on a Linux file system."
-fi
-# A side file that models.json marks "bundled" would have to be in the package; none is since 0.1.1
-if grep -q '"source"[[:space:]]*:[[:space:]]*"bundled"' "$root/installer/models.json"; then
-    fail 'installer/models.json marks a file "bundled": package.sh puts no model file into the archive.'
 fi
 
 # ---- The program's shared libraries ---------------------------------------------------------------------------------
@@ -188,7 +179,7 @@ else
     say '  no private strings in nibbler'
 fi
 
-# ---- package.json: what install.sh reads ----------------------------------------------------------------------------
+# ---- package.json: the version, for the Nibbler App ----------------------------------------------------------------------------
 commit=$(git -C "$root" rev-parse --short HEAD 2> /dev/null || true)
 # A work tree made by Git for Windows (git worktree add) has a .git file that names its repository by a Windows path
 # ("gitdir: C:/..."), which git under WSL cannot follow: the path is mapped to /mnt/c/... and given as --git-dir.
@@ -203,7 +194,7 @@ fi
 [ -n "$commit" ] || say '  note: git gives no commit for this tree; package.json says none'
 cat > "$stage/package.json" <<EOF
 {
-  "name": "Nibbler",
+  "name": "Nibbler for Mistral 5 Nano",
   "version": "$version",
   "commit": "$commit",
   "build": "$(basename "$bd")",
@@ -214,40 +205,13 @@ cat > "$stage/package.json" <<EOF
 EOF
 chmod 644 "$stage/package.json"
 
-# ---- Smoke test: the packaged program with the fake engine (no GPU), /health, then its own way to stop ---------------
+# ---- Smoke test: the packaged program's --help (no GPU) names Mistral 5 Nano and the version -------------------------
 if [ "$smoke" = 1 ]; then
-    if [ -z "$tokenizer_dir" ]; then
-        if [ -n "${NIBBLER_MODEL_DIR:-}" ]; then tokenizer_dir=$NIBBLER_MODEL_DIR
-        elif [ -n "${NIBBLER_MODELS:-}" ]; then tokenizer_dir=$NIBBLER_MODELS/qwen4-nvfp4; fi
+    help=$("$stage/bin/nibbler" --help 2>&1 || true)
+    if ! printf '%s\n' "$help" | grep -qF "nibbler $version - the Nibbler server for Mistral 5 Nano"; then
+        fail "Smoke test: nibbler --help does not say 'nibbler $version - the Nibbler server for Mistral 5 Nano' (it says: $(printf '%s\n' "$help" | head -n 1))."
     fi
-    if [ -z "$tokenizer_dir" ] || [ ! -f "$tokenizer_dir/tiktoken.model" ]; then
-        fail "Smoke test: no tiktoken.model in '${tokenizer_dir}' (--tokenizer-dir, NIBBLER_MODEL_DIR, or --no-smoke)."
-    fi
-    if curl -s -m 2 -o /dev/null "http://127.0.0.1:$smoke_port/health"; then fail "Smoke test: port $smoke_port is in use (--smoke-port)."; fi
-    log=$(mktemp)
-    "$stage/bin/nibbler" --fake --port "$smoke_port" --model-dir "$tokenizer_dir" > "$log" 2>&1 &
-    pid=$!
-    ok=0 t0=$SECONDS
-    while [ $((SECONDS - t0)) -lt 10 ] && kill -0 "$pid" 2> /dev/null; do
-        if curl -fsS -m 2 -o /dev/null "http://127.0.0.1:$smoke_port/health" 2> /dev/null; then ok=1; break; fi
-        sleep 0.25
-    done
-    if [ "$ok" = 0 ]; then
-        kill -KILL "$pid" 2> /dev/null || true
-        tail -n 10 "$log" | sed 's/^/    /'
-        rm -f -- "$log"
-        fail 'Smoke test: nibbler --fake did not answer /health within 10 s.'
-    fi
-    # SIGTERM is how stop-nibbler.sh and the service stop it: it must end by itself, with exit code 0
-    kill -TERM "$pid"
-    code=0
-    ( sleep 10; kill -KILL "$pid" 2> /dev/null ) &
-    killer=$!
-    wait "$pid" || code=$?
-    kill "$killer" 2> /dev/null || true
-    rm -f -- "$log"
-    if [ "$code" != 0 ]; then fail "Smoke test: nibbler did not stop cleanly on SIGTERM (exit code $code)."; fi
-    say "  smoke test: nibbler --fake answered /health after $((SECONDS - t0)) s and stopped on SIGTERM with exit code 0"
+    say "  smoke test: $(printf '%s\n' "$help" | head -n 1)"
 fi
 
 # ---- No private strings in the text files ---------------------------------------------------------------------------

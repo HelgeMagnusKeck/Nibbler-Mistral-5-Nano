@@ -143,6 +143,22 @@ $culture = [Threading.Thread]::CurrentThread.CurrentCulture
 try { [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('de-DE'); $a = Get-PlanArguments $s 'C:\m' }
 finally { [Threading.Thread]::CurrentThread.CurrentCulture = $culture }
 Expect ($a -eq '--plan --models "C:\m" --ctx 262144 --slots 4 --kv-gib 12.5 --host-cache-gib 4 --prompt-chunk 16384 --kv8 --qsa-key16 --tables-gpu --snapshots 8 --no-vision --image-cache-mib 256') "every memory setting, a decimal point under de-DE: $a"
+# Key16, wide copy rounds and the snapshot stride are on by default since 2026-12-20: off is said, 128 / 8192 kept
+$s = [ordered]@{ ctx = [int64]196608; slots = [int64]8 }
+foreach ($prop in ('{"qsaKey16":false,"copyWide":0,"snapStride":0}' | ConvertFrom-Json).PSObject.Properties) { $s[$prop.Name] = $prop.Value }
+$a = Get-PlanArguments $s 'C:\m'
+Expect ($a -eq '--plan --models "C:\m" --ctx 196608 --slots 8 --no-qsa-key16 --copy-wide 0 --snap-stride 0') "the memory options turned off: $a"
+$s = [ordered]@{ ctx = [int64]196608; slots = [int64]8 }
+foreach ($prop in ('{"copyWide":128,"snapStride":32768}' | ConvertFrom-Json).PSObject.Properties) { $s[$prop.Name] = $prop.Value }
+$a = Get-PlanArguments $s 'C:\m'
+Expect ($a -eq '--plan --models "C:\m" --ctx 196608 --slots 8 --copy-wide 128 --snap-stride 32768') "copyWide and snapStride as set: $a"
+# the dense W4 side file: on unless settings.json says "w4": false (-NoW4, the app's setup), which --plan must see
+$s = [ordered]@{ ctx = [int64]196608; slots = [int64]8; w4 = $false }
+$a = Get-PlanArguments $s 'C:\m'
+Expect ($a -eq '--plan --models "C:\m" --ctx 196608 --slots 8 --no-w4') "w4 false: $a"
+$s['w4'] = $true
+$a = Get-PlanArguments $s 'C:\m'
+Expect ($a -eq '--plan --models "C:\m" --ctx 196608 --slots 8') "w4 true leaves it to the server: $a"
 
 # ---- Running --plan: cmd.exe stands in for nibbler.exe --------------------------------------------------------------
 Write-Host 'the --plan runner'

@@ -31,6 +31,9 @@ target_link_libraries(nano_long PRIVATE fp4_nano)
 add_executable(nano_cache_test cache_test.cpp)
 target_link_libraries(nano_cache_test PRIVATE fp4_nano)
 
+# nano_slot_pick_test: the slot choice (src/nano/slot_pick.h) on the CPU, no GPU
+add_executable(nano_slot_pick_test slot_pick_test.cpp)
+
 add_executable(nano_slots slots.cpp)
 target_link_libraries(nano_slots PRIVATE fp4_nano fp4_text)
 

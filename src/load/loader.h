@@ -36,6 +36,7 @@ struct LoadOptions {
     // Windows' RAM (a 64 GB machine: about half of it). Only kernels read them, through Region::ptr, so the place
     // changes no reader; there is still one copy.
     bool tables_device = false;
+    bool skip_ngram = false;             // --ngram-ssd: the n-gram table stays on the SSD (plan skips its region)
 };
 
 enum class Where : uint8_t { device, mapped, skip };

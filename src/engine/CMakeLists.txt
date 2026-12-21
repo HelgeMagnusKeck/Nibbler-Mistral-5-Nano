@@ -17,7 +17,7 @@ if(NOT WIN32)
 endif()
 
 add_library(fp4_engine STATIC core.cpp kernels.cu score.cu sampler.cpp lookup.cpp policy.cpp generate.cpp cache.cpp batch.cpp engine.cpp
-            core.h kernels.h sampler.h cache.h batch.h
+            core.h kernels.h sampler.h cache.h batch.h ngram_ssd.h ngram_ssd.cpp
             lookup.h policy.h generate.h)
 target_link_libraries(fp4_engine PUBLIC fp4_engine_mrope fp4_engine_memplan fp4_load fp4_kern_prod fp4_kern_hc fp4_kern_gdn fp4_kern_qsa fp4_kern_moe
                       fp4_kern_ple fp4_kern_head fp4_kern_draft fp4_chat)

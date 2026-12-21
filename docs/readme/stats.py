@@ -1,9 +1,10 @@
 # Writes this fork's README scoreboard (stats.svg): one picture of flat tiles on the banner's dark band, the layout of
 # Nibbler's. On top what it runs (model, the two machines, memory), then the best numbers of the latest speed test, each
 # keyed by its series colour as on the dashboard (writing blue, reading orange), and at the bottom the model and its
-# quality against the BF16 reference. The numbers: the user's app run of 8da3034 with start-nano.ps1 -Best (2026-12-20,
-# src/nano/README.md "Speed in the Nibbler app"), nano_kl of -Best's trunk with kv8 ("Which groups in 4 bits"), the
-# context the engine fitted at 8 slots. Change them here and run it again
+# quality against the BF16 reference. The numbers: the best of the user's app runs of server 0.4.8 with start-nano.ps1
+# -Best (src/nano/README.md "Speed in the Nibbler app") and of the 0.4.11 release package with the App's options
+# (rewriting 318, 8 at once 332), nano_kl of -Best's trunk with kv8 ("Which groups in 4 bits"), the context the engine
+# fitted at 8 slots. Change them here and run it again
 # (python docs/readme/stats.py docs/readme/stats.svg).
 import sys
 from xml.sax.saxutils import escape
@@ -16,15 +17,15 @@ INFO = [  # big text, small text after it, what, detail
     ("64", "GB", "GPU memory share it needs", "61.4 GiB in use with -Best"),
 ]
 TILES = [  # big number, unit, what, detail, series
-    ("290", "tok/s", "rewriting a C++ file", "93 % of the drafts taken", "write"),
+    ("318", "tok/s", "rewriting a C++ file", "93 % of the drafts taken", "write"),
     ("180", "tok/s", "editing a file like an agent", "copy drafts from the prompt", "write"),
     ("107", "tok/s", "writing new code, one request", "MTP drafts, 99.5-106.8 in 3 tests", "write"),
-    ("328", "tok/s", "8 requests at once, in total", "41 tok/s each", "write"),
+    ("332", "tok/s", "8 requests at once, in total", "42 tok/s each", "write"),
     ("5,587", "tok/s", "prefill, reading a prompt", "4,501 tok/s at 128K tokens", "read"),
     ("138", "tok/s", "mean speed of 15 writing tests", "prose: 119, mean of 6", "write"),
 ]
 MODEL = ("WORK IN PROGRESS · PREVIEW MODEL", "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-         "Mistral 5 Ecosystem Open-Weight License · measured 2026-12-20 on the Surface Laptop Ultra")
+         "Mistral 5 Ecosystem Open-Weight License · best of server 0.4.8 and 0.4.11 on the Surface Laptop Ultra")
 SCORES = [("0.0098", "KL vs BF16, nats", "same top token 96.5 %"), ("143K", "context x 8 slots", "143,360 tokens each")]
 SERIES = {"write": "#338ced", "read": "#e76624"}   # src/server/dashboard.html --write, --read
 WIP, NEUTRAL = "#e5b43c", "#9c9c9c"

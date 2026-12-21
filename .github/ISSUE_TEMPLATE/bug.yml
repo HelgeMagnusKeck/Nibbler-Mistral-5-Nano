@@ -1,0 +1,58 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Thank you for reporting it. Please leave out anything private (names, paths, addresses, keys).
+  - type: input
+    id: version
+    attributes:
+      label: Nibbler version
+      description: The server prints it at start; also in /metrics and the App's About page.
+      placeholder: "0.4.8"
+    validations:
+      required: true
+  - type: dropdown
+    id: machine
+    attributes:
+      label: Machine
+      options:
+        - RTX Spark laptop (Windows 11 on Arm)
+        - DGX Spark (DGX OS / Linux)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: memory
+    attributes:
+      label: Memory and GPU share
+      placeholder: "128 GB, GPU share 64 GB"
+  - type: input
+    id: checkpoint
+    attributes:
+      label: Checkpoint
+      placeholder: "nvidia/Qwen4-35B-A3B-NVFP4"
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings or command line
+      description: settings.json or the options the server was started with.
+      render: text
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen
+      description: The request, the client or agent, the steps.
+  - type: textarea
+    id: log
+    attributes:
+      label: Server log and /metrics
+      description: The end of the server's log, and /metrics if it is about speed or the cache.
+      render: text

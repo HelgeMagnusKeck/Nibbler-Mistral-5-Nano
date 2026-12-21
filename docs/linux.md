@@ -71,7 +71,7 @@ again (`--verify` hashes them again).
 | `--target <folder>` | install somewhere else |
 | `--source <folder>` | take the model files from a folder instead of downloading them. They are found by file name, in subfolders and behind symbolic links (a Hugging Face cache), and checked by SHA-256; what the folder lacks is downloaded. `--link` makes hard links instead of copies when the folder is on the same file system |
 | `--model-dir <folder>` | keep the checkpoint (43.7 GB of the 45) in a folder of your own. Files it holds are checked and used where they are, nothing is copied; missing ones are downloaded into it; a copy in the install folder is removed. Nothing else in the folder is deleted, and a folder with other `*.safetensors` files is refused, because the server would load them too. Kept in `settings.json` (`"modelDir"`). `--no-model-dir` goes back to the install folder |
-| `--checkpoint nvidia\|radixark` | which checkpoint; without it an installation keeps the one it has, and a new one takes NVIDIA's |
+| `--no-w4`, `--w4` | without the dense W4 side file (`models/w4/dense-nvfp4.safetensors`, 0.8 GB): it is not downloaded, `settings.json` says `"w4": false`, and the server starts with `--no-w4` (the dense matrices in 8-bit from the checkpoint; on the laptop writing was 13-20 % faster with the file, 2026-12-09). A side file already there stays where it is. `--w4` turns it on again and downloads it if it is missing or wrong (`"w4": true`). Without either the setting is kept (absent: on); an interactive install asks once while it is not set and the file is not there |
 | `--port <n>` | the server's port, kept in `settings.json` |
 | `--autostart`, `--no-autostart` | enable or disable the service without being asked |
 | `--unattended` | ask nothing, take the defaults |
@@ -142,7 +142,7 @@ The settings.json keys (all optional; `start-nibbler.sh` and `start-nibbler.ps1`
 | `kv8` | `--kv8` | the cache as 8-bit codes: twice the tokens in the same memory, reads a little faster | `true` |
 | `kvGib` | `--kv-gib G` | the cache's size; absent: auto. On Linux, since 0.4.7, auto takes every slot's whole context and a quarter more (at most 64 GiB, keeping 10 GiB free for other programs): 8 x 256K with kv8 29 GiB, 2.67M tokens (before: 16 GiB, 1.47M) | absent, or 32 |
 | `snapshots` | `--snapshots N` | resume points (74.4 MiB of memory each, up to 4 per conversation); a full pool drops whole idle conversations, whose next turn reads everything again. Absent: auto; since 0.4.7 8 per slot when the cache is larger than 4 GiB (at least 64, at most 128), half as many again with `snapStride` (8 slots: 96) | absent, or 96 |
-| `snapStride` | `--snap-stride N` | long reads also keep a snapshot every N tokens and where a prompt leaves the cached part | 32768 |
+| `snapStride` | `--snap-stride N` | long reads also keep a snapshot every N tokens and where a prompt leaves the cached part; since 2026-12-20 on by default at 8192 (0 off) | 32768 |
 | `promptSliceMs` | `--prompt-slice-ms N` | while others write, a prompt read goes on for up to N ms between two of their rounds (0, the default: a 20th of a prompt chunk per round) | 600 |
 | `ctx`, `slots` | `--ctx`, `--slots` | context per conversation, requests at once | 262144, 8 |
 
@@ -168,7 +168,7 @@ long read suffers: beside a 64K-token read its stream slowed from 28-51 to 4-7 c
 it for agents, which wait for whole answers, not for a chat that streams while long documents are read.
 
 **Snapshots and the cache.** In the owner's runs the defaults (a set `--kv-gib 32`, so 32 snapshots, no
-`--snap-stride`) took 34 min with a median first token of 119 s; `--snap-stride 32768` with 96 snapshots 8.7 min. On
+`--snap-stride`, which was off by default until 2026-12-20) took 34 min with a median first token of 119 s; `--snap-stride 32768` with 96 snapshots 8.7 min. On
 the laptop's smaller run nothing was evicted with 32 snapshots or with 96 (8 agents on 8 slots keep 32-35). With 12
 agents on 8 slots (to 64K, ~12K tokens per turn) 32 snapshots evicted whole conversations 29 times: 386-407 s, first
 token 61-64 s on average, 33 % of the prompt tokens cached; 64 snapshots evicted none: 194 s, 29 s, 71 %. The new

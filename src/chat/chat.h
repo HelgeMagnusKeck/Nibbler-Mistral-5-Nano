@@ -26,6 +26,14 @@ enum class Effort : uint8_t { off, low, high, xhigh };
 // The model's word for a level: "low", "high" or "max".
 std::string_view effort_name(Effort e) noexcept;
 
+// The server's wrap-up (S14 2.8), written after the model's last thinking token when the thinking reaches its budget
+// and followed by [/THINK]; the model's text before it is tokenized on its own, the wrap-up as a text of its own. A
+// past reply's reasoning that ends with it is rendered as those two texts, so a client that sends the reply back
+// unchanged gets the ids the model saw: as one text, "." and "\n\n" re-tokenize to one id (".\n\n", 1369 instead of
+// 1046 1266), and the conversation cache missed from there (2026-12-21). No first character avoids that: tekken's
+// pre-split joins every kind of character with something that can stand before it.
+inline constexpr std::string_view kWrapUpText = "\n\nI have thought about this long enough; time to give my answer.";
+
 enum class Role : uint8_t { system, user, assistant, tool };
 
 enum class ToolChoice : uint8_t { automatic, none, required, named };

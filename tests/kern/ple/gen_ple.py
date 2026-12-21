@@ -96,13 +96,19 @@ def main():
     g = np.array([rows_of(r[0], r[1], r[2]) for r in rows], dtype=np.int64)
 
     # The worked example's rows as printed in the spec (section 4.6).
-    spec = (REPO / "docs" / "spec" / "06-ple-ngram.md").read_text(encoding="utf-8")
-    blk = spec[spec.index("t  g[0..7] (pair heads)"):]
-    blk = blk[blk.index("\n") + 1: blk.index("```")]
-    nums = [int(v) for v in re.findall(r"\d+", blk)]
-    spec_g = np.array(nums, dtype=np.int64).reshape(9, 17)[:, 1:]
-    assert (spec_g == g[:9]).all(), "hash rows differ from spec 06 4.6"
-    print("hash: the 144 rows of the spec 4.6 example match")
+    # The spec is not in the public tree (tools/release/not-public.txt): without it the cross-check is skipped; the
+    # fixture itself comes from the shards either way.
+    spec_path = REPO / "docs" / "spec" / "06-ple-ngram.md"
+    if spec_path.exists():
+        spec = spec_path.read_text(encoding="utf-8")
+        blk = spec[spec.index("t  g[0..7] (pair heads)"):]
+        blk = blk[blk.index("\n") + 1: blk.index("```")]
+        nums = [int(v) for v in re.findall(r"\d+", blk)]
+        spec_g = np.array(nums, dtype=np.int64).reshape(9, 17)[:, 1:]
+        assert (spec_g == g[:9]).all(), "hash rows differ from spec 06 4.6"
+        print("hash: the 144 rows of the spec 4.6 example match")
+    else:
+        print("hash: docs/spec/06-ple-ngram.md not present, its worked example not checked")
 
     # Table rows straight from the shards (numeric shard order), e exact and as BF16.
     trows = np.zeros((n, 16, 128), dtype=np.uint8)

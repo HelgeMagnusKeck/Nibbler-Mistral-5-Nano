@@ -2,6 +2,8 @@
 // and the host tier (README "Host tier"): evicted conversations copied to pinned Windows RAM and back.
 #include "src/engine/cache.h"
 
+#include "src/engine/snap_victim.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -54,22 +56,41 @@ int ConvCache::new_conv() {
     return static_cast<int>(convs_.size()) - 1;
 }
 
-ConvCache::Match ConvCache::find(std::span<const int32_t> ids, int limit, std::string_view salt) const {
+ConvCache::Match ConvCache::find(std::span<const int32_t> ids, int limit, std::string_view salt, CacheDivergence* div) const {
     if (!enabled()) return Match{};
     ++st_.lookups;
-    const Match best = find_gpu(ids, limit, salt);
+    int parent = -1, parent_lcp = 0;
+    const Match best = find_gpu(ids, limit, salt, &parent, &parent_lcp);
     if (best.conv >= 0) ++st_.hits, st_.tokens_reused += best.pos;
+    // lever 47: the conversation this prompt continues, compared where the match stopped (nothing more on the
+    // normal path, a prompt that holds the whole conversation)
+    if (parent >= 0) {
+        const Conv& v = convs_[static_cast<size_t>(parent)];
+        CacheDivergence d = cache_divergence(v.tokens, v.prompt, ids, parent_lcp);
+        if (d.ideal >= 0) {
+            d.resume = best.conv >= 0 ? best.pos : 0;
+            d.lost = std::max(0, d.end - d.resume);
+            ++st_.divergences, st_.divergence_tokens_lost += d.lost;
+            st_.divergence_last_at = d.at, st_.divergence_last_ideal = d.ideal;
+            if (div) *div = d;
+        }
+    }
     return best;
 }
 
-ConvCache::Match ConvCache::find_gpu(std::span<const int32_t> ids, int limit, std::string_view salt) const {
+ConvCache::Match ConvCache::find_gpu(std::span<const int32_t> ids, int limit, std::string_view salt, int* parent,
+                                     int* parent_lcp) const {
     Match best;
     int common = 0;
+    if (parent) *parent = -1, *parent_lcp = 0;
     for (size_t c = 0; c < convs_.size(); ++c) {
         const Conv& v = convs_[c];
         if (!v.used || v.salt != salt) continue;
         const int lcp = common_prefix(ids, v.tokens);
         common = std::max(common, std::min(lcp, limit));
+        if (parent && !v.live && lcp > 0 &&
+            (lcp > *parent_lcp || (lcp == *parent_lcp && v.stamp > convs_[static_cast<size_t>(*parent)].stamp)))
+            *parent = static_cast<int>(c), *parent_lcp = lcp;
         if (v.snaps.empty()) continue;
         int upto = std::min(lcp, limit);
         if (v.live) upto = std::min(upto, core_.position(v.slot));
@@ -93,6 +114,7 @@ int ConvCache::open(int slot, std::span<const int32_t> ids, const Match& m, std:
         Conv& v = convs_[static_cast<size_t>(c)];
         v.live = true, v.slot = slot, v.stamp = ++clock_;
         v.tokens.assign(ids.begin(), ids.end());
+        v.prompt = static_cast<int>(ids.size());
         v.salt = salt;
         return c;
     }
@@ -120,8 +142,9 @@ int ConvCache::open(int slot, std::span<const int32_t> ids, const Match& m, std:
             src = Conv{};
             return -1;
         }
-        src.live = true, src.slot = slot, src.stamp = ++clock_;
+        src.live = true, src.slot = slot, src.stamp = ++clock_, src.whole = true, src.superseded = false;
         src.tokens.assign(ids.begin(), ids.end());
+        src.prompt = static_cast<int>(ids.size());
         st_.restore_ms += ms_since(t0);
         return m.conv;
     }
@@ -142,10 +165,15 @@ int ConvCache::open(int slot, std::span<const int32_t> ids, const Match& m, std:
     if (!core_.resume(slot, m.snap, history, pages, false, error)) return -1;
     ++st_.forks;
     src.branched = true;
+    // from where the source's own next turn would have resumed, or later: the source is an older version of this
+    // conversation (a client that renders the last reply anew forks every turn there), not a shared system prompt
+    if (const int ri = snap_resume_index(src); !src.live && ri >= 0 && m.pos >= src.snaps[static_cast<size_t>(ri)].first)
+        src.superseded = true;
     const int c = new_conv();
     Conv& v = convs_[static_cast<size_t>(c)];
     v.live = true, v.slot = slot, v.stamp = ++clock_;
     v.tokens.assign(ids.begin(), ids.end());
+    v.prompt = static_cast<int>(ids.size());
     v.salt = salt;
     v.snaps = std::move(inherit);
     for (const auto& s : v.snaps) ++snap_ref_[static_cast<size_t>(s.second)];
@@ -170,11 +198,11 @@ void ConvCache::evict(int c) {
 // 56 of 56 hits): its child shares the snapshots below the branch point, and only a request going back to the older
 // version needs the rest. The fork also made it the newest (open), so by age alone it outlived the current
 // conversations of agents that wait while others write.
-int ConvCache::lru(int except) const {
+int ConvCache::lru(int except, bool superseded_only) const {
     int best = -1;
     for (size_t i = 0; i < convs_.size(); ++i) {
         const Conv& v = convs_[i];
-        if (!v.used || v.live || static_cast<int>(i) == except) continue;
+        if (!v.used || v.live || static_cast<int>(i) == except || (superseded_only && !v.superseded)) continue;
         if (best < 0) {
             best = static_cast<int>(i);
             continue;
@@ -185,8 +213,8 @@ int ConvCache::lru(int except) const {
     return best;
 }
 
-bool ConvCache::evict_lru(int except, int wait, bool for_snap) {
-    const int best = lru(except);
+bool ConvCache::evict_lru(int except, int wait, bool for_snap, bool superseded_only) {
+    const int best = lru(except, superseded_only);
     if (best < 0) return false;
     ++(for_snap ? st_.evictions_snapshots : st_.evictions_pages);
     st_.evictions_branched += convs_[static_cast<size_t>(best)].branched;
@@ -209,7 +237,14 @@ bool ConvCache::evict_lru(int except, int wait, bool for_snap) {
     return true;
 }
 
-// A free pool entry with one reference: evicts idle conversations first, then thins the asking conversation.
+// A free pool entry with one reference. Order (lever 35, README "Snapshot entries before conversations"): idle
+// conversations a later request branched off at their resume point (older versions of conversations that went on:
+// what they hold alone is the old reply; a fork at a shared system prompt does not count); the older entries of
+// idle conversations (snap_victim.h ranks 0 and 1); the asking conversation's middle entries (it keeps its first and
+// newest: the new entry lies past them all); of each idle conversation's newest two the one its next turn is less
+// likely to resume from (rank 2); whole idle conversations (LRU); last the asking conversation's newest but one.
+// Other running conversations keep theirs. Before, a full pool evicted a whole
+// idle conversation for every entry: 12 agents on 32 entries read 27 turns again from the start.
 int ConvCache::alloc_snap(int keep_conv) {
     for (;;) {
         for (size_t e = 0; e < snap_ref_.size(); ++e)
@@ -223,13 +258,25 @@ int ConvCache::alloc_snap(int keep_conv) {
             std::fprintf(stderr, "engine: cache: host tier off: %s\n", err.c_str());
             host_on_ = false;
         }
-        if (evict_lru(keep_conv, 1, true)) continue;
+        if (evict_lru(keep_conv, 1, true, true)) continue;
+        if (drop_idle_snap(keep_conv, 1)) continue;
         Conv& v = convs_[static_cast<size_t>(keep_conv)];
+        if (v.snaps.size() < 3 && (drop_idle_snap(keep_conv, 2) || evict_lru(keep_conv, 1, true))) continue;
         if (v.snaps.size() < 2) return -1;
         release_snap(v.snaps[1].second);   // keep the root and the newest
         ++st_.snapshots_thinned;
         v.snaps.erase(v.snaps.begin() + 1);
     }
+}
+
+bool ConvCache::drop_idle_snap(int except, int max_rank) {
+    const SnapVictim d = pick_snap_victim(std::span<const Conv>(convs_), std::span<const int>(snap_ref_), except, max_rank);
+    if (d.conv < 0) return false;
+    Conv& v = convs_[static_cast<size_t>(d.conv)];
+    release_snap(v.snaps[static_cast<size_t>(d.index)].second);
+    v.snaps.erase(v.snaps.begin() + d.index);
+    ++st_.snapshots_dropped;
+    return true;
 }
 
 bool ConvCache::snapshot(int conv, std::string* error) {
@@ -380,6 +427,7 @@ bool ConvCache::evict_host(int c, uint64_t* fence_snaps, uint64_t* fence_pages, 
     if (!h.blocks.empty() && !core_.host_put_pages(v.pages, h.blocks, error)) return false;
     if (!core_.host_fence(&dp.fence, error)) return false;
     h.tokens = std::move(v.tokens);
+    h.prompt = v.prompt;
     h.salt = std::move(v.salt);
     dp.pages = std::move(v.pages);
     *fence_snaps = ds.fence, *fence_pages = dp.fence;
@@ -410,6 +458,7 @@ bool ConvCache::collect(bool restore, std::string* error) {
         const int c = new_conv();
         Conv& v = convs_[static_cast<size_t>(c)];
         v.tokens = std::move(host_[static_cast<size_t>(h)].tokens);
+        v.prompt = host_[static_cast<size_t>(h)].prompt;
         v.salt = std::move(host_[static_cast<size_t>(h)].salt);
         v.pages = std::move(restore_.pages);
         v.snaps = std::move(restore_.snaps);

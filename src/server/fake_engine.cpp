@@ -71,6 +71,7 @@ struct Job {
 
     int32_t slot = -1;
     int32_t cached = 0;
+    CacheDivergence divergence;   // lever 47, as the real engine's ConvCache::find
     double processed = 0;
     bool decoding = false;
     int64_t emitted = 0;   // ids delivered: planned ones and those the engine wrote on its own
@@ -164,8 +165,13 @@ struct FakeEngine::Impl {
     // Launch thread only.
     std::deque<std::unique_ptr<Job>> queue;
     std::vector<std::unique_ptr<Job>> rows;
-    // prompt + reply of finished requests with their cache_salt, newest first
-    std::deque<std::pair<std::string, std::vector<int32_t>>> conversations;
+    // prompt + reply of finished requests with their cache_salt and prompt length, newest first
+    struct Conversation {
+        std::string salt;
+        std::vector<int32_t> tokens;
+        int32_t prompt = 0;
+    };
+    std::deque<Conversation> conversations;
     CacheStatus cache_counts;   // the real engine's ConvCache counters, as far as this cache has them (launch thread)
 
     mutable std::shared_mutex snap_mu;
@@ -366,17 +372,32 @@ struct FakeEngine::Impl {
         j.cycle_tokens = n - np;
     }
 
-    int32_t cached_prefix(const std::vector<int32_t>& prompt, const std::string& salt) {
+    // The longest common prefix with a cached conversation of the same salt; with `div`, the divergence from the one
+    // with the longest (the newest of equals: the deque's first), as the real cache reports it (resume: the match)
+    int32_t cached_prefix(const std::vector<int32_t>& prompt, const std::string& salt, CacheDivergence* div = nullptr) {
         size_t best = 0;
+        const Conversation* parent = nullptr;
         for (size_t c = 0; c < conversations.size(); ++c) {
-            if (conversations[c].first != salt) continue;   // different salts never share cells
-            const auto& conv = conversations[c].second;
+            if (conversations[c].salt != salt) continue;   // different salts never share cells
+            const auto& conv = conversations[c].tokens;
             const size_t n = std::min(conv.size(), prompt.size());
             size_t i = 0;
             while (i < n && conv[i] == prompt[i]) ++i;
-            if (i > best) best = i;
+            if (i > best) best = i, parent = &conversations[c];
         }
         if (!prompt.empty() && best >= prompt.size()) best = prompt.size() - 1;   // at least one token is read
+        if (div && parent) {
+            size_t lcp = 0;
+            while (lcp < parent->tokens.size() && lcp < prompt.size() && parent->tokens[lcp] == prompt[lcp]) ++lcp;
+            CacheDivergence d = cache_divergence(parent->tokens, parent->prompt, prompt, static_cast<int32_t>(lcp));
+            if (d.ideal >= 0) {
+                d.resume = static_cast<int32_t>(best);
+                d.lost = std::max(0, d.end - d.resume);
+                ++cache_counts.divergences, cache_counts.divergence_tokens_lost += d.lost;
+                cache_counts.divergence_last_at = d.at, cache_counts.divergence_last_ideal = d.ideal;
+                *div = d;
+            }
+        }
         return static_cast<int32_t>(best);
     }
 
@@ -388,6 +409,7 @@ struct FakeEngine::Impl {
         f.slot = j.slot;
         f.prompt_tokens = static_cast<int32_t>(j.prompt.size());
         f.cached_tokens = j.cached;
+        f.divergence = j.divergence;
         f.predicted_n = static_cast<int32_t>(j.emitted);
         f.decoded_n = static_cast<int32_t>(j.emitted);
         f.prompt_ms = j.prompt_ms >= 0 ? j.prompt_ms : (j.t_prefill > 0 ? now - j.t_prefill : 0.0);
@@ -405,7 +427,7 @@ struct FakeEngine::Impl {
             std::vector<int32_t> conv = j.prompt;
             for (int32_t id : j.written)
                 if (id != kEos) conv.push_back(id);
-            conversations.emplace_front(j.salt, std::move(conv));
+            conversations.push_front(Conversation{j.salt, std::move(conv), static_cast<int32_t>(j.prompt.size())});
             while (conversations.size() > static_cast<size_t>(std::max(1, opt.cache_conversations))) {
                 conversations.pop_back();
                 ++cache_counts.evictions;
@@ -647,7 +669,7 @@ struct FakeEngine::Impl {
                 queue.pop_front();
                 Job& j = *rows[r];
                 j.slot = static_cast<int32_t>(r);
-                j.cached = j.cache ? cached_prefix(j.prompt, j.salt) : 0;
+                j.cached = j.cache ? cached_prefix(j.prompt, j.salt, &j.divergence) : 0;
                 j.processed = j.cached;
                 ++cache_counts.lookups;
                 if (j.cached > 0) ++cache_counts.hits, cache_counts.tokens_reused += j.cached;

@@ -28,6 +28,7 @@
 
 #include "src/engine/kernels.h"
 #include "src/engine/memplan.h"
+#include "src/engine/ngram_ssd.h"
 #include "src/gpu/arena.h"
 #include "src/gpu/gpu.h"
 #include "src/gpu/kernels.h"
@@ -243,9 +244,11 @@ struct W4Known { const char* sha; const char* what; };
 constexpr W4Known kW4Known[] = {
     // fitted 2026-12-09 on a corpus that is not published; this machine's file, the fastest on new code
     {"41af76fd3ac89f615076513b78aaef3896560e353fb019b520fde64052456bf3", "own corpus 2026-12-09"},
-    // fitted 2026-12-10 on publishable text only (tools/w4cal corpus v1); the file the release ships, 6-10 % slower on
-    // C# / JS new code (src/kern/prod README "W4 side file from public text")
+    // fitted 2026-12-10 on publishable text only (tools/w4cal corpus v1); what releases up to 0.4.8 download
     {"5c2bc46f42e4836af9ee2988d58f532e0ede9373112c968990c3d8aa89870417", "public text 2026-12-10"},
+    // fitted 2026-12-20 on publishable text only (corpus v3, 2.8M tokens); the file installs download since then, as
+    // fast on new code as the private one (src/kern/prod README "W4 side file from public text, v3")
+    {"7c48f3905f74ca8b83eb083b028b1a5b640f305d33f3d1b35b853142af11ef3b", "public text v3 2026-12-20"},
 };
 constexpr const char* kW4DefaultSkip = "gdn_out,shared,attn_o@11,attn_o@15,attn_o@19";
 
@@ -406,6 +409,13 @@ struct Core::Impl {
     kern::MoeLayer moe[kLayers]{};
     kern::ProdMatrix ple_key, ple_value;
     ple::Gather ple_gather{};
+    // --ngram-ssd: the page cache and the staged rows the gathers read ([rows][16][128], mapped; windows and prompt
+    // chunks have their own, since a prompt read's parts interleave with decode rounds)
+    std::unique_ptr<NgramSsd> ngram;
+    uint8_t* stage_w = nullptr;            // host view, kRows rows
+    const uint8_t* stage_w_dev = nullptr;
+    uint8_t* stage_c = nullptr;            // host view, chunk_cap rows
+    const uint8_t* stage_c_dev = nullptr;
     ple::Mix ple_mix{};
     const void* lm_head = nullptr;
     const uint16_t* embed = nullptr;
@@ -762,6 +772,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
         if (std::string_view(e) != "0" && std::string_view(e) != "1") return fail("NIBBLER_TABLES_GPU: {} (0, 1)", e);
         lo.tables_device = std::string_view(e) == "1";
     }
+    lo.skip_ngram = opt.ngram_ssd;
     chunk_cap = 0;
     for (int b = 0; b < kChunkBucketCount; ++b)
         if (kChunkBuckets[b] <= opt.prompt_chunk) chunk_cap = kChunkBuckets[b], chunk_graphs = b + 1;
@@ -983,6 +994,7 @@ Result<load::LoadPlan> Core::Impl::configure() {
     ask.tables_movable = plan->options.tables_device ? 0.0 : static_cast<double>(plan->table_bytes());
     ask.pinned_buffers = pinned_buffers;
     ask.pinned_host = host_gib * kGiB;
+    ask.host_plain = opt.ngram_ssd ? static_cast<double>(opt.ngram_cache_mib) * 1048576.0 : 0.0;   // the page cache
     ask.snapshot_bytes = static_cast<double>(snap_bytes);
     ask.kv_gib = opt.kv_gib > 0 ? opt.kv_gib : 0.0;
     ask.snapshots = snap_auto ? -1 : opt.snapshots;
@@ -1277,7 +1289,7 @@ Result<void> Core::Impl::init() {
                           stage2g ? std::format(", converted in {:.2f} s, {:.2f} GB of BF16 bytes left unused in place", convert_s,
                                               k8_freed / 1e9)
                                 : std::string());
-    if (!w4_count && !w4_kept) report += w4_note;   // dense_w4 off (no valid side file): the warning
+    if (!w4_count && !w4_kept) report += w4_note;   // dense_w4 off: the warning (no valid side file) or --no-w4's line
     else
         report += w4_note + std::format("dense_w4: {} matrices as NVFP4 ({} from the side file, {} by RTN at load), "
                                         "{:.1f} MB per pass (before {:.1f} MB: K8, BF16 {:.1f} MB){}\n", w4_count,
@@ -2017,7 +2029,26 @@ Result<void> Core::Impl::describe_layers() {
         FP4_TRY(host(lname(l, "ple.ple_embedding.ngram_heads_offsets"), cs.O, 128));
         FP4_TRY(host(lname(l, "ple.ple_embedding.ngram_embedding.weight_scale"), &cs.scale, 4));
         const load::Region& tbl = w->plan().regions[w->plan().ngram_region];
-        if (tbl.bytes != ple::kTableRows * ple::kRowBytes) return fail("n-gram table has {} bytes", tbl.bytes);
+        if (opt.ngram_ssd) {
+            auto ngo = NgramSsd::open(w->plan().main, w->plan().config, cs, opt.ngram_cache_mib);
+            if (!ngo) return std::unexpected(ngo.error());
+            ngram = std::move(*ngo);
+            auto sw = arena->mapped(static_cast<size_t>(kRows) * ple::kHeads * ple::kRowBytes, "mapped: n-gram staging (windows)");
+            if (!sw) return std::unexpected(sw.error());
+            stage_w = static_cast<uint8_t*>(sw->host), stage_w_dev = static_cast<const uint8_t*>(sw->dev);
+            std::memset(stage_w, 0, static_cast<size_t>(kRows) * ple::kHeads * ple::kRowBytes);
+            if (chunk_cap > 0) {
+                auto sc = arena->mapped(static_cast<size_t>(chunk_cap) * ple::kHeads * ple::kRowBytes, "mapped: n-gram staging (prompt)");
+                if (!sc) return std::unexpected(sc.error());
+                stage_c = static_cast<uint8_t*>(sc->host), stage_c_dev = static_cast<const uint8_t*>(sc->dev);
+                std::memset(stage_c, 0, static_cast<size_t>(chunk_cap) * ple::kHeads * ple::kRowBytes);
+            }
+            if (opt.verbose)
+                std::printf("n-gram table on the SSD: %d MiB page cache, %.1f GiB not pinned\n", opt.ngram_cache_mib,
+                            ple::kTableRows * ple::kRowBytes / kGiB);
+        } else if (tbl.bytes != ple::kTableRows * ple::kRowBytes) {
+            return fail("n-gram table has {} bytes", tbl.bytes);
+        }
         ple_gather.table = static_cast<const uint8_t*>(tbl.ptr);
         ple_gather.c = cs;
         ple_gather.rows = ctl_gpu->prow;
@@ -2240,6 +2271,12 @@ std::string Core::Impl::w4_skip_note() const {
 // the side file. dense_w4 runs only with a checked file (or NIBBLER_W4_FILE=rtn): otherwise it is switched off here.
 Result<void> Core::Impl::w4_open() {
     if (!w4) return {};
+    if (opt.w4_off) {   // --no-w4: off on purpose, so no file is looked for and nothing is wrong
+        w4 = false;
+        stage2g &= ~kStageDenseW4;
+        w4_note = "dense_w4: off (--no-w4): the side file is not read, the dense matrices stay K8 / BF16: writing is about 13-20 % slower and long prompts read more slowly (the prompt options need it). settings.json \"w4\": true or install.ps1 -W4 / install.sh --w4 turns it on\n";
+        return {};
+    }
     const char* sk = std::getenv("NIBBLER_W4_SKIP");
     w4_skip_env = sk != nullptr;
     w4_skip_list = !sk ? kW4DefaultSkip : std::string_view(sk) == "none" ? "" : sk;
@@ -2262,7 +2299,7 @@ Result<void> Core::Impl::w4_open() {
         w4_index.reset();
         if (w4_fp) std::fclose(w4_fp), w4_fp = nullptr;
         w4_note = std::format("WARNING: dense_w4 is OFF: {}. The dense matrices stay K8 / BF16 as without dense_w4 "
-                              "(no RTN fallback; the server works, slower). --w4-file, NIBBLER_W4_FILE / "
+                              "(no RTN fallback; the server works, but writing is about 13-20 % slower and long prompts read more slowly (the prompt options need it)). --w4-file, NIBBLER_W4_FILE / "
                               "NIBBLER_W4_SHA256 choose the file; an installed server has it in <models>\\w4\\.\n", why);
         std::fputs(w4_note.c_str(), stderr);
         return {};
@@ -3019,7 +3056,7 @@ Result<void> Core::Impl::record(int rows, bool full, bool debug, unsigned fam, i
         }
         if (l == 0 && (fam & kPle)) {
             ple::Gather g = ple_gather;
-            g.rows = ctl_gpu->prow, g.nrows = nlive, g.e = ple_e;
+            g.rows = ctl_gpu->prow, g.nrows = nlive, g.e = ple_e, g.staged = stage_w_dev;
             FP4_CUDA(ple::gather_rows(g, rows, s));
             if (many) {   // (mix_rows above 32 rows: sub-chunks of ring_rows - 9 rows through the slot's ring, same bits)
                 FP4_CUDA(kern::prod_rows(ple_key, kern::XFmt::x16, ple_e, kH, ple_K, kW, rows, nlive, s));
@@ -3160,7 +3197,7 @@ Result<void> Core::Impl::record_chunk(int rows, int l0, int l1, bool score, bool
     // a graph that holds layer 0 (l0 == 0: whole chunks, score chunks, the first part); its first kernel waits for
     // the whole control copy (no PDL edge: its dependency comes through an event).
     ple::Gather pg = ple_gather;
-    pg.rows = cctl_gpu->prow, pg.nrows = nlive, pg.e = cple_e;
+    pg.rows = cctl_gpu->prow, pg.nrows = nlive, pg.e = cple_e, pg.staged = stage_c_dev;   // --ngram-ssd: staged rows
     const bool ple_branch = l0 == 0 && ple_ctas > 0;
     if (ple_branch) {
         FP4_CUDA(cudaEventRecord(ple_ev.fork, s));
@@ -3653,6 +3690,7 @@ Result<int> Core::Impl::fill(std::span<const WindowIn> in, Mode mode) {
     if (nd && !drafter) return fail("a drafted window needs the drafter (CoreOptions::drafter)");
     if (nd > 1 && !have_multi) return fail("{} drafted slots in one window need CoreOptions::multi_draft", nd);
     if (nd > kDraftSlotsPerCall) return fail("{} drafted slots in one window: at most {}", nd, kDraftSlotsPerCall);
+    if (ngram) FP4_TRY(ngram->prepare(c.prow, c.nrows, stage_w));   // --ngram-ssd: the window's table rows, staged
     return n;
 }
 
@@ -3902,6 +3940,10 @@ Result<void> Core::Impl::job_fill_chunk(int cap) {
         for (int x = a; x < b; ++x) cc.ids[x - pos0] = kVocab + (x - pos0);
         FP4_CUDA(cudaMemcpyAsync(emb_x + static_cast<size_t>(a - pos0) * kH, job.rows[sk] + static_cast<size_t>(a - m.cell) * kH,
                                  static_cast<size_t>(b - a) * kH * 2, cudaMemcpyDeviceToDevice, stream.get()));
+    }
+    if (ngram) {   // --ngram-ssd: the chunk's table rows, staged before its first graph runs layer 0
+        if (!stage_c || c > chunk_cap) return fail("ngram-ssd: a {}-row chunk without its staging", c);
+        FP4_TRY(ngram->prepare(cc.prow, c, stage_c));
     }
     return {};
 }
@@ -4430,9 +4472,11 @@ bool Core::plan(const CoreOptions& options, double device_before, const SystemMe
     r.device_before = device_before;
     r.device_graphs = m.graph_bytes;
     r.pinned_tables = m.pinned_tables, r.pinned_buffers = m.pinned_buffers, r.pinned_host = m.host_gib * kGiB;
+    r.host_ngram_cache = m.opt.ngram_ssd ? static_cast<double>(m.opt.ngram_cache_mib) * 1048576.0 : 0.0;
     r.pinned_snapshots = static_cast<double>(m.pool.snapshots) * static_cast<double>(m.snap_bytes);
     r.kv_tokens = m.pool.kv_pages * 256;
     r.max_context = m.opt.max_context, r.slots = m.opt.slots;
+    r.dense_w4 = m.w4;
     *out = std::move(r);
     return true;
 }
@@ -4559,6 +4603,12 @@ bool Core::prompt_k8() const { return impl_->prompt_k8; }
 bool Core::prompt_r16() const { return impl_->prompt_r16; }
 int Core::prompt_hc2() const { return impl_->hc2; }
 int Core::prompt_k8_min() const { return impl_->prompt_k8 ? impl_->k8_min : 0; }
+bool Core::ngram_on() const { return impl_->ngram != nullptr; }
+void Core::ngram_totals(uint64_t* requested, uint64_t* hit, uint64_t* reads, uint64_t* wait_us) const {
+    NgramSsdTotals t{};
+    if (impl_->ngram) impl_->ngram->totals(&t);
+    *requested = t.pages_requested, *hit = t.pages_hit, *reads = t.ssd_reads, *wait_us = t.wait_us;
+}
 
 bool Core::score(int slot, std::span<const int32_t> tokens, std::span<const int32_t> gather, ScoreRows* out,
                  std::string* error) {

@@ -209,15 +209,17 @@ for t in kern_gdn_tests kern_qsa_tests vision_kernels; do
   bash tools/gpu.sh -t 300 $b/$t > $t.log 2>&1; echo "$t: exit $?"; done
 ```
 
-Seven programs need RadixArk's checkpoint (`install.sh --checkpoint radixark`, 11 shards): they find each tensor by
-the shard and offset that `docs/spec/tensors-main.tsv` lists for it, and NVIDIA's checkpoint (4 shards, the default)
+Skip seven programs: they need the checkpoint their stored references were made with, RadixArk's 11-shard
+checkpoint, which Nibbler no longer installs. They find each tensor by the shard and offset that
+`docs/spec/tensors-main.tsv` lists for it, and NVIDIA's checkpoint (4 shards, the one the installer puts in place)
 holds the same tensors in other files. With NVIDIA's they end with exit code 1 ("FAIL reading
 .../model-00006-of-00011.safetensors", "cannot read lm_head.weight"), which says nothing about Nibbler. They are
 `load_tensors` (compares the loaded index with that table), `kern_prod_tests`, `kern_moe_tests`, `kern_head_tests`,
-`kern_hc_tests`, `kern_ple_tests` and `kern_draft_tests`. Run them only with RadixArk's checkpoint, else skip them:
+`kern_hc_tests`, `kern_ple_tests` and `kern_draft_tests` (and `kern_head2_tests`, `k8_tests` and `moe8_tests`, which
+this page does not run). Only with a copy of that checkpoint of your own:
 
 ```bash
-export NIBBLER_MODEL_DIR=<RadixArk checkpoint folder>   # not needed if the installation itself has RadixArk's
+export NIBBLER_MODEL_DIR=<the folder of that checkpoint>
 bash tools/gpu.sh -t 300 $b/load_tensors > load_tensors.log 2>&1; echo "load_tensors: exit $?"; grep -E 'read path|load ' load_tensors.log
 for t in kern_prod_tests kern_moe_tests kern_hc_tests kern_head_tests kern_draft_tests kern_ple_tests; do
   bash tools/gpu.sh -t 300 $b/$t > $t.log 2>&1; echo "$t: exit $?"; done

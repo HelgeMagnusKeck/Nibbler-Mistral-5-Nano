@@ -1,25 +1,21 @@
-# package.ps1 - makes the release for other N1X laptops: a staging folder and Nibbler-<version>-win-arm64.zip with
-# bin\nibbler.exe from a build and any CUDA DLL it needs (none today: AGENTS.md wants none; one would come unchanged
-# from the toolkit the build used, as NVIDIA's EULA lets an application ship it), the installer (Install Nibbler.cmd, install.ps1,
-# uninstall.ps1, models.json), the start/stop scripts, the shortcuts' icon, the licenses, INSTALL.txt, a side file that
-# models.json marks "bundled" (none since 0.1.1: the installer downloads it from Hugging Face) and SHA256SUMS. It
-# refuses an exe that needs a DLL which is neither Windows' own nor in the package (dumpbin), runs it once with --fake
-# (no GPU) and refuses to zip when a text file holds a private string. It builds nothing. Plain ASCII source; runs in
-# Windows PowerShell 5.1 and pwsh 7.
+# package.ps1 - makes the release of Nibbler for Mistral 5 Nano: a staging folder and
+# Nibbler-Mistral-<version>-win-arm64.zip with bin\nibbler.exe from a build and any CUDA DLL it needs (none today:
+# AGENTS.md wants none; one would come unchanged from the toolkit the build used, as NVIDIA's EULA lets an application
+# ship it), INSTALL.txt (installer\mistral), LICENSE, THIRD-PARTY-NOTICES.md, package.json and SHA256SUMS. A
+# program-only package: no installer scripts and no models.json (the Nibbler App installs it and the model; by hand
+# INSTALL.txt says how). It refuses an exe that needs a DLL which is neither Windows' own nor in the package
+# (dumpbin), runs it once with --help (no GPU: it must name Mistral 5 Nano and the version) and refuses to zip when
+# the exe or a text file holds a private string. It builds nothing. Plain ASCII source; runs in Windows PowerShell
+# 5.1 and pwsh 7.
 #   package.ps1                              build\relbuild (tools\release\build-release.ps1), else the newest
 #                                            build under build\ (refused: it names this machine), into build\release
-#   package.ps1 -Build int40 -Version 0.4.8 -Out D:\release
-#   package.ps1 -SideFile <dense-nvfp4.safetensors>   (must match its entry in installer\models.json)
+#   package.ps1 -Build relmistral -Version 0.4.10 -Out D:\release
 #   package.ps1 -CudaBin <folder>            where the CUDA DLLs come from when the build has no CMakeCache.txt
-# The smoke test takes its tokenizer from the installed model files (NIBBLER_MODELS, else %LOCALAPPDATA%\Nibbler\models).
 param(
     [string]$Build = '',            # a folder under build\ or a path; empty: the newest build with bin\nibbler.exe
-    [string]$Version = '0.4.8',     # the server's kVersion (src/server/server.h): keep the two equal
+    [string]$Version = '0.4.10',     # the server's kVersion (src/server/server.h): keep the two equal
     [string]$Out = '',              # empty: build\release
-    [string]$SideFile = '',         # empty: w4\dense-nvfp4.safetensors of the installed model files
-    [string]$TokenizerDir = '',     # for --fake; empty: the checkpoint folder of the installed model files
     [string]$CudaBin = '',          # empty: bin\arm64 of the toolkit in the build's CMakeCache.txt (CMAKE_CUDA_COMPILER)
-    [int]$SmokePort = 8089,
     [switch]$NoSmoke,
     [switch]$NoZip,
     [switch]$AllowPrivateExe        # package a development build anyway (only for tests: it names this machine's folders)
@@ -27,20 +23,6 @@ param(
 
 $ErrorActionPreference = 'Continue'
 $Repo = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-# The model files live in the installation since 2026-12-11 (AGENTS.md); NIBBLER_MODELS names them for development
-$ModelsRoot = if ($env:NIBBLER_MODELS) { $env:NIBBLER_MODELS } else { Join-Path $env:LOCALAPPDATA 'Nibbler\models' }
-if (-not $SideFile) { $SideFile = Join-Path $ModelsRoot 'w4\dense-nvfp4.safetensors' }
-# The checkpoint's folder: NIBBLER_MODEL_DIR, else the models root's qwen4-nvfp4, else the model folder the
-# installation keeps it in (settings.json "modelDir" beside the models root: install.ps1 -ModelDir)
-if (-not $TokenizerDir) {
-    $TokenizerDir = if ($env:NIBBLER_MODEL_DIR) { $env:NIBBLER_MODEL_DIR } else { Join-Path $ModelsRoot 'qwen4-nvfp4' }
-    if (-not (Test-Path -LiteralPath (Join-Path $TokenizerDir 'tiktoken.model'))) {
-        try {
-            $md = [string](Get-Content -Raw -LiteralPath (Join-Path (Split-Path -Parent $ModelsRoot) 'settings.json') -ErrorAction Stop | ConvertFrom-Json).modelDir
-            if ($md) { $TokenizerDir = $md }
-        } catch { }
-    }
-}
 # Private strings, taken from this machine at run time (this file is published too, so it names none): the Windows
 # user name, git's user.email and its domain, the LAN prefix 192.168.
 $words = @([regex]::Escape($env:USERNAME), '192\.168\.\d')
@@ -58,14 +40,9 @@ $PublicNames = @('HelgeMagnusKeck', 'HelgeKeck')
 $Allowed = @{ 'LICENSE' = (@(Get-Content -LiteralPath (Join-Path $Repo 'LICENSE') | Where-Object { $_ -like 'Copyright*' }) | Select-Object -First 1) }
 # repo path -> name at the top of the package
 $Payload = [ordered]@{
-    'installer\Install Nibbler.cmd' = 'Install Nibbler.cmd'; 'installer\Uninstall Nibbler.cmd' = 'Uninstall Nibbler.cmd'
-    'installer\install.ps1' = 'install.ps1'; 'installer\uninstall.ps1' = 'uninstall.ps1'; 'installer\models.json' = 'models.json'
-    'installer\INSTALL.txt' = 'INSTALL.txt'; 'installer\THIRD-PARTY-NOTICES.md' = 'THIRD-PARTY-NOTICES.md'
-    'tools\start-nibbler.ps1' = 'start-nibbler.ps1'; 'tools\stop-nibbler.ps1' = 'stop-nibbler.ps1'; 'tools\banner.ps1' = 'banner.ps1'
-    'tools\Start Nibbler.cmd' = 'Start Nibbler.cmd'; 'tools\Stop Nibbler.cmd' = 'Stop Nibbler.cmd'; 'LICENSE' = 'LICENSE'
+    'installer\mistral\INSTALL.txt' = 'INSTALL.txt'; 'installer\THIRD-PARTY-NOTICES.md' = 'THIRD-PARTY-NOTICES.md'; 'LICENSE' = 'LICENSE'
 }
-# copied byte for byte (the shortcuts' icon: tools\release\make_icon.py)
-$Binary = [ordered]@{ 'installer\nibbler.ico' = 'nibbler.ico' }
+$Binary = [ordered]@{}
 # The DLLs nibbler.exe needs (dumpbin /dependents; the same for every DLL the package takes) must be one of:
 # - Windows' own: an API set, or a DLL in System32 that Microsoft made;
 # - the Visual C++ runtime: install.ps1 checks for it (package.json's vcRuntime), though the build links it statically;
@@ -101,7 +78,7 @@ if ($Build) {
 $exe = Join-Path $bd 'bin\nibbler.exe'
 if (-not (Test-Path -LiteralPath $exe)) { Fail "No nibbler.exe in $bd\bin." }
 if (-not $Out) { $Out = Join-Path $Repo 'build\release' }
-$name = "Nibbler-$Version-win-arm64"
+$name = "Nibbler-Mistral-$Version-win-arm64"
 $stage = Join-Path $Out $name
 $zip = "$stage.zip"
 Say "Packaging $exe as $name"
@@ -123,23 +100,6 @@ foreach ($k in $Binary.Keys) {
     $from = Join-Path $Repo $k
     if (-not (Test-Path -LiteralPath $from)) { Fail "Missing $from" }
     Copy-Item -LiteralPath $from -Destination (Join-Path $stage $Binary[$k])
-}
-
-# ---- The bundled side file must be the one models.json names --------------------------------------------------------
-$manifest = Get-Content -Raw -LiteralPath (Join-Path $Repo 'installer\models.json') | ConvertFrom-Json
-$bundled = @($manifest.files | Where-Object { $_.source -is [string] -and $_.source -eq 'bundled' })
-foreach ($b in $bundled) {
-    if (-not (Test-Path -LiteralPath $SideFile)) { Fail "-SideFile not found: $SideFile" }
-    $si = Get-Item -LiteralPath $SideFile
-    if ($si.Name -ne $b.name) { Fail "-SideFile is $($si.Name); models.json bundles $($b.name)." }
-    $h = Get-Sha256 $SideFile
-    if ($si.Length -ne [int64]$b.size -or $h -ne $b.sha256) {
-        Fail ("{0}: {1} bytes, sha256 {2}; models.json says {3} bytes, {4}. Update its entry in installer\models.json." -f $SideFile, $si.Length, $h, $b.size, $b.sha256)
-    }
-    $to = Join-Path $stage ("models\{0}\{1}" -f $b.dir, $b.name)
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
-    Copy-Item -LiteralPath $SideFile -Destination $to
-    Say ("  bundled models\{0}\{1} ({2:N0} MB, sha256 ok)" -f $b.dir, $b.name, ($si.Length / 1MB))
 }
 
 # ---- The exe's DLLs -------------------------------------------------------------------------------------------------
@@ -233,42 +193,22 @@ if ($hits.Count) {
     Say "  WARNING: $msg" Yellow
 } else { Say '  no private strings in nibbler.exe' Green }
 
-# ---- package.json: what install.ps1 and start-nibbler.ps1 read --------------------------------------------------------
+# ---- package.json: the version, for the Nibbler App --------------------------------------------------------
 $commit = ''
 if (Get-Command git -ErrorAction SilentlyContinue) { $commit = (& git -C $Repo rev-parse --short HEAD 2>$null) }
 # bin: every file of the package's bin\, which install.ps1 and the Nibbler app require before they install anything
-$pkg = [ordered]@{ name = 'Nibbler'; version = $Version; commit = [string]$commit; build = (Split-Path -Leaf $bd); vcRuntime = $vcRuntime
+$pkg = [ordered]@{ name = 'Nibbler for Mistral 5 Nano'; version = $Version; commit = [string]$commit; build = (Split-Path -Leaf $bd); vcRuntime = $vcRuntime
                    bin = @(@($Shipped) + 'nibbler.exe') }
 [IO.File]::WriteAllText((Join-Path $stage 'package.json'), (($pkg | ConvertTo-Json) -replace "`r?`n", "`r`n") + "`r`n", [Text.Encoding]::ASCII)
 
-# ---- Smoke test: the packaged exe with the fake engine (no GPU), /health --------------------------------------------
+# ---- Smoke test: the packaged exe's --help (no GPU) names Mistral 5 Nano and the version ---------------------------
 if (-not $NoSmoke) {
-    if (-not (Test-Path -LiteralPath (Join-Path $TokenizerDir 'tiktoken.model'))) { Fail "Smoke test: no tiktoken.model in $TokenizerDir (-TokenizerDir, or -NoSmoke)." }
-    if (Get-NetTCPConnection -State Listen -LocalPort $SmokePort -ErrorAction SilentlyContinue) { Fail "Smoke test: port $SmokePort is in use (-SmokePort)." }
-    $logDir = Join-Path ([IO.Path]::GetTempPath()) ("nibbler-package-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
-    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
-    # The package's own copies of the DLLs, as on another laptop: PATH folders that hold one too (a toolkit's) are
-    # left out of the server's environment
-    $pathBefore = $env:PATH
-    $env:PATH = (@($env:PATH -split ';' | Where-Object {
-        $dir = $_
-        $dir -and -not @($Shipped | Where-Object { try { Test-Path -LiteralPath (Join-Path $dir $_) } catch { $false } }).Count
-    }) -join ';')
-    try {
-        $p = Start-Process -FilePath (Join-Path $stage 'bin\nibbler.exe') -ArgumentList "--fake --port $SmokePort --model-dir `"$TokenizerDir`"" `
-            -NoNewWindow -PassThru -RedirectStandardOutput (Join-Path $logDir 'out.txt') -RedirectStandardError (Join-Path $logDir 'err.txt')
-    } finally { $env:PATH = $pathBefore }
-    $ok = $false; $t0 = Get-Date
-    while (((Get-Date) - $t0).TotalSeconds -lt 10 -and -not $p.HasExited) {
-        Start-Sleep -Milliseconds 250
-        try { if ((Invoke-WebRequest -UseBasicParsing -TimeoutSec 2 "http://127.0.0.1:$SmokePort/health").StatusCode -eq 200) { $ok = $true; break } } catch { }
+    $help = (& (Join-Path $stage 'bin\nibbler.exe') --help 2>&1 | Out-String)
+    $first = (($help -split "`r?`n") | Select-Object -First 1)
+    if ($help -notmatch [regex]::Escape("nibbler $Version - the Nibbler server for Mistral 5 Nano")) {
+        Fail "Smoke test: nibbler.exe --help does not say 'nibbler $Version - the Nibbler server for Mistral 5 Nano' (it says: $first)."
     }
-    $secs = ((Get-Date) - $t0).TotalSeconds
-    if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; [void]$p.WaitForExit(5000) }
-    $tail = @(Get-Content (Join-Path $logDir 'out.txt'), (Join-Path $logDir 'err.txt') -ErrorAction SilentlyContinue)
-    Remove-Item -LiteralPath $logDir -Recurse -Force -ErrorAction SilentlyContinue
-    if (-not $ok) { $tail | Select-Object -Last 10 | ForEach-Object { Say "    $_" }; Fail 'Smoke test: nibbler.exe --fake did not answer /health within 10 s.' }
-    Say ("  smoke test: nibbler.exe --fake answered /health after {0:N1} s" -f $secs) Green
+    Say "  smoke test: $first" Green
 }
 
 # ---- No private strings in the text files ---------------------------------------------------------------------------

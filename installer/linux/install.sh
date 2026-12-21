@@ -9,8 +9,6 @@
 #   ./install.sh --source /mnt/usb [--link]  model files from a folder (found by file name, also behind symbolic
 #                                          links such as a Hugging Face cache; checked by sha256); --link: hard links
 #                                          instead of copies when the folder is on the same file system
-#   ./install.sh --checkpoint radixark     which quantized checkpoint (models.json "checkpoints": nvidia, the default,
-#                                          or radixark); without it the one already installed is kept
 #   ./install.sh --model-dir /data/qwen4   the model folder: keep the checkpoint (43.7 GB of the 45) in this folder
 #                                          instead of the install folder. Files already there are used where they are
 #                                          (checked by sha256), missing ones are fetched into it, and a copy in the
@@ -18,6 +16,16 @@
 #                                          in settings.json ("modelDir"), so a rerun keeps it; --no-model-dir puts the
 #                                          checkpoint back in the install folder (taken from the model folder, whose
 #                                          files stay)
+#   The checkpoint is NVIDIA's (models.json "checkpoints"). RadixArk's, which earlier versions could install (11
+#   shards, model-000NN-of-00011.safetensors), is no longer supported: in the install folder NVIDIA's is fetched in
+#   its place (asked first; --unattended takes yes) and RadixArk's files go once NVIDIA's are all there; a model folder
+#   that holds it is refused, and nothing in it is touched
+#   ./install.sh --no-w4                   without the dense W4 side file (models/w4, 0.8 GB): it is not downloaded,
+#                                          and settings.json says "w4": false (the server starts with --no-w4: the
+#                                          dense matrices in 8-bit, slower writing). A side file already there stays
+#                                          where it is. --w4 turns it on again (downloads it if missing or wrong,
+#                                          "w4": true). Without either the setting is kept (absent: on); asked once
+#                                          when it is not set yet
 #   ./install.sh --port 8086               the server's port (kept in settings.json)
 #   ./install.sh --autostart               enable the systemd user service: Nibbler starts with your user session
 #                                          (asked otherwise); --no-autostart: disable it
@@ -38,9 +46,10 @@ GIB=1073741824
 REQUIRED=(start-nibbler.sh stop-nibbler.sh uninstall.sh models.json LICENSE THIRD-PARTY-NOTICES.md)
 OPTIONAL=(package.json INSTALL.txt)
 # What a start with the installer's defaults takes (192K context, 8 slots; nibbler.exe --plan on Windows, 2026-12-18,
-# installer/install.ps1): about 27 GiB on the GPU and 22.75 GiB of pinned memory. Here both come out of the same
-# memory. Only for the warning before the install; the installed nibbler --plan gives this machine's own numbers.
-NEED_NOW_GIB=50
+# installer/install.ps1): about 27 GiB on the GPU and 22.75 GiB of pinned memory; since 2026-12-20 (wide copy rounds on
+# by default) 27.6 and 22.83. Here both come out of the same memory. Only for the warning before the install; the
+# installed nibbler --plan gives this machine's own numbers.
+NEED_NOW_GIB=51
 
 if [ -t 1 ]; then
     C_RED=$'\e[31m' C_GREEN=$'\e[32m' C_YELLOW=$'\e[33m' C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
@@ -92,15 +101,14 @@ def cpdir(path):
     out(cp['dir'] if cp else '')
 
 # The files to install: "files", with those of the checkpoint's folder replaced by the chosen checkpoint's. The
-# choice: the one asked for, else the first whose files are complete in one of the folders, else the default.
-def manifest(path, want, *folders):
+# choice: the first whose files are complete in one of the folders ("complete"), else the default (since RadixArk's
+# checkpoint is no longer offered, the one choice is NVIDIA's).
+def manifest(path, *folders):
     m = load(path)
     files = list(m.get('files') or [])
     cp = m.get('checkpoints')
     if cp:
         choices = list(cp.get('choices') or [])
-        ids = ', '.join(c['id'] for c in choices)
-        out('ids', '|'.join(c['id'] for c in choices))
         def complete(folder):
             for c in choices:
                 if all(os.path.isfile(os.path.join(folder, f['name'])) and
@@ -108,20 +116,14 @@ def manifest(path, want, *folders):
                     return c
             return None
         choice = None
-        if want:
-            choice = next((c for c in choices if c['id'] == want), None)
-            if not choice:
-                out('error', '--checkpoint %s: models.json offers %s' % (want, ids)); return
-        else:
-            for folder in folders:
-                if folder and not choice: choice = complete(folder)
-            if not choice: choice = next((c for c in choices if c['id'] == cp.get('default')), None)
+        for folder in folders:
+            if folder and not choice: choice = complete(folder)
+        if choice: out('complete')
+        else: choice = next((c for c in choices if c['id'] == cp.get('default')), None)
         if choice:
             files = [f for f in files if f['dir'] != cp['dir']] + list(choice['files'])
-            out('choice', choice['id'], choice.get('name') or choice['id'])
+            out('choice', choice['id'], choice.get('name') or choice['id'], choice.get('repo') or '')
         for name in sorted({f['name'] for c in choices for f in c['files']}): out('cpname', name)
-    elif want:
-        out('error', "--checkpoint: this package's models.json offers no choice of checkpoint"); return
     for f in files:
         src = f.get('source')
         if isinstance(src, str): kind, repo, commit, where = src, '-', '-', '-'
@@ -133,9 +135,12 @@ def manifest(path, want, *folders):
 def setting(path, key):
     v = load(path).get(key)
     out('' if v is None else v)
+def flag(path, key):   # a true / false setting: "true", "false", or "" for anything else
+    v = load(path).get(key)
+    out('true' if v is True else 'false' if v is False else '')
 
-# settings.json: the defaults, then what the file held (a rerun keeps it), then the port and the model folder
-def settings_write(path, port, model_dir):
+# settings.json: the defaults, then what the file held (a rerun keeps it), then the port, the model folder and w4
+def settings_write(path, port, model_dir, w4):
     s = {'port': 8085, 'ctx': 196608, 'slots': 8, 'listen': '127.0.0.1', 'apiKey': ''}
     state = 'ok'
     if os.path.exists(path):
@@ -148,6 +153,7 @@ def settings_write(path, port, model_dir):
     if int(port) > 0: s['port'] = int(port)
     if model_dir: s['modelDir'] = model_dir
     else: s.pop('modelDir', None)
+    s['w4'] = w4 == '1'
     with open(path + '.new', 'w', encoding='utf-8', newline='\n') as f:
         json.dump(s, f, indent=2); f.write('\n')
     os.replace(path + '.new', path)
@@ -397,21 +403,24 @@ lan_url_host() {
 systemd_user() { command -v systemctl > /dev/null 2>&1 && systemctl --user show-environment > /dev/null 2>&1; }
 
 main() {
-    local TARGET='' SOURCE='' CHECKPOINT='' MODEL_DIR='' NO_MODEL_DIR=0 PORT=0 AUTOSTART='' UNATTENDED=0 VERIFY=0 FORCE=0
+    local TARGET='' SOURCE='' MODEL_DIR='' NO_MODEL_DIR=0 PORT=0 AUTOSTART='' UNATTENDED=0 VERIFY=0 FORCE=0
+    local W4_OPT=''   # --w4 yes, --no-w4 no, else the setting
     local MIN_RAM_GB=100 MIN_DISK_GB=50 MIN_DRIVER=''
     LINK=0
     while [ $# -gt 0 ]; do
         case $1 in
-            --target | --source | --checkpoint | --model-dir | --port | --min-ram-gb | --min-disk-gb | --min-driver)
+            --target | --source | --model-dir | --port | --min-ram-gb | --min-disk-gb | --min-driver)
                 if [ $# -lt 2 ]; then die "$1 needs a value"; fi
                 case $1 in
-                    --target) TARGET=$2 ;; --source) SOURCE=$2 ;; --checkpoint) CHECKPOINT=$2 ;;
+                    --target) TARGET=$2 ;; --source) SOURCE=$2 ;;
                     --model-dir) MODEL_DIR=$2 ;; --port) PORT=$2 ;; --min-ram-gb) MIN_RAM_GB=$2 ;;
                     --min-disk-gb) MIN_DISK_GB=$2 ;; --min-driver) MIN_DRIVER=$2 ;;
                 esac
                 shift 2 ;;
             --link) LINK=1; shift ;;
             --no-model-dir) NO_MODEL_DIR=1; shift ;;
+            --w4) if [ "$W4_OPT" = no ]; then die '--w4 and --no-w4: give one of them'; fi; W4_OPT=yes; shift ;;
+            --no-w4) if [ "$W4_OPT" = yes ]; then die '--w4 and --no-w4: give one of them'; fi; W4_OPT=no; shift ;;
             --autostart) AUTOSTART=yes; shift ;;
             --no-autostart) AUTOSTART=no; shift ;;
             --unattended) UNATTENDED=1; shift ;;
@@ -493,24 +502,41 @@ main() {
         if [ -n "$OLD_MODEL_FOLDER" ]; then MOVED_FROM+=("$OLD_MODEL_FOLDER"); fi
     fi
 
-    # The checkpoint: models.json's "checkpoints" offers more than one for the folder checkpoints.dir. --checkpoint,
-    # else the one whose files are already there (in the model folder; else, when that is new, where they were), else
-    # checkpoints.default. Its files replace those of checkpoints.dir in "files".
-    local CHOICE_ID='' CHOICE_NAME='' CHOICE_IDS='' kind a b c d e f g h
+    # The checkpoint: models.json's "checkpoints" names it for the folder checkpoints.dir: the choice whose files are
+    # already there (in the model folder; else, when that is new, where they were), else checkpoints.default. Its
+    # files replace those of checkpoints.dir in "files".
+    local CHOICE_ID='' CHOICE_NAME='' CHOICE_REPO='' CHOICE_COMPLETE=0 kind a b c d e f g h
     while IFS=$'\x1f' read -r kind a b c d e f g h; do
         case $kind in
             error) die "$a" ;;
-            ids) CHOICE_IDS=$a ;;
-            choice) CHOICE_ID=$a; CHOICE_NAME=$b ;;
+            complete) CHOICE_COMPLETE=1 ;;
+            choice) CHOICE_ID=$a; CHOICE_NAME=$b; CHOICE_REPO=$c ;;
             cpname) CP_NAMES+=("$a") ;;
             file) F_DIR+=("$a"); F_NAME+=("$b"); F_SIZE+=("$c"); F_SHA+=("$d"); F_KIND+=("$e"); F_REPO+=("$f"); F_COMMIT+=("$g"); F_PATH+=("$h") ;;
         esac
-    done < <(py manifest "$HERE/models.json" "$CHECKPOINT" "${MODEL_FOLDER:-$OWN_CP_DIR}" "${MOVED_FROM[@]}" || printf 'error\x1f%s\n' 'models.json cannot be read')
+    done < <(py manifest "$HERE/models.json" "${MODEL_FOLDER:-$OWN_CP_DIR}" "${MOVED_FROM[@]}" || printf 'error\x1f%s\n' 'models.json cannot be read')
     if [ ${#F_NAME[@]} -eq 0 ]; then die 'models.json lists no model files'; fi
     # The server loads every *.safetensors of the checkpoint's folder. In the install folder whatever is not this
     # checkpoint's is removed at the end; a model folder is the user's, so one that holds other model files is refused
-    local i x base mine foreign=()
+    local i x base mine foreign=() old_shards=() old_bytes=0 cp_bytes=0
+    for i in "${!F_NAME[@]}"; do
+        if [ "${F_DIR[$i]}" = "$CP_DIR" ]; then cp_bytes=$((cp_bytes + F_SIZE[i])); fi
+    done
+    # RadixArk's checkpoint (11 shards), which earlier versions could install, is no longer supported. Its shards are
+    # told by their names, as models.json no longer lists them.
+    old_shards_in() {
+        local y
+        old_shards=()
+        if [ -z "$1" ] || [ ! -d "$1" ]; then return; fi
+        for y in "$1"/model-?????-of-00011.safetensors "$1"/model-?????-of-00011.safetensors.part; do
+            if [ -e "$y" ] || [ -L "$y" ]; then old_shards+=("$y"); fi
+        done
+    }
     if [ -n "$MODEL_FOLDER" ] && [ -n "$CHOICE_ID" ] && [ -d "$MODEL_FOLDER" ]; then
+        old_shards_in "$MODEL_FOLDER"
+        if [ ${#old_shards[@]} -gt 0 ]; then
+            die "The model folder $MODEL_FOLDER holds RadixArk's checkpoint (11 shards, model-00001-of-00011.safetensors ...), which this version of Nibbler no longer supports: it runs NVIDIA's checkpoint ($(gb "$cp_bytes")). Nothing was changed, and the files in $MODEL_FOLDER are yours: Nibbler never deletes them. Give an empty folder for NVIDIA's checkpoint (--model-dir <folder>), or --no-model-dir for the install folder."
+        fi
         for x in "$MODEL_FOLDER"/*.safetensors "$MODEL_FOLDER"/*.safetensors.part; do
             if [ ! -e "$x" ] && [ ! -L "$x" ]; then continue; fi
             base=$(basename "$x"); base=${base%.part}; mine=0
@@ -524,6 +550,52 @@ main() {
             if [ ${#foreign[@]} -gt 3 ]; then shown+=' ...'; fi
             die "The model folder $MODEL_FOLDER holds model files that are not the $CHOICE_NAME checkpoint's (${shown// /, }): the server would load them too. Nothing was changed. Give a folder that is empty or holds only that checkpoint (--model-dir <folder>), or --no-model-dir for the install folder."
         fi
+    fi
+    # RadixArk's checkpoint in the install folder: this installer's own files. NVIDIA's takes its place (a download of
+    # its size unless --source has it), and RadixArk's files go once NVIDIA's are all there (below).
+    old_shards_in "$OWN_CP_DIR"
+    if [ ${#old_shards[@]} -gt 0 ] && [ -n "$CHOICE_ID" ] && [ "$CHOICE_COMPLETE" = 0 ]; then
+        for x in "${old_shards[@]}"; do old_bytes=$((old_bytes + $(stat -c %s -- "$x"))); done
+        note "RadixArk's checkpoint in $OWN_CP_DIR (${#old_shards[@]} files, $(gb "$old_bytes")) is no longer supported: this version of Nibbler runs NVIDIA's checkpoint ($(gb "$cp_bytes"))."
+        if ! ask "  Fetch NVIDIA's checkpoint now? RadixArk's files are removed once it is complete." 1; then
+            die "Nothing was changed. Run the installer again to switch to NVIDIA's checkpoint."
+        fi
+    fi
+    # The dense W4 side file (models.json's file in "w4"): settings.json "w4", which the Nibbler app's setup writes
+    # too. --w4 / --no-w4 set it; without either the setting is kept (absent: on), and when it is not set yet and the
+    # file is not there, the user is asked once (the answer is kept). Off: the file is not fetched, one already there
+    # is left where it is (turning it on again needs no download; the server does not read it with --no-w4), and the
+    # totals leave it out.
+    local W4_DIR=w4 USE_W4=1 old_w4='' side_bytes=0 side_there=1 SIDE_KEYS=()
+    for i in "${!F_NAME[@]}"; do
+        if [ "${F_DIR[$i]}" = "$W4_DIR" ]; then
+            SIDE_KEYS+=("${F_DIR[$i]}/${F_NAME[$i]}")
+            side_bytes=$((side_bytes + F_SIZE[i]))
+            x=$MODELS_DIR/${F_DIR[$i]}/${F_NAME[$i]}
+            if [ ! -f "$x" ] || [ "$(stat -L -c %s -- "$x")" != "${F_SIZE[$i]}" ]; then side_there=0; fi
+        fi
+    done
+    if [ -f "$TARGET/settings.json" ]; then old_w4=$(py flag "$TARGET/settings.json" w4 2> /dev/null) || old_w4=''; fi
+    case $W4_OPT in
+        yes) USE_W4=1 ;;
+        no) USE_W4=0 ;;
+        *)
+            if [ "$old_w4" = false ]; then USE_W4=0
+            elif [ -z "$old_w4" ] && [ ${#SIDE_KEYS[@]} -gt 0 ] && [ "$side_there" = 0 ]; then
+                # the number: src/kern/prod/README.md "W4 defaults" (2026-12-09, A B B A, on the laptop): one request
+                # 154.5 -> 186.0 tok/s (+20 %), four at once 350 -> 394 (+13 %)
+                if ! ask "Download the dense W4 side file ($(gb "$side_bytes"))? Writing is 13-20 % faster with it (measured 2026-12-09); without it the dense matrices run in 8-bit and long prompts read without the prompt options, more slowly." 1; then USE_W4=0; fi
+            fi ;;
+    esac
+    if [ "$USE_W4" = 0 ]; then
+        local K_DIR=() K_NAME=() K_SIZE=() K_SHA=() K_KIND=() K_REPO=() K_COMMIT=() K_PATH=()
+        for i in "${!F_NAME[@]}"; do
+            if [ "${F_DIR[$i]}" = "$W4_DIR" ]; then continue; fi
+            K_DIR+=("${F_DIR[$i]}"); K_NAME+=("${F_NAME[$i]}"); K_SIZE+=("${F_SIZE[$i]}"); K_SHA+=("${F_SHA[$i]}")
+            K_KIND+=("${F_KIND[$i]}"); K_REPO+=("${F_REPO[$i]}"); K_COMMIT+=("${F_COMMIT[$i]}"); K_PATH+=("${F_PATH[$i]}")
+        done
+        F_DIR=("${K_DIR[@]}"); F_NAME=("${K_NAME[@]}"); F_SIZE=("${K_SIZE[@]}"); F_SHA=("${K_SHA[@]}")
+        F_KIND=("${K_KIND[@]}"); F_REPO=("${K_REPO[@]}"); F_COMMIT=("${K_COMMIT[@]}"); F_PATH=("${K_PATH[@]}")
     fi
     local TOTAL_BYTES=0
     for i in "${!F_NAME[@]}"; do TOTAL_BYTES=$((TOTAL_BYTES + F_SIZE[i])); done
@@ -749,7 +821,7 @@ main() {
     # settings.json: the server's settings for start-nibbler.sh, the same keys as on Windows; a rerun keeps what is
     # there and adds what is missing
     local s_state s_port s_ctx s_slots s_listen s_key
-    IFS=$'\x1f' read -r s_state s_port s_ctx s_slots s_listen s_key < <(py settings_write "$TARGET/settings.json" "$PORT" "$MODEL_FOLDER") ||
+    IFS=$'\x1f' read -r s_state s_port s_ctx s_slots s_listen s_key < <(py settings_write "$TARGET/settings.json" "$PORT" "$MODEL_FOLDER" "$USE_W4") ||
         die "Could not write $TARGET/settings.json."
     if [ "$s_state" = bad ]; then note '  settings.json was not valid JSON (kept as settings.json.bad); writing the defaults'; fi
     if [ "$s_key" = key ]; then s_key=', with an API key'; else s_key=''; fi
@@ -758,8 +830,9 @@ main() {
     # ---- The model files -----------------------------------------------------------------------------------------
     say ''
     title "Model files (${#F_NAME[@]} files, $(gb "$TOTAL_BYTES"))"
-    if [ -n "$CHOICE_ID" ]; then say "  checkpoint $CHOICE_NAME ($CHOICE_ID); another: install.sh --checkpoint <$CHOICE_IDS>"; fi
+    if [ -n "$CHOICE_ID" ]; then say "  checkpoint $CHOICE_NAME ($CHOICE_REPO)"; fi
     if [ -n "$MODEL_FOLDER" ]; then say "  model folder $MODEL_FOLDER: the checkpoint's files are kept there (settings.json \"modelDir\"; --no-model-dir for the install folder)"; fi
+    if [ "$USE_W4" = 0 ] && [ ${#SIDE_KEYS[@]} -gt 0 ]; then say '  without the dense W4 side file (settings.json "w4": false; the server starts with --no-w4): writing is about 13-20 % slower and long prompts read more slowly; install.sh --w4 fetches it'; fi
     CACHE_FILE=$MODELS_DIR/.verified.json
     cache_load
     local BAD=() KEPT=0 GOT=0 key sha size got ncand name d
@@ -828,6 +901,8 @@ main() {
     fi
     local -A known=()
     for i in "${!F_NAME[@]}"; do known[${F_DIR[$i]}/${F_NAME[$i]}]=1; done
+    # a side file that is off stays checked in the cache: turning it on again needs no new hash
+    for key in "${SIDE_KEYS[@]}"; do known[$key]=1; done
     if [ ${#BAD[@]} -eq 0 ]; then
         local -A dirs=()
         for i in "${!F_NAME[@]}"; do

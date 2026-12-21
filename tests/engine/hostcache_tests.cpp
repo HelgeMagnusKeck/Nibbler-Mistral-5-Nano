@@ -1,5 +1,5 @@
 // hostcache_tests.cpp - the conversation cache's host tier (src/engine/README "Host tier", CoreOptions::host_cache_gib):
-// evicted conversations kept in pinned Windows RAM and copied back.
+// evicted conversations kept in pinned Windows RAM and copied back; and (evict) what a full snapshot pool gives up first.
 //   engine_hostcache_tests copy         copy rates between device memory and pinned Windows RAM (no model): the copy
 //                                       engine in one-page pieces (one call each, and one cudaMemcpyBatchAsync) and
 //                                       whole, device <-> host and host -> host
@@ -8,6 +8,11 @@
 //                    the same tokens, the same state after the prompt read (fingerprints) and the same cached count
 //                    as resumed from the GPU pool; a fork from a system prompt kept in the host tier; a writer that
 //                    decodes while a restore runs keeps its tokens; more conversations than the tier holds (its LRU).
+//   engine_hostcache_tests evict        a full snapshot pool (8 entries, no host tier) with 4 conversations of 3 turns
+//                    turn by turn (2 send replies back whole: takeovers; 2 cut them: forks): single entries of idle
+//                    conversations go before whole conversations (src/engine/snap_victim.h, lever 35); every later
+//                    turn resumes at its previous turn's header or later and gives the same tokens and state as the
+//                    conversation alone; only older versions of conversations (branched) are evicted whole.
 //   engine_hostcache_tests speed N      a conversation of ~N prompt tokens, resumed after eviction: time to the first
 //                    token from a cold read (= a re-read) and from the host tier alone; beside a writer from the GPU
 //                    pool, from the host tier and read again; the writer's speed and longest gap meanwhile.
@@ -509,6 +514,97 @@ int run_identity() {
     return ck.failed ? 1 : 0;
 }
 
+// ------------------------------------------------------------------------------------------------ evict
+
+int run_evict() {
+    text::Tokenizer tok;
+    std::string err;
+    if (!tok.load(::fp4::model::dev_model_dir(), &err)) return std::printf("ERROR: tokenizer: %s\n", err.c_str()), 1;
+    std::vector<int32_t> p_a1, p_a7;
+    Golden c3, d11;
+    if (!agent_prompt("01_off_call", p_a1) || !agent_prompt("07_high_call", p_a7) || !load_golden("chat/03_code_python", c3) ||
+        !load_golden("chat/11_document_1500", d11))
+        return std::printf("ERROR: cannot read the golden prompts\n"), 1;
+    constexpr int kEntries = 8, kTurns = 3;
+    auto core = open_core(2, 8192, 1.0, kEntries, 0.0, true);
+    if (!core) return 1;
+    struct Conv {
+        const char* name;
+        std::vector<int32_t> turn1;
+        bool verbatim;
+    };
+    const std::vector<Conv> convs = {{"agent/01 (whole replies)", p_a1, true}, {"agent/07 (whole replies)", p_a7, true},
+                                     {"chat/03 (replies cut)", c3.prompt, false},
+                                     {"chat/11 (replies cut)", d11.prompt, false}};
+    const size_t n = convs.size();
+    std::vector<std::vector<std::vector<int32_t>>> prompts(n);
+    std::vector<std::vector<Outcome>> alone(n), mixed(n);
+    Checks ck;
+    bool ok = true;
+    // each conversation alone on a cache of its own: the pool has room for it
+    for (size_t i = 0; i < n && ok; ++i) {
+        engine::ConvCache cache(*core);
+        cache.set_host(false);
+        std::vector<int32_t> prompt = convs[i].turn1;
+        for (int t = 0; t < kTurns && ok; ++t) {
+            if (t > 0) {
+                std::vector<int32_t> reply = alone[i].back().tokens;
+                if (!convs[i].verbatim) reply.resize(std::min<size_t>(reply.size(), 5));
+                prompt = next_turn(tok, prompt, reply, kUserTurns[t - 1]);
+            }
+            prompts[i].push_back(prompt);
+            alone[i].push_back(run_one(*core, &cache, prompt, 32, &ok));
+        }
+        if (cache.stats().evictions_snapshots - cache.stats().evictions_branched > 0)
+            std::printf("  note: %s alone evicted for snapshot entries\n", convs[i].name);
+        cache.make_room(1 << 30);
+    }
+    if (!ok) return 1;
+    // all four on one cache, turn by turn: 4 conversations of 3-4 entries each on 8
+    engine::ConvCache cache(*core);
+    cache.set_host(false);
+    for (int t = 0; t < kTurns && ok; ++t)
+        for (size_t i = 0; i < n && ok; ++i) mixed[i].push_back(run_one(*core, &cache, prompts[i][static_cast<size_t>(t)], 32, &ok));
+    if (!ok) return 1;
+    const engine::ConvCache::Stats st = cache.stats();
+    std::printf("4 conversations on %d entries: %lld hits (%lld takeovers, %lld forks), %lld evictions (%lld for entries, "
+                "%lld branched), %lld entries dropped from idle conversations, %lld thinned, %d of %d entries in use\n",
+                kEntries, static_cast<long long>(st.hits), static_cast<long long>(st.takeovers), static_cast<long long>(st.forks),
+                static_cast<long long>(st.evictions), static_cast<long long>(st.evictions_snapshots),
+                static_cast<long long>(st.evictions_branched), static_cast<long long>(st.snapshots_dropped),
+                static_cast<long long>(st.snapshots_thinned), st.snapshots_used, st.snapshots);
+    ck.expect(st.snapshots_dropped > 0, "the pool never ran full (no entry dropped from an idle conversation)");
+    ck.expect(st.evictions == st.evictions_branched, "%lld conversations evicted whole, only %lld of them older versions",
+              static_cast<long long>(st.evictions), static_cast<long long>(st.evictions_branched));
+    for (size_t i = 0; i < n; ++i)
+        for (int t = 0; t < kTurns; ++t) {
+            const Outcome& a = alone[i][static_cast<size_t>(t)];
+            const Outcome& m = mixed[i][static_cast<size_t>(t)];
+            // the previous turn's header: the last <|im_start|> of its prompt (the batch's snapshot point (2))
+            int header = 0;
+            if (t > 0) {
+                const std::vector<int32_t>& pp = prompts[i][static_cast<size_t>(t - 1)];
+                for (int k = static_cast<int>(pp.size()) - 2; k > 0; --k)
+                    if (pp[static_cast<size_t>(k)] == 248045) {   // <|im_start|> (batch.cpp kImStart)
+                        header = k;
+                        break;
+                    }
+            }
+            const bool tok_ok = a.tokens == m.tokens, fp_ok = a.have_fp && m.have_fp && a.fp == m.fp;
+            std::printf("  %-26s turn %d: prompt %5d, cached %5d (alone %5d, previous header %5d), tokens %s, state %s\n",
+                        convs[i].name, t + 1, m.done.prompt_tokens, m.done.cached, a.done.cached, header,
+                        tok_ok ? "equal" : "DIFFER", fp_ok ? "equal" : "DIFFERS");
+            ck.expect(tok_ok, "%s turn %d: tokens differ from the conversation alone", convs[i].name, t + 1);
+            ck.expect(fp_ok, "%s turn %d: state after the prompt read differs from the conversation alone", convs[i].name, t + 1);
+            if (t > 0)
+                ck.expect(m.done.cached >= header && header > 0, "%s turn %d: cached %d, below the previous turn's header %d",
+                          convs[i].name, t + 1, m.done.cached, header);
+        }
+    cache.make_room(1 << 30);
+    std::printf("%d checks passed, %d failed\nRESULT %s\n", ck.passed, ck.failed, ck.failed ? "FAIL" : "PASS");
+    return ck.failed ? 1 : 0;
+}
+
 // ------------------------------------------------------------------------------------------------ speed
 
 // A long prompt: the repository's own sources as one user turn, cut to n tokens.
@@ -632,7 +728,8 @@ int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
     if (mode == "copy") return run_copy();
     if (mode == "identity") return run_identity();
+    if (mode == "evict") return run_evict();
     if (mode == "speed" && argc > 2) return run_speed(std::atoi(argv[2]));
-    std::printf("usage: engine_hostcache_tests copy | identity | speed <prompt tokens>\n");
+    std::printf("usage: engine_hostcache_tests copy | identity | evict | speed <prompt tokens>\n");
     return 1;
 }

@@ -149,7 +149,9 @@ constexpr QwenOption kIgnored[] = {
     {"--host-cache-gib", true}, {"--qsa-key16", false},    {"--image-max-pixels", true}, {"--image-cache-mib", true},
     {"--late-system-as-user", false}, {"--kv-gib", true},  {"--w4-file", true},          {"--drafter-dir", true},
     {"--no-vision", false},    {"--no-image-fetch", false}, {"--prompt-hc2", false},  {"--tables-gpu", false},
-    {"--prompt-slice-ms", true},
+    {"--prompt-slice-ms", true}, {"--no-prompt-r16", false}, {"--no-prompt-hc2", false}, {"--no-prompt-gdnc", false},
+    {"--no-prompt-a16", false}, {"--no-qsa-key16", false}, {"--no-w4", false},   {"--ngram-ssd", false},
+    {"--ngram-cache-mib", true},
 };
 
 void usage() {
@@ -222,8 +224,9 @@ void usage() {
         "  --fake-reply N         fake: tokens of the default answer (200)\n"
         "Images and video are not served (text only). The Qwen engine's options (--prompt-*, --prompt-slice-ms,\n"
         "--copy-wide, --host-cache-gib, --qsa-key16, --tables-gpu, --kv-gib, --w4-file, --drafter-dir, --image-*,\n"
-        "--no-vision, --no-image-fetch, --late-system-as-user) are accepted and change nothing (one note line says\n"
-        "which were given); --snapshots auto keeps Nano's default.\n");
+        "--no-vision, --no-image-fetch, --late-system-as-user, --no-w4, --ngram-ssd, --ngram-cache-mib, the --no-\n"
+        "forms of the Qwen defaults) are accepted and change nothing (one note line says which were given);\n"
+        "--snapshots auto keeps Nano's default; --no-kv8 keeps Nano's caches 16-bit (its default).\n");
 }
 
 }  // namespace
@@ -287,6 +290,7 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-moe4") prompt_moe4 = true;
         else if (a == "--prompt-t4x2") prompt_t4x2 = true;
         else if (a == "--kv8") kv8 = true;
+        else if (a == "--no-kv8") kv8 = false;   // the Qwen server's form (its default is on); Nano's default stays off
         else if (a == "--moe-sparse") moe_sparse = true;
         else if (a == "--mtp" && has) mtp = std::atoi(next().c_str());
         else if (a == "--mtp-hot" && has) mtp_hot = std::atoi(next().c_str());

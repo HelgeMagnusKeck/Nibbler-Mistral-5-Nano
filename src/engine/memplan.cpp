@@ -120,7 +120,7 @@ PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a) {
     // pool as set, or the 32 of an auto pool that did not grow): the tables and buffers are not a choice, and the KV
     // pool is the part that can give way. The block may take the rest.
     const double pinned_first =
-        a.pinned_tables + a.pinned_buffers + a.pinned_host +
+        a.pinned_tables + a.pinned_buffers + a.pinned_host + a.host_plain +
         (p.snapshots_auto ? std::clamp(std::min(a.snapshots_auto_max, kSnapAutoLarge), kSnapAutoMin, kSnapAuto) : a.snapshots) *
             a.snapshot_bytes;
     const double pool_free = std::max(0.0, static_cast<double>(m.share) - used);   // unified: all that is free now
@@ -175,7 +175,9 @@ PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a) {
     // The snapshot pool and the pinned total: under the free RAM and the free part of the shared segment.
     const double ram_free = m.ram_free > 0 ? static_cast<double>(m.ram_free) : kNoLimit;   // no answer: no test
     const double seg_free = segment_free(m);
-    p.pinned_room = std::min(ram_free, seg_free);
+    // the plain host memory (PoolAsk::host_plain) is taken from the free RAM first; the GPU does not map it
+    const double ram_room = ram_free < kNoLimit ? std::max(0.0, ram_free - a.host_plain) : kNoLimit;
+    p.pinned_room = std::min(ram_room, seg_free);
     // unified: what the block and the memory taken before the engine leave of it
     if (m.unified && p.pinned_room < kNoLimit)
         p.pinned_room = std::max(0.0, p.pinned_room - a.device_before - p.device_bytes - a.graph_bytes);
@@ -310,7 +312,7 @@ PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a) {
                                               a.pinned_host > 0 ? std::format(" and the host tier's {:.1f} GiB", gib(a.pinned_host))
                                                                 : "",
                                               gib(a.pinned_buffers));
-        if (seg_free < ram_free) {
+        if (seg_free < ram_room) {
             p.error = std::format("not enough memory that the GPU can map for the model: it keeps {:.1f} GiB in pinned "
                                   "Windows memory ({}), but the GPU can map only {:.1f} GiB of the {:.1f} GiB that Windows "
                                   "has (shared GPU memory), {:.1f} GiB of it free. {}",
@@ -325,12 +327,18 @@ PoolPlan plan_pool(const SystemMemory& m, const PoolAsk& a) {
             p.error = std::format("not enough free memory (RAM) for the model: it keeps {:.1f} GiB in Windows memory ({}), "
                                   "but only {:.1f} GiB of the {:.1f} GiB that Windows has are free. Close other programs "
                                   "and start again{}",
-                                  gib(pinned_want), parts, gib(ram_free), gib(static_cast<double>(m.ram_total)),
+                                  gib(pinned_want + a.host_plain),
+                                  a.host_plain > 0 ? std::format("{}, and {:.1f} GiB of n-gram page cache, not pinned", parts,
+                                                                 gib(a.host_plain))
+                                                   : parts,
+                                  gib(ram_free), gib(static_cast<double>(m.ram_total)),
                                   !fix.empty()      ? ". If that is not enough: " + fix
                                   : advice.empty() ? std::string()
                                                    : ". If that is not enough: " + lower_first(advice));
         }
         if (a.pinned_host > 0) p.error += ". The host tier can also be made smaller (hostCacheGib, --host-cache-gib)";
+        if (a.host_plain > 0 && seg_free >= ram_room)
+            p.error += ". The n-gram page cache can also be made smaller (--ngram-cache-mib)";
         return p;
     }
     p.ok = true;

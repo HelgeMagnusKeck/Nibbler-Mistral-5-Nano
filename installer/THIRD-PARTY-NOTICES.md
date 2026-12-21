@@ -46,11 +46,6 @@ SOFTWARE.
 
 ## Qwen4-35B-A3B, NVFP4 checkpoint (downloaded, not included)
 
-The installer downloads one of two checkpoints, the user's choice (models.json "checkpoints"); NVIDIA's is the
-default.
-
-NVIDIA's:
-
 - Source: https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4, commit 8e5a3e908c39c939720386f56dccabdcc4da79d1.
   install.ps1 downloads these files unchanged into `models\qwen4-nvfp4`: config.json, tiktoken.model,
   tokenizer_config.json and model-00001-of-00004.safetensors to model-00004-of-00004.safetensors.
@@ -58,21 +53,12 @@ NVIDIA's:
   quantized derivative of Qwen/Qwen4-35B-A3B, made with NVIDIA Model Optimizer. The repository's LICENSE file carries
   the notice "Copyright 2026 Alibaba Cloud".
 
-RadixArk's:
-
-- Source: https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4, commit 7d83fac3c8f038eebf69d6373e332853fb5001a7.
-  install.ps1 downloads these files unchanged into `models\qwen4-nvfp4`: config.json, tiktoken.model,
-  tokenizer_config.json and model-00001-of-00011.safetensors to model-00011-of-00011.safetensors.
-- License: Apache License 2.0, as stated in that repository's model card (full text below). The checkpoint is a
-  quantized derivative of Qwen/Qwen4-35B-A3B. The repository's LICENSE file (added in a later commit) carries the
-  notice "Copyright 2026 Alibaba Cloud".
-
 ## Nibbler's 4-bit dense layers (downloaded, not included)
 
 - Source: https://huggingface.co/HelgeKeck/Qwen4-35B-A3B-NVFP4-Nibbler, commit
-  c2eb9595a3252285d01b74163449905d0dbccfba. install.ps1 downloads dense-nvfp4.safetensors into `models\w4`.
-- A modified work made from the checkpoints above (their 16-bit parts are the same bytes): the dense (16-bit)
-  weights of Qwen4-35B-A3B, quantized again to 4 bits (NVFP4) with Nibbler's own calibration. This file was
+  2651e836a34cc5db1891e5e11b150852f10417a7. install.ps1 downloads dense-nvfp4.safetensors into `models\w4`.
+- A modified work made from the checkpoint above: the dense (16-bit) weights of Qwen4-35B-A3B, which it carries
+  unchanged, quantized again to 4 bits (NVFP4) with Nibbler's own calibration. This file was
   changed from the original weights in that way.
 - License: Apache License 2.0 (full text below). Copyright 2026 Alibaba Cloud for the original weights.
 

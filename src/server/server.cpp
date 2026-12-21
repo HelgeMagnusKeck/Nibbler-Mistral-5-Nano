@@ -421,7 +421,9 @@ void ApiServer::Impl::metrics_route(net::Response& res) {
     j.kv_int("host_saves", c.host_saves).kv_int("host_restores", c.host_restores);
     j.kv_int("takeovers", c.takeovers).kv_int("forks", c.forks).kv_int("evictions_snapshots", c.evictions_snapshots);
     j.kv_int("evictions_pages", c.evictions_pages).kv_int("evictions_branched", c.evictions_branched);
-    j.kv_int("snapshots_thinned", c.snapshots_thinned).end_obj();
+    j.kv_int("snapshots_thinned", c.snapshots_thinned).kv_int("snapshots_dropped", c.snapshots_dropped);
+    j.kv_int("divergences", c.divergences).kv_int("divergence_tokens_lost", c.divergence_tokens_lost);
+    j.kv_int("divergence_last_at", c.divergence_last_at).kv_int("divergence_last_ideal", c.divergence_last_ideal).end_obj();
     // the Qwen server's image counters, as a stub of the same name: text only
     j.key("vision").obj().kv_bool("images", false).kv_bool("video", false).kv_bool("image_fetch", false).end_obj();
     j.end_obj();

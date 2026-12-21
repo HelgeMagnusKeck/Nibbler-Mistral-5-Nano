@@ -1,7 +1,7 @@
 ---
 license: apache-2.0
 base_model:
-- RadixArk/Qwen4-35B-A3B-NVFP4
+- nvidia/Qwen4-35B-A3B-NVFP4
 base_model_relation: quantized
 tags:
 - nvfp4
@@ -15,7 +15,7 @@ This repository holds one weights file, `dense-nvfp4.safetensors`, and its manif
 on its own**. It is a side
 file for [Nibbler](https://github.com/HelgeMagnusKeck/Nibbler), an inference server for Qwen4-35B-A3B on the NVIDIA N1X.
 
-The checkpoint [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) stores the MoE
+The checkpoint [nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) stores the MoE
 experts in 4 bits (NVFP4). Its other layers stay in 16 bits: attention, the linear-attention (GDN) projections and
 the shared experts. This file holds those 16-bit layers quantized to 4 bits as well. With it, each generated token
 reads fewer bytes, so Nibbler runs faster on a memory-bound laptop GPU.
@@ -30,35 +30,39 @@ You do not need to download it by hand. Nibbler's installer (the
 | | |
 | --- | --- |
 | File | `dense-nvfp4.safetensors`, 764,667,344 bytes |
-| SHA-256 | `5c2bc46f42e4836af9ee2988d58f532e0ede9373112c968990c3d8aa89870417` |
+| SHA-256 | `7c48f3905f74ca8b83eb083b028b1a5b640f305d33f3d1b35b853142af11ef3b` |
 | Tensors | 780: weights in NVFP4 (E2M1 values, E4M3 scales per 16 values, one FP32 scale per matrix) |
-| Used with | RadixArk/Qwen4-35B-A3B-NVFP4 at commit `7d83fac3c8f038eebf69d6373e332853fb5001a7`, or nvidia/Qwen4-35B-A3B-NVFP4 at commit `8e5a3e908c39c939720386f56dccabdcc4da79d1` (the same 16-bit layers, byte for byte) |
+| Used with | nvidia/Qwen4-35B-A3B-NVFP4 at commit `8e5a3e908c39c939720386f56dccabdcc4da79d1` |
 
 Nibbler uses 4-bit weights only for the matrices where its quality gate allows them. It reads the others from the
 checkpoint and runs them in 8 bits.
 
 ## How it was made
 
+This is the third public version of the file (v3, 2026-12-20). Version 1 (SHA-256 `5c2bc46f...`, 2026-12-10) is
+still at commit `c2eb9595a3252285d01b74163449905d0dbccfba` of this repository; older Nibbler releases download that one.
+
+- **Source weights:** the checkpoint's 16-bit dense layers, byte for byte those of nvidia/Qwen4-35B-A3B-NVFP4 at
+  the commit above (`dense-nvfp4.manifest.json` names the copy of the checkpoint they were read from).
 - **Method:** the scales come from a Hessian-weighted search over the E4M3 scale codes. Then GPTQ runs with a static
-  activation order over fixed natural 16-value blocks, damping 0.1, on all 150 dense matrices.
-- **Hessians:** Nibbler's own forward pass (`tests/gate/w4_calib`) collects them on two halves of a calibration
-  corpus. Each half is about 0.5 million tokens, and Qwen4's chat format is applied with special tokens parsed.
-- **Calibration corpus:** only text that may be published, 1,075,808 tokens in 422 documents. It has no private
-  conversations, user documents or other people's private code. The manifests `dense-nvfp4.manifest.json` and
-  `calib/corpus.manifest.json` next to the file list every source file and the hashes of both halves.
+  activation order over fixed natural 16-value blocks, damping 0.1. v3 solves the 80 matrices Nibbler loads in 4 bits
+  by default (linear-attention input projections, attention q/k/v and output); the linear-attention output and the
+  shared experts, which Nibbler keeps in 8 bits, are v1's bytes.
+- **Hessians:** Nibbler's own forward pass (`tests/gate/w4_calib`) collects them on two halves of each part of the
+  calibration corpus, with Qwen4's chat format applied and special tokens parsed, and sums them.
+- **Calibration corpus:** only text that may be published, 2,815,530 tokens read. It has no private conversations,
+  user documents or other people's private code. The manifests `dense-nvfp4.manifest.json`,
+  `calib/corpus.manifest.json` and `calib/<part>/corpus.manifest.json` list every source file and the hashes of all
+  halves.
 
-  | Source | License | Tokens |
-  | --- | --- | --- |
-  | Python standard library sources | PSF-2.0 | 107,604 |
-  | Python pydoc topics | PSF-2.0 | 39,769 |
-  | Nibbler code | MIT | 91,988 |
-  | Nibbler docs | MIT | 63,964 |
-  | Text the model wrote itself (see below) | model output | 772,483 |
+  | Part | What | License | Tokens read |
+  | --- | --- | --- | --- |
+  | v1 | v1's corpus unchanged: Python standard library sources and pydoc topics, Nibbler code and docs, 772,483 tokens the model wrote itself | PSF-2.0, MIT, model output | 1,075,808 |
+  | pub | 15 public repositories at a release tag: Newtonsoft.Json, Humanizer, Polly (C#), lodash, express, axios (JavaScript), zod, ky (TypeScript), fmt (C++), ripgrep (Rust), cobra (Go), gson (Java), the Rust book in English, German and Chinese | MIT, BSD-3-Clause, Apache-2.0 | 617,159 |
+  | gen3 | 211 conversations run on Nibbler with these 4-bit layers off, 485,421 tokens written by the model: new code, multi-turn edits returning whole files, JSON answers, questions on long documents (4K-12K tokens, also German and Chinese), agent sessions of up to 14 requests on the sources above | model output on the sources above | 1,122,563 |
 
-  The model-written part comes from about 300 prompts, run on Nibbler with these 4-bit layers off. There are agent
-  tasks with tool calls (226,414 tokens), code in 10 languages (202,736), think-then-code (89,917), short snippets
-  (70,213), prose (57,995), German (51,136) and Chinese (74,072).
-- **Tools:** `tools/w4cal/generate.py`, `tools/w4cal/corpus.py`, `tools/w4cal/w4cal.py` and `tests/gate/w4_calib` in the [Nibbler repository](https://github.com/HelgeMagnusKeck/Nibbler).
+- **Tools:** `tools/w4cal/generate.py`, `tools/w4cal/generate3.py`, `tools/w4cal/corpus.py`, `tools/w4cal/w4cal.py`
+  and `tests/gate/w4_calib` in the [Nibbler repository](https://github.com/HelgeMagnusKeck/Nibbler).
 
 ## Quality
 
@@ -67,15 +71,16 @@ held-out set the corpus never saw, in two ways:
 - forced: the reference text is fed in;
 - free: the model writes its own text.
 
-| | Result |
-| --- | --- |
-| forced output dNLL [90 % interval] | +0.0046 [-0.0005, +0.0101] (limit +0.005) |
-| free output dNLL (95 % bound) | -0.0032 (+0.0083) |
-| free gate | PASS (0.83 % of safe steps lost) |
+| | v3 (this file) | v1 |
+| --- | --- | --- |
+| forced output dNLL (limit +0.005) | +0.0035 | +0.0046 |
+| forced mean KLD, first 2048 positions | 0.0302 | 0.0315 |
+| free output dNLL (95 % bound) | -0.0013 (+0.0107) | -0.0032 (+0.0083) |
+| free gate | PASS (0.83 % of safe steps lost) | PASS (0.83 %) |
 
-Nibbler's author runs a second file, made from the same method on a corpus that is not published. Against that file,
-this one writes new C# and JavaScript code about 9-10 % slower, because the drafter's guesses are accepted less
-often. C++ new code and rewrites run at the same speed.
+Nibbler's author runs a second file, made from the same method on a corpus that is not published. On 27 new-code
+prompts in C++, C# and JavaScript, the drafter keeps 2.2 % more tokens per round with v3 than with that file
+(3.98 against 3.90; v1: 3.81), so v3 writes code at least as fast.
 
 The server's identity tests also pass with this file. These check that its batched, cached and drafted paths give
 the same tokens as one plain forward pass.
@@ -83,9 +88,9 @@ the same tokens as one plain forward pass.
 ## Requirements
 
 The file only runs in Nibbler. Nibbler runs on:
-- Windows 11 on Arm with an NVIDIA N1X (compute capability 12.1);
+- Windows 11 on Arm with an NVIDIA N1X (compute capability 12.1), or Linux on the same chip (DGX Spark, GB10);
 - 128 GB of RAM, with a GPU memory share of at least 32 GiB;
-- NVIDIA driver 616.41 or later;
+- NVIDIA driver 616.41 or later on Windows, 580 or later on Linux;
 - about 50 GB of free disk space.
 
 ## License

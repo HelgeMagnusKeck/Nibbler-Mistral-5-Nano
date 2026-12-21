@@ -56,6 +56,22 @@ __device__ __forceinline__ void store_part(uint16_t* e, int32_t* gout, const flo
     if (gout && part == 0) gout[j * kHeads + h] = (int32_t)g;
 }
 
+// --ngram-ssd (Gather::staged): the host already hashed the rows and assembled their bytes (row j, head h at
+// staged + j * 2048 + h * 128), so the address needs no hash and g stays 0. A template, so the default form (kStaged
+// false) is the same code as without the option.
+template <bool kStaged>
+__device__ __forceinline__ const uint8_t* row_src(const Gather& a, const uint64_t P, const uint64_t O, const int j,
+                                                  const int h, uint64_t& g) {
+    if constexpr (kStaged) {
+        g = 0;
+        return a.staged + (size_t)j * (kHeads * kRowBytes) + kRowBytes * h;
+    } else {
+        g = table_row(a.c, P, O, a.rows[j], h);
+        return a.table + g * kRowBytes;
+    }
+}
+
+template <bool kStaged>
 __global__ void __launch_bounds__(kGatherThreads) gather_kernel(const Gather a, const int ncap) {
     __shared__ float lut[256];
     const int tid = threadIdx.x, j = blockIdx.x;
@@ -66,13 +82,15 @@ __global__ void __launch_bounds__(kGatherThreads) gather_kernel(const Gather a, 
     const int W = min(max(*reinterpret_cast<const volatile int32_t*>(a.nrows), 0), ncap);
     if (j >= W) return;
     const int h = tid >> 3, part = tid & 7;
-    const uint64_t g = table_row(a.c, a.c.P[h], a.c.O[h], a.rows[j], h);
-    store_part(a.e, a.g, lut, j, h, part, g, *reinterpret_cast<const uint4*>(a.table + g * kRowBytes + 16 * part));
+    uint64_t g;
+    const uint8_t* src = row_src<kStaged>(a, a.c.P[h], a.c.O[h], j, h, g);
+    store_part(a.e, a.g, lut, j, h, part, g, *reinterpret_cast<const uint4*>(src + 16 * part));
 }
 
 // Persistent form (gather_grid): a few CTAs walk the rows in groups of kGridRows, every thread with kGridRows table
 // loads in flight before it converts any. The page walks of the mapped table are nearly serial anyway (lab/memory:
 // 9-10 M rows/s whatever the batch), so few CTAs lose little and leave the SMs to the kernels beside the branch.
+template <bool kStaged>
 __global__ void __launch_bounds__(kGatherThreads) gather_grid_kernel(const Gather a, const int ncap) {
     __shared__ float lut[256];
     const int tid = threadIdx.x;
@@ -89,10 +107,7 @@ __global__ void __launch_bounds__(kGatherThreads) gather_grid_kernel(const Gathe
 #pragma unroll
         for (int k = 0; k < kGridRows; ++k) {
             g[k] = 0, v[k] = make_uint4(0u, 0u, 0u, 0u);
-            if (j0 + k < W) {
-                g[k] = table_row(a.c, P, O, a.rows[j0 + k], h);
-                v[k] = *reinterpret_cast<const uint4*>(a.table + g[k] * kRowBytes + 16 * part);
-            }
+            if (j0 + k < W) v[k] = *reinterpret_cast<const uint4*>(row_src<kStaged>(a, P, O, j0 + k, h, g[k]) + 16 * part);
         }
 #pragma unroll
         for (int k = 0; k < kGridRows; ++k)
@@ -301,13 +316,15 @@ cudaError_t launch(K kernel, int grid, int threads, cudaStream_t stream, bool pd
 
 cudaError_t gather_rows(const Gather& a, int ncap, cudaStream_t stream, bool pdl) {
     if (ncap < 1) return cudaErrorInvalidValue;
-    return launch(gather_kernel, ncap, kGatherThreads, stream, pdl, a, ncap);
+    if (a.staged) return launch(gather_kernel<true>, ncap, kGatherThreads, stream, pdl, a, ncap);
+    return launch(gather_kernel<false>, ncap, kGatherThreads, stream, pdl, a, ncap);
 }
 cudaError_t gather(const Gather& a, cudaStream_t stream, bool pdl) { return gather_rows(a, kMaxRows, stream, pdl); }
 cudaError_t gather_grid(const Gather& a, int ncap, int ctas, cudaStream_t stream, bool pdl) {
     if (ncap < 1 || ctas < 1) return cudaErrorInvalidValue;
     const int need = (ncap + kGridRows - 1) / kGridRows;   // more CTAs than row groups would only idle
-    return launch(gather_grid_kernel, ctas < need ? ctas : need, kGatherThreads, stream, pdl, a, ncap);
+    if (a.staged) return launch(gather_grid_kernel<true>, ctas < need ? ctas : need, kGatherThreads, stream, pdl, a, ncap);
+    return launch(gather_grid_kernel<false>, ctas < need ? ctas : need, kGatherThreads, stream, pdl, a, ncap);
 }
 
 size_t workspace_bytes() { return 128; }

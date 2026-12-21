@@ -60,7 +60,9 @@ struct BatchDone {
     int slot = -1;
     int prompt_tokens = 0, cached = 0, generated = 0, rounds = 0;
     int64_t drafts_offered = 0, drafts_accepted = 0;
+    int64_t prediction_accepted = 0;   // of drafts_accepted: from GenConfig::prediction (Generator::prediction_accepted)
     double queued_ms = 0, prompt_ms = 0, decode_ms = 0, ttft_ms = -1;   // ttft: from add() to the first tokens
+    CacheDivergence divergence;        // lever 47: ConvCache::find's report (ideal -1: none)
 };
 
 // One image or video frame group of a request (fp4::MediaRows of src/server/engine_api.h; docs/design/vision.md 5).

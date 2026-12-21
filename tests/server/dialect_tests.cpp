@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <thread>
 
+#include "src/chat/chat.h"
 #include "tests/server/check.h"
 
 namespace fp4::server::test {
@@ -714,7 +715,7 @@ void test_cache_salt(const text::Tokenizer& tok) {
                    c["conversations"].as_int64() >= 1 && c["conversations"].as_int64() <= 16 && c["evictions"].as_int64() == 0 &&
                    c.find("snapshots_used") && c.find("snapshots") && c.find("host_restores") && c.find("forks") &&
                    c.find("takeovers") && c.find("evictions_snapshots") && c.find("evictions_pages") &&
-                   c.find("evictions_branched") && c.find("snapshots_thinned"),
+                   c.find("evictions_branched") && c.find("snapshots_thinned") && c.find("snapshots_dropped"),
                "cache stats in /metrics: %s (reused %lld)", dump(c).c_str(), static_cast<long long>(reused));
     }
     // Anthropic and Responses carry it to the engine as well
@@ -834,10 +835,140 @@ void test_cache_prompt(const text::Tokenizer& tok) {
     clock.report("false reads cold and keeps nothing, true/missing cache, all families, non-booleans refused");
 }
 
+// Cache divergence (lever 47, 2026-12-20): a client that sends the conversation back as the model wrote it resumes at
+// the ideal point and counts nothing; one that changed an earlier assistant turn counts one divergence at the first
+// changed token; a retry and another conversation that shares only the opening count nothing; /metrics shows it.
+void test_cache_divergence(const text::Tokenizer& tok) {
+    SectionClock clock("cache divergence");
+    FakeOptions fo;
+    fo.decode_tok_s = 100000;
+    fo.prompt_tok_s = 1e7;
+    Rig rig(tok, fo);
+    const auto ll = [](int64_t v) { return static_cast<long long>(v); };
+    struct Got {
+        int status = 0;
+        int64_t input = -1, cached = -1, output = -1;
+        std::string text;
+    };
+    auto chat = [&](const std::string& messages) {
+        const HttpResult r = rig.post("/v1/chat/completions", "{\"messages\": " + messages +
+                                                                  ", \"reasoning_effort\": \"off\", \"cache_salt\": \"dv\"}");
+        J b(r.body);
+        return Got{r.status, b["usage"]["prompt_tokens"].as_int64(), b["usage"]["prompt_tokens_details"]["cached_tokens"].as_int64(),
+                   b["usage"]["completion_tokens"].as_int64(), std::string(b["choices"][0]["message"]["content"].as_string())};
+    };
+    // the fake publishes its status after a round: wait until the lookups of all requests so far are in
+    auto cache = [&](int64_t lookups) {
+        J m(rig.get("/metrics").body);
+        for (const double t = now_ms(); m["engine"]["cache"]["lookups"].as_int64() < lookups && now_ms() - t < 2000;)
+            m.parse(rig.get("/metrics").body);
+        return m;
+    };
+    // the prompt's ids as the server renders them (apply-template, then tokenize with the special tokens)
+    auto ids = [&](const std::string& messages) {
+        J t(rig.post("/apply-template", "{\"messages\": " + messages + ", \"reasoning_effort\": \"off\"}").body);
+        J k(rig.post("/tokenize", "{\"content\": " + q(t["prompt"].as_string()) + "}").body);
+        std::vector<int64_t> v;
+        for (const json::Value& x : k["tokens"].items()) v.push_back(x.as_int64());
+        return v;
+    };
+    const auto user = [](std::string_view text) { return "{\"role\": \"user\", \"content\": " + q(text) + "}"; };
+    const auto assistant = [](std::string_view text) { return "{\"role\": \"assistant\", \"content\": " + q(text) + "}"; };
+    const std::string u1 = user("first question about divergence fake:nocall fake:tokens=5");
+    const std::string u2 = user("second question fake:nocall fake:tokens=5");
+    const std::string u3 = user("third question fake:nocall fake:tokens=5");
+
+    const Got g1 = chat("[" + u1 + "]");
+    const std::string m2 = "[" + u1 + ", " + assistant(g1.text) + ", " + u2 + "]";
+    const Got g2 = chat(m2);
+    {
+        const J m = cache(2);
+        const json::Value& c = m["engine"]["cache"];
+        expect(g1.status == 200 && g2.status == 200 && g2.cached == g1.input + g1.output - 1 && c["divergences"].as_int64() == 0 &&
+                   c["divergence_tokens_lost"].as_int64() == 0 && c["divergence_last_at"].as_int64() == -1 &&
+                   c["divergence_last_ideal"].as_int64() == -1,
+               "divergence: the reply sent back as written resumes at the ideal point (cached %lld = %lld + %lld - 1), nothing "
+               "counted: %s",
+               ll(g2.cached), ll(g1.input), ll(g1.output), dump(c).c_str());
+    }
+    // a retry of the same prompt: a prefix of the cached conversation, no divergence
+    const Got r2 = chat(m2);
+    expect(r2.status == 200 && cache(3)["engine"]["cache"]["divergences"].as_int64() == 0, "divergence: a retry counts none");
+    // the client changed the first assistant turn: the match stops at its first token
+    const std::string m3 = "[" + u1 + ", " + assistant("EDITED " + g1.text) + ", " + u2 + ", " + assistant(g2.text) + ", " + u3 + "]";
+    const std::vector<int64_t> p2 = ids(m2), p3 = ids(m3);
+    size_t want = 0;
+    while (want < p2.size() && want < p3.size() && p2[want] == p3[want]) ++want;
+    const Got g3 = chat(m3);
+    {
+        const J m = cache(4);
+        const json::Value& c = m["engine"]["cache"];
+        expect(g3.status == 200 && static_cast<int64_t>(p2.size()) == g2.input && static_cast<int64_t>(p3.size()) == g3.input &&
+                   c["divergences"].as_int64() == 1 && c["divergence_last_at"].as_int64() == static_cast<int64_t>(want) &&
+                   c["divergence_last_ideal"].as_int64() == g2.input + g2.output - 1 && g3.cached == static_cast<int64_t>(want) &&
+                   c["divergence_tokens_lost"].as_int64() > g2.output,
+               "divergence: an edited earlier assistant turn counts one at token %zu (prompts %zu / %zu ids, ideal %lld, cached "
+               "%lld): %s",
+               want, p2.size(), p3.size(), ll(g2.input + g2.output - 1), ll(g3.cached), dump(c).c_str());
+    }
+    // another conversation with the same opening (system turn shared, the user turn new): not a divergence
+    const Got g4 = chat("[" + user("an unrelated conversation fake:nocall fake:tokens=5") + "]");
+    {
+        const J m = cache(5);
+        const json::Value& c = m["engine"]["cache"];
+        expect(g4.status == 200 && g4.cached > 0 && c["divergences"].as_int64() == 1,
+               "divergence: another conversation sharing the opening counts none (cached %lld): %s", ll(g4.cached), dump(c).c_str());
+    }
+    // The wrap-up after a "." (2026-12-21, found on the real model): the thinking budget ends right after the fake's
+    // "engine." and the wrap-up (chat::kWrapUpText, "\n\n...") follows, written by the engine (ThinkControl, as the Nano
+    // engine does) or by the server in a second pass. Sent back unchanged as reasoning_content, the reply must render
+    // to the ids the model saw ("." then "\n\n", not ".\n\n" as one id) and resume at the ideal point. The divergence
+    // count is checked with ThinkControl only: in the server's own passes the engine has decoded past the cut, and
+    // the next pass leaves those ids (counted as divergences "in its last reply").
+    for (const bool ctl : {true, false}) {
+        FakeOptions wo = fo;
+        wo.think_control = ctl;
+        Rig wr(tok, wo);
+        std::vector<int32_t> para;
+        tok.encode("This is a deterministic reply from the fake engine.", para);   // the fake's thinking (cycle_ids)
+        const int32_t dot = para.empty() ? -1 : para.back();
+        const std::string u = user("wrap-up question fake:nocall fake:tokens=5 fake:think=40");
+        const std::string body = ", \"reasoning_effort\": \"high\", \"thinking_budget_tokens\": " + std::to_string(para.size()) +
+                                 ", \"cache_salt\": \"wr\"}";
+        const HttpResult w1 = wr.post("/v1/chat/completions", "{\"messages\": [" + u + "]" + body);
+        J wb1(w1.body);
+        const std::string reasoning(wb1["choices"][0]["message"]["reasoning_content"].as_string());
+        const std::string content(wb1["choices"][0]["message"]["content"].as_string());
+        const int64_t in1 = wb1["usage"]["prompt_tokens"].as_int64(), out1 = wb1["usage"]["completion_tokens"].as_int64();
+        const bool wrapped = reasoning.ends_with(std::string(chat::kWrapUpText)) &&
+                             reasoning.size() > chat::kWrapUpText.size() &&
+                             reasoning[reasoning.size() - chat::kWrapUpText.size() - 1] == '.';
+        std::vector<int32_t> merged;
+        tok.encode(".\n\n", merged);
+        const std::string a = "{\"role\": \"assistant\", \"content\": " + q(content) + ", \"reasoning_content\": " +
+                              q(reasoning) + "}";
+        const std::string m = "[" + u + ", " + a + ", " + user("next question fake:nocall fake:tokens=5") + "]";
+        const HttpResult w2 = wr.post("/v1/chat/completions", "{\"messages\": " + m + body);
+        J wb2(w2.body);
+        const int64_t cached = wb2["usage"]["prompt_tokens_details"]["cached_tokens"].as_int64();
+        J mt(wr.get("/metrics").body);
+        for (const double t = now_ms(); ctl && mt["engine"]["cache"]["lookups"].as_int64() < 2 && now_ms() - t < 2000;)
+            mt.parse(wr.get("/metrics").body);
+        const json::Value& c = mt["engine"]["cache"];
+        expect(w1.status == 200 && w2.status == 200 && wrapped && dot >= 0 && merged.size() == 1 && merged[0] != dot &&
+                   cached == in1 + out1 - 1 && (!ctl || c["divergences"].as_int64() == 0),
+               "divergence: a reply whose thinking the wrap-up ended after a \".\" (%s; \".\\n\\n\" one id: %d), sent "
+               "back unchanged, resumes at the ideal point (cached %lld = %lld + %lld - 1)%s; reasoning %s: %s",
+               ctl ? "the engine's ThinkControl" : "the server's passes", merged.empty() ? -1 : merged[0], ll(cached),
+               ll(in1), ll(out1), ctl ? ", nothing counted" : "", q(reasoning.substr(0, 200)).c_str(), dump(c).c_str());
+    }
+    clock.report("ideal resume, retry, edited history, other conversation, wrap-up after a '.'; /metrics divergences");
+}
+
 // prediction (OpenAI's predicted outputs, 2026-12-20): the content, a string or a list of text parts, reaches the
 // engine tokenized as plain text; usage then has completion_tokens_details with the accepted and rejected prediction
 // tokens (the fake keeps the reply's prefix that equals the prediction); a shape the server does not know is ignored,
-// never refused; without it nothing changes.
+// never refused; without it nothing changes; Messages and Responses have no such field.
 void test_prediction(const text::Tokenizer& tok) {
     SectionClock clock("prediction");
     FakeOptions fo;
@@ -855,7 +986,8 @@ void test_prediction(const text::Tokenizer& tok) {
     HttpResult r = chat({});
     J b(r.body);
     const std::string reply(b["choices"][0]["message"]["content"].as_string());
-    expect(r.status == 200 && !reply.empty() && !b["usage"].find("completion_tokens_details") && rig.engine->seen().back().prediction.empty(),
+    expect(r.status == 200 && !reply.empty() && !b["usage"].find("completion_tokens_details") &&
+               rig.engine->seen().back().prediction.empty(),
            "no prediction: no completion_tokens_details, none handed over (%d %s)", r.status, dump(b["usage"]).c_str());
     // the reply itself as the prediction: the fake accepts the prefix of its written ids that equals it (the written
     // ids and the reply re-encoded may differ at the ends), then with a tail that is rejected
@@ -864,9 +996,9 @@ void test_prediction(const text::Tokenizer& tok) {
     r = chat("\"prediction\": {\"type\": \"content\", \"content\": " + q(reply) + "}");
     b.parse(r.body);
     const json::Value& d = b["usage"]["completion_tokens_details"];
-    expect(r.status == 200 && rig.engine->seen().back().prediction == want &&
-               d["accepted_prediction_tokens"].as_int64() > 0 &&
-               d["accepted_prediction_tokens"].as_int64() + d["rejected_prediction_tokens"].as_int64() == static_cast<int64_t>(want.size()) &&
+    expect(r.status == 200 && rig.engine->seen().back().prediction == want && d["accepted_prediction_tokens"].as_int64() > 0 &&
+               d["accepted_prediction_tokens"].as_int64() + d["rejected_prediction_tokens"].as_int64() ==
+                   static_cast<int64_t>(want.size()) &&
                std::string_view(b["choices"][0]["message"]["content"].as_string()) == reply,
            "string content: %zu tokens handed over, the same reply, usage %s", rig.engine->seen().back().prediction.size(),
            dump(b["usage"]).c_str());
@@ -874,7 +1006,7 @@ void test_prediction(const text::Tokenizer& tok) {
     std::vector<int32_t> want2;
     tok.encode(reply + tail, want2);
     r = chat("\"prediction\": {\"type\": \"content\", \"content\": [{\"type\": \"text\", \"text\": " + q(reply) +
-             "}, {\"type\": \"text\", \"text\": " + q(tail) + "}]}");
+             "}, {\"text\": " + q(tail) + "}]}");
     b.parse(r.body);
     const json::Value& d2 = b["usage"]["completion_tokens_details"];
     const int64_t acc = d2["accepted_prediction_tokens"].as_int64(), rej = d2["rejected_prediction_tokens"].as_int64();
@@ -888,13 +1020,15 @@ void test_prediction(const text::Tokenizer& tok) {
     expect(r.status == 200 && rig.engine->seen().back().prediction == plain && plain.size() > 2,
            "control-token names are plain text (%zu tokens)", plain.size());
     // streamed with include_usage: the details in the usage chunk
-    r = chat("\"stream\": true, \"stream_options\": {\"include_usage\": true}, \"prediction\": {\"type\": \"content\", \"content\": " +
-             q(reply) + "}");
-    expect(r.status == 200 && r.body.find("\"accepted_prediction_tokens\"") != std::string::npos,
+    r = chat("\"stream\": true, \"stream_options\": {\"include_usage\": true}, \"prediction\": {\"type\": \"content\", "
+             "\"content\": " + q(reply) + "}");
+    expect(r.status == 200 && r.body.find("\"accepted_prediction_tokens\"") != std::string::npos &&
+               r.body.find("\"rejected_prediction_tokens\"") != std::string::npos,
            "streamed: the usage chunk has the prediction counts (%d)", r.status);
     // shapes it does not know: ignored, never refused
-    for (const char* bad : {R"("prediction": null)", R"("prediction": "text")", R"("prediction": 5)", R"("prediction": {"type": "other", "content": "x"})",
-                            R"("prediction": {"type": "content", "content": 7})", R"("prediction": {"type": "content"})",
+    for (const char* bad : {R"("prediction": null)", R"("prediction": "text")", R"("prediction": 5)",
+                            R"("prediction": {"type": "other", "content": "x"})", R"("prediction": {"type": "content", "content": 7})",
+                            R"("prediction": {"type": "content"})",
                             R"("prediction": {"type": "content", "content": [{"type": "image_url", "text": "x"}, 3]})",
                             R"("prediction": {"type": "content", "content": ""})"}) {
         r = chat(bad);
@@ -907,12 +1041,25 @@ void test_prediction(const text::Tokenizer& tok) {
     b.parse(r.body);
     expect(r.status == 200 && !rig.engine->seen().back().prediction.empty() && b["usage"].find("completion_tokens_details"),
            "completions hands it over (%d %s)", r.status, dump(b["usage"]).c_str());
-    clock.report("string and text-part forms tokenized as plain text, usage details, streamed, odd shapes ignored, completions");
+    // Messages and Responses: not their field, nothing handed over, usage as always
+    r = rig.post("/v1/messages", "{\"max_tokens\": 16, \"thinking\": {\"type\": \"disabled\"}, \"prediction\": {\"type\": "
+                                 "\"content\", \"content\": \"x y z\"}, \"messages\": [{\"role\": \"user\", \"content\": " +
+                                     q(user) + "}]}");
+    const bool m_ok = r.status == 200 && rig.engine->seen().back().prediction.empty();
+    r = rig.post("/v1/responses", "{\"input\": " + q(user) + ", \"reasoning\": {\"effort\": \"none\"}, \"prediction\": "
+                                  "{\"type\": \"content\", \"content\": \"x y z\"}}");
+    b.parse(r.body);
+    expect(m_ok && r.status == 200 && rig.engine->seen().back().prediction.empty() &&
+               r.body.find("prediction_tokens") == std::string::npos,
+           "messages and responses ignore it (%d)", r.status);
+    clock.report("string and text-part forms tokenized as plain text, usage details, streamed, odd shapes ignored, "
+                 "completions, not in messages/responses");
 }
 
 // The ends of the thinking (S14 2.8), by the server's passes and by the engine's ThinkControl. The model opens its
 // thinking with [THINK] (one token, counted in the output but not in the budget); the wrap-up is W tokens and ends
-// with [/THINK]. A forced call puts its opening at the end of the prompt, so the model answers with the call only.
+// with [/THINK]. A named forced call puts its opening at the end of the prompt, so the model answers with the call
+// only; "required" among several tools lets the model think and opens the answer with [TOOL_CALLS].
 void test_think(const text::Tokenizer& tok) {
     SectionClock clock("think");
     std::vector<int32_t> wrap_ids;
@@ -979,27 +1126,51 @@ void test_think(const text::Tokenizer& tok) {
         x = chat(chat_body("think fake:loop", R"("reasoning_effort": "high", "max_tokens": 4000)"));
         expect(x.ok && !x.content.empty() && x.stop == "stop" && x.output < 400, "%s: loop: %s %lld '%s'", m, x.why.c_str(),
                static_cast<long long>(x.output), x.content.substr(0, 60).c_str());
-        // a forced call with thinking on: the opening ends the prompt, no thinking; one call, then the end
+        // a forced call with thinking on. Named: the opening ends the prompt, no thinking. Required among several
+        // tools: the model thinks, then the call (require_call). One call, then the end, in one engine pass.
         for (const char* choice : {R"({"type": "function", "function": {"name": "run_command"}})", R"("required")"}) {
             const bool named = choice[0] == '{';
             for (int stream = 0; stream < 2; ++stream) {
+                n0 = submitted();
                 x = chat(chat_body("call fake:think=20", std::string(kTools) + R"(, "reasoning_effort": "high", "max_tokens": 2000, "tool_choice": )" +
                                                              choice + (stream ? R"(, "stream": true)" : "")),
                          stream);
                 const std::string want = named ? R"({"command":"fake"})" : R"({"path":"fake"})";
-                expect(x.ok && x.reasoning.empty() && x.content.empty() && x.calls.size() == 1 &&
+                expect(x.ok && x.reasoning.empty() == named && x.content.empty() && x.calls.size() == 1 &&
                            x.calls[0].name == (named ? "run_command" : "read_file") && x.calls[0].args == want &&
-                           x.stop == "tool_calls",
-                       "%s: forced %s call with thinking%s: %s %zu calls %s(%s) stop %s", m, named ? "named" : "required",
-                       stream ? " streamed" : "", x.why.c_str(), x.calls.size(), x.calls.empty() ? "" : x.calls[0].name.c_str(),
-                       x.calls.empty() ? "" : x.calls[0].args.c_str(), x.stop.c_str());
+                           x.stop == "tool_calls" && submitted() - n0 == 1,
+                       "%s: forced %s call with thinking%s: %s %zu calls %s(%s) stop %s, reasoning %zu bytes, %llu passes", m,
+                       named ? "named" : "required", stream ? " streamed" : "", x.why.c_str(), x.calls.size(),
+                       x.calls.empty() ? "" : x.calls[0].name.c_str(), x.calls.empty() ? "" : x.calls[0].args.c_str(),
+                       x.stop.c_str(), x.reasoning.size(), static_cast<unsigned long long>(submitted() - n0));
             }
         }
-        // ... and with a long thinking asked for: still the call alone, inside a small cap
+        // ... and with a long thinking asked for: the wrap-up ends it, then the call, inside a small cap
+        n0 = submitted();
         x = chat(chat_body("call fake:think=2000", std::string(kTools) + R"(, "reasoning_effort": "high", "max_tokens": 600, "tool_choice": "required")"));
-        expect(x.ok && x.reasoning.empty() && x.calls.size() == 1 && x.stop == "tool_calls" && x.output < 30,
-               "%s: forced call, long thinking asked: %s %zu calls stop %s, %lld tokens", m, x.why.c_str(), x.calls.size(),
-               x.stop.c_str(), static_cast<long long>(x.output));
+        expect(x.ok && x.reasoning.ends_with(kWrapText) && x.content.empty() && x.calls.size() == 1 &&
+                   x.calls[0].name == "read_file" && x.stop == "tool_calls" && x.output <= 600 &&
+                   submitted() - n0 == (engine_ctl ? 1u : 2u),
+               "%s: forced call, long thinking asked: %s %zu calls stop %s, %lld tokens, %llu passes", m, x.why.c_str(),
+               x.calls.size(), x.stop.c_str(), static_cast<long long>(x.output), static_cast<unsigned long long>(submitted() - n0));
+        // required, and the model would answer with text (after its thinking, or at once at effort low): the server
+        // writes [TOOL_CALLS] in place of the answer's first id, and the model names the tool (one more pass)
+        for (const char* effort : {"high", "low"}) {
+            for (int stream = 0; stream < 2; ++stream) {
+                n0 = submitted();
+                x = chat(chat_body("call fake:nocall fake:think=20", std::string(kTools) + R"(, "reasoning_effort": ")" + effort +
+                                                                         R"(", "max_tokens": 2000, "tool_choice": "required")" +
+                                                                         (stream ? R"(, "stream": true)" : "")),
+                         stream);
+                const bool high = effort[0] == 'h';
+                expect(x.ok && x.reasoning.empty() == !high && x.content.empty() && x.calls.size() == 1 &&
+                           x.calls[0].name == "read_file" && x.calls[0].args == R"({"path":"fake"})" && x.stop == "tool_calls" &&
+                           submitted() - n0 == 2,
+                       "%s: required, the model writes text (effort %s%s): %s %zu calls stop %s, content '%s', %llu passes", m,
+                       effort, stream ? ", streamed" : "", x.why.c_str(), x.calls.size(), x.stop.c_str(),
+                       x.content.substr(0, 40).c_str(), static_cast<unsigned long long>(submitted() - n0));
+            }
+        }
         // the Anthropic route: thinking enabled asks for effort high, budget_tokens caps it; and a named tool
         HttpResult r = rig.post("/v1/messages", R"({"max_tokens": 2000, "thinking": {"type": "enabled", "budget_tokens": 40}, )"
                                                 R"("messages": [{"role": "user", "content": "think fake:think=500 fake:tokens=10"}]})");
@@ -1025,7 +1196,7 @@ void test_think(const text::Tokenizer& tok) {
         expect(r.status == 200 && x.reasoning.ends_with(kWrapText) && x.reasoning_tokens == 300 && x.output == 321,
                "%s: responses answer room: %s", m, r.body.substr(0, 300).c_str());
     }
-    clock.report("answer room, budgets, end token and loop in the thinking, forced calls (no thinking); by the server and by the engine");
+    clock.report("answer room, budgets, end token and loop in the thinking, forced calls (named: no thinking; required: thinking, then the call); by the server and by the engine");
 }
 
 // Host and Origin without a key, per-token timings, the monitor's live timings.

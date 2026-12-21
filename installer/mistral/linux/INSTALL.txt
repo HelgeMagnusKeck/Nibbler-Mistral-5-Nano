@@ -1,0 +1,36 @@
+Nibbler for Mistral 5 Nano - a server for Mistral 5 Nano 95B-A7B on the NVIDIA DGX Spark (preview, untested)
+=========================================================================================================
+https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano
+
+The model is a preview, and so is this server. The Linux version is built for the DGX Spark (GB10) but has NOT
+been run on one yet: it is tested on Windows (RTX Spark laptop) only. Reports are welcome as GitHub issues.
+
+What it needs
+  - An NVIDIA DGX Spark (or another GB10 machine) with DGX OS and the stock NVIDIA driver (580 or newer)
+  - libcurl (libcurl.so.4), which DGX OS has
+  - The model, mistralai/NemoChonk-Nano-95B-A7B-Preview from Hugging Face (4 safetensors shards, 63 GB, with
+    params.json and tekken.json). It is not part of this package and keeps its own license, the Mistral 5
+    Ecosystem Open-Weight License.
+
+The easy way: the Nibbler App
+  The Nibbler App (https://github.com/HelgeMagnusKeck/Nibbler-App, 0.3.8 or newer) installs this server and the
+  model for you: in its setup, choose Mistral 5 Nano (or both models).
+
+By hand
+  1. Unpack: tar -xzf Nibbler-Mistral-<version>-linux-arm64.tar.gz
+  2. Download the model's files into a folder of your own, for example ~/models/Mistral-5-Nano.
+  3. In the unpacked folder:
+
+     bin/nibbler --models ~/models/Mistral-5-Nano --port 8086 --slots 8 --ctx 262144 --trunk8 --head8 \
+         --head-screen --prompt-a8 2 --prompt-moe4 --prompt-t4x2 --kv8 --moe-sparse --mtp 1 --mtp-hot 32768 \
+         --copy 32 --snapshots 3 --snap-stride 8192
+
+     The server answers on http://127.0.0.1:8086 with the OpenAI and Anthropic APIs. Ctrl+C stops it.
+  bin/nibbler --help lists every option.
+
+Files
+  bin/nibbler              the server
+  LICENSE                  the MIT License (the server's code)
+  THIRD-PARTY-NOTICES.md   what is not Nibbler's work and its licenses
+  package.json             the version
+  SHA256SUMS               the SHA-256 of every file

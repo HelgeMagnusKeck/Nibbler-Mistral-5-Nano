@@ -67,6 +67,7 @@ struct Batch::Running {
     std::unique_ptr<Generator> gen;
     int conv = -2;                  // conversation in the cache (-2: none)
     int cached = 0;                 // prompt tokens taken from the cache
+    CacheDivergence divergence;     // lever 47: where the prompt left the conversation it continues (ConvCache::find)
     std::vector<int> points;        // snapshot positions inside the read, ascending
     int staged = -1;                // the point the running chunk read takes inside its chunks (-1: none), read_piece
     bool windows = false;           // the whole read goes through 32-row windows (else the chunk path), see start_read
@@ -231,7 +232,7 @@ bool Batch::open_read(int s, std::string* error) {
     // cache_prompt false (BatchRequest::cache): as without a cache, a reset slot and no conversation (conv -2), so no
     // match, no snapshot points (below) and nothing to close at the end; the other slots' conversations are untouched
     if (cache_ && r.req.cache) {
-        const ConvCache::Match m = cache_->find(mids, P - 1, r.req.salt);
+        const ConvCache::Match m = cache_->find(mids, P - 1, r.req.salt, &r.divergence);
         common = m.common;
         r.conv = cache_->open(s, mids, m, &err, r.req.salt);
         if (r.conv == -1) {
@@ -575,12 +576,14 @@ void Batch::complete(int s, int finish, const std::string& error) {
     d.slot = s;
     d.prompt_tokens = static_cast<int>(r.req.prompt.size());
     d.cached = r.cached;
+    d.divergence = r.divergence;
     d.queued_ms = r.queued_ms;
     d.prompt_ms = r.prompt_ms;
     d.ttft_ms = r.ttft_ms;
     if (r.gen) {
         d.generated = r.gen->generated(), d.rounds = r.gen->rounds();
         d.drafts_offered = r.gen->drafts_offered(), d.drafts_accepted = r.gen->drafts_accepted();
+        d.prediction_accepted = r.gen->prediction_accepted();
     }
     if (r.state == State::decoding) d.decode_ms = ms_since(r.decode_start);
     const bool mid = core_.prompt_slot() == s && core_.prompt_mid_chunk();

@@ -106,6 +106,16 @@ try {
 $modelFolder = ''
 try { $modelFolder = [string](Get-Content -Raw -LiteralPath (Join-Path $TargetFull 'settings.json') -ErrorAction Stop | ConvertFrom-Json).modelDir } catch { }
 $modelsDir = Join-Path $TargetFull 'models'
+# RadixArk's checkpoint (11 shards), which earlier versions installed: models.json no longer names its shards, so the
+# ones still in the install folder (a switch to NVIDIA's that did not finish) are told by their names
+$cpDir = 'qwen4-nvfp4'
+try { if ($manifest.checkpoints.dir) { $cpDir = [string]$manifest.checkpoints.dir } } catch { }
+$old = @{}
+foreach ($x in @(Get-ChildItem -LiteralPath (Join-Path $modelsDir $cpDir) -File -Force -ErrorAction SilentlyContinue)) {
+    if ($x.Name -match '^(model-\d{5}-of-00011\.safetensors)(\.part)?$' -and -not $old.ContainsKey($Matches[1])) {
+        $old[$Matches[1]] = $true; $Files += [pscustomobject]@{ dir = $cpDir; name = $Matches[1] }
+    }
+}
 $modelBytes = [double]0
 foreach ($f in $Files) {
     $i = Get-Item -LiteralPath (Join-Path $modelsDir ('{0}\{1}' -f $f.dir, $f.name)) -ErrorAction SilentlyContinue

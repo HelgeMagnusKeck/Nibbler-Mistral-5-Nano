@@ -68,6 +68,7 @@ path_without() {
         mkdir -p "$dir"
         local IFS=:
         for d in $PATH; do
+            case $d in /mnt/[a-z]/*) continue ;; esac   # WSL's Windows folders: thousands of .exe through 9P, 17 s
             for f in "$d"/*; do
                 n=${f##*/}; skip=0
                 for t in "$@"; do if [ "$n" = "$t" ]; then skip=1; fi; done
@@ -155,10 +156,13 @@ body 'side file ' 300 | put "$HUB/example/side/dense-nvfp4.safetensors"
 body 'tokenizer ' 50 | put "$HUB/example/nvidia/tiktoken.model"          # the same file in both checkpoints
 body 'nvidia config ' 5 | put "$HUB/example/nvidia/config.json"
 body 'nvidia shard ' 900 | put "$HUB/example/nvidia/model-00001-of-00001.safetensors"
-body 'tokenizer ' 50 | put "$HUB/example/radix/tiktoken.model"
-body 'radixark config ' 6 | put "$HUB/example/radix/config.json"
-body 'radixark shard one ' 500 | put "$HUB/example/radix/model-00001-of-00002.safetensors"
-body 'radixark shard two ' 500 | put "$HUB/example/radix/model-00002-of-00002.safetensors"
+# RadixArk's checkpoint, which earlier versions installed and this one no longer offers (not on the hub: its files as
+# an earlier installation left them); told by its shards' names
+OLD=$WORK/radixark
+body 'tokenizer ' 50 | put "$OLD/tiktoken.model"
+body 'radixark config ' 6 | put "$OLD/config.json"
+body 'radixark shard one ' 500 | put "$OLD/model-00001-of-00011.safetensors"
+body 'radixark shard two ' 500 | put "$OLD/model-00002-of-00011.safetensors"
 NV=$HUB/example/nvidia
 SHARD=model-00001-of-00001.safetensors
 
@@ -179,11 +183,9 @@ cp = 'qwen4-nvfp4'
 others = [entry('dflash2', 'drafter', 'config.json'), entry('dflash2', 'drafter', 'model.safetensors'),
           entry('w4', 'side', 'dense-nvfp4.safetensors')]
 nvidia = [entry(cp, 'nvidia', n) for n in ('config.json', 'tiktoken.model', 'model-00001-of-00001.safetensors')]
-radix = [entry(cp, 'radix', n) for n in ('config.json', 'tiktoken.model', 'model-00001-of-00002.safetensors',
-                                         'model-00002-of-00002.safetensors')]
-json.dump({'format': 1, 'files': radix + others, 'checkpoints': {'dir': cp, 'default': 'nvidia', 'choices': [
-    {'id': 'nvidia', 'name': 'NVIDIA', 'repo': 'example/nvidia', 'detail': '', 'files': nvidia},
-    {'id': 'radixark', 'name': 'RadixArk', 'repo': 'example/radix', 'detail': '', 'files': radix}]}}, sys.stdout, indent=1)
+# as installer/models.json: NVIDIA's checkpoint in "files" and as the one choice
+json.dump({'format': 1, 'files': nvidia + others, 'checkpoints': {'dir': cp, 'default': 'nvidia', 'choices': [
+    {'id': 'nvidia', 'name': 'NVIDIA', 'repo': 'example/nvidia', 'detail': '', 'files': nvidia}]}}, sys.stdout, indent=1)
 EOF
 # bin/nibbler: answers --plan, else serves /health and /slots on --host and --port until SIGTERM, which it says and
 # obeys; with --api-key, /slots wants the key as the real server does
@@ -257,7 +259,7 @@ expect 'it says how to go on' 'has "$OUT" "curl stopped (exit 18) with 1000 of 1
 expect 'the part that came is kept' '[ "$(stat -c %s "$A/models/$CP/$SHARD.part")" = 1000 ] && [ ! -e "$A/models/$CP/$SHARD" ]'
 expect 'the other files are in place' 'same "$A/models/dflash2/model.safetensors" "$HUB/example/drafter/model.safetensors" && same "$A/models/$CP/tiktoken.model" "$NV/tiktoken.model"'
 expect 'the checks name the GPU; an older CUDA fails the driver check, and --force goes on' 'has "$OUT" "[ok]   NVIDIA GPU: NVIDIA GB10, compute capability 12.1" && has "$OUT" "[FAIL] NVIDIA driver: 575.57.08, CUDA 12.9" && has "$OUT" "going on because of --force"'
-expect 'the default checkpoint is NVIDIA' 'has "$OUT" "checkpoint NVIDIA (nvidia); another: install.sh --checkpoint <nvidia|radixark>"'
+expect 'the checkpoint is NVIDIA'"'"'s, its repository named' 'has "$OUT" "checkpoint NVIDIA (example/nvidia)"'
 install "$A"
 expect 'the next run ends with 0' '[ "$CODE" = 0 ] && has "$OUT" "5 model files kept, 1 fetched"'
 expect 'it went on where the download stopped (a range request)' 'has "$OUT" "resume   $CP/$SHARD" && grep -q "GET /cdn/example/nvidia/$SHARD range=bytes=1000-" "$HUB_LOG"'
@@ -272,7 +274,7 @@ else
 fi
 expect 'the program and the scripts are in place and can be run' '[ -x "$A/bin/nibbler" ] && [ -x "$A/start-nibbler.sh" ] && [ -x "$A/stop-nibbler.sh" ] && [ -x "$A/uninstall.sh" ] && [ -f "$A/models.json" ] && [ -f "$A/LICENSE" ]'
 expect 'the last lines name the dashboard on this machine, and nothing else for a server on the loopback' 'has "$OUT" "Dashboard: http://127.0.0.1:8085/" && ! has "$OUT" "From other machines" && ! has "$OUT" "No API key is set"'
-expect 'settings.json holds the defaults, the keys Windows has' '[ "$(python3 -I -c "import json, sys; print(json.load(open(sys.argv[1])) == {\"port\": 8085, \"ctx\": 196608, \"slots\": 8, \"listen\": \"127.0.0.1\", \"apiKey\": \"\"})" "$A/settings.json")" = True ]'
+expect 'settings.json holds the defaults, the keys Windows has' '[ "$(python3 -I -c "import json, sys; print(json.load(open(sys.argv[1])) == {\"port\": 8085, \"ctx\": 196608, \"slots\": 8, \"listen\": \"127.0.0.1\", \"apiKey\": \"\", \"w4\": True})" "$A/settings.json")" = True ]'
 
 # ---- C: a rerun keeps what is right ---------------------------------------------------------------------------------------
 echo 'C: a rerun, with no hub to reach'
@@ -343,7 +345,7 @@ echo readme > "$MINE/README.md"
 STAMP=$(stat -c %.9Y "$MINE/$SHARD")
 M=$WORK/install-m
 install "$M" --model-dir "$MINE" --source "$SRC"
-expect 'the installer ends with 0 and takes the checkpoint the folder holds' '[ "$CODE" = 0 ] && has "$OUT" "checkpoint NVIDIA (nvidia)"'
+expect 'the installer ends with 0 and takes the checkpoint the folder holds' '[ "$CODE" = 0 ] && has "$OUT" "checkpoint NVIDIA (example/nvidia)"'
 expect 'settings.json names the folder ("modelDir")' '[ "$(setting "$M" modelDir)" = "$MINE" ]'
 expect 'no copy of the checkpoint in the install folder' '[ "$(own_files "$M")" = 0 ]'
 expect 'the folder'"'"'s shard is as it was, and its other file too' 'same "$MINE/$SHARD" "$NV/$SHARD" && [ "$(stat -c %.9Y "$MINE/$SHARD")" = "$STAMP" ] && [ -f "$MINE/README.md" ]'
@@ -357,7 +359,7 @@ expect 'the fake engine reads its tokenizer from the model folder too' '[ "$CODE
 install "$M"
 expect 'a rerun keeps the folder and hashes nothing again' '[ "$CODE" = 0 ] && has "$OUT" "6 model files kept, 0 fetched" && has "$OUT" "ok       $CP/$SHARD (checked before)" && [ "$(setting "$M" modelDir)" = "$MINE" ]'
 N=$WORK/install-n
-install "$N" --checkpoint nvidia --source "$SRC"
+install "$N" --source "$SRC"
 expect 'an installation with its own copy' '[ "$CODE" = 0 ] && [ "$(own_files "$N")" = 3 ] && [ -z "$(setting "$N" modelDir)" ]'
 install "$N" --model-dir "$MINE"
 expect 'goes over to the folder: nothing copied, its own copy removed' '[ "$CODE" = 0 ] && ! has "$OUT" "copied   $CP/" && has "$OUT" "removed  the copy in" && [ "$(own_files "$N")" = 0 ] && [ "$(setting "$N" modelDir)" = "$MINE" ]'
@@ -367,8 +369,8 @@ expect 'another, empty folder gets the checkpoint from the old one, which keeps 
 start_hub "$HUB"
 DOWN=$WORK/downloads/qwen
 D=$WORK/install-d
-install "$D" --model-dir "$DOWN" --checkpoint radixark --source "$SRC"
-expect 'missing files are downloaded into the model folder (here the other checkpoint)' '[ "$CODE" = 0 ] && has "$OUT" "fetched  $CP/model-00002-of-00002.safetensors" && same "$DOWN/model-00002-of-00002.safetensors" "$HUB/example/radix/model-00002-of-00002.safetensors" && [ "$(own_files "$D")" = 0 ] && ! ls "$DOWN"/*.part > /dev/null 2>&1'
+install "$D" --model-dir "$DOWN"
+expect 'missing files are downloaded into the model folder' '[ "$CODE" = 0 ] && has "$OUT" "fetched  $CP/$SHARD" && same "$DOWN/$SHARD" "$NV/$SHARD" && [ "$(own_files "$D")" = 0 ] && ! ls "$DOWN"/*.part > /dev/null 2>&1'
 stop_hub
 FOREIGN=$WORK/foreign
 mkdir -p "$FOREIGN"
@@ -378,8 +380,12 @@ BEFORE=$(cat "$M/settings.json")
 install "$M" --model-dir "$FOREIGN"
 expect 'a folder with another *.safetensors is refused, the file named' '[ "$CODE" = 1 ] && has "$OUT" "another-model.safetensors" && has "$OUT" "the server would load them too"'
 expect 'and nothing was changed' '[ "$(cat "$M/settings.json")" = "$BEFORE" ] && [ -f "$FOREIGN/another-model.safetensors" ]'
-install "$M" --checkpoint radixark
-expect 'the other checkpoint is not put among this folder'"'"'s shards' '[ "$CODE" = 1 ] && has "$OUT" "not the RadixArk checkpoint${Q}s" && same "$MINE/$SHARD" "$NV/$SHARD"'
+OLDMINE=$WORK/mine-radixark
+mkdir -p "$OLDMINE"
+cp "$OLD"/* "$OLDMINE/"
+install "$M" --model-dir "$OLDMINE"
+expect 'a folder with RadixArk'"'"'s checkpoint is refused, and says why' '[ "$CODE" = 1 ] && has "$OUT" "holds RadixArk${Q}s checkpoint" && has "$OUT" "no longer supports" && has "$OUT" "Nothing was changed"'
+expect 'and nothing was changed: settings.json and that folder are as they were' '[ "$(cat "$M/settings.json")" = "$BEFORE" ] && [ "$(ls -A "$OLDMINE" | wc -l)" = 4 ] && same "$OLDMINE/model-00001-of-00011.safetensors" "$OLD/model-00001-of-00011.safetensors"'
 install "$M" --model-dir "$M/models/dflash2"
 expect 'a folder inside the install folder is refused' '[ "$CODE" = 1 ] && has "$OUT" "inside the install folder"'
 install "$M" --model-dir "$MINE" --no-model-dir
@@ -394,6 +400,15 @@ install "$M" --no-model-dir
 expect '--no-model-dir puts the checkpoint back, taken from the folder, which keeps its files' '[ "$CODE" = 0 ] && [ -z "$(setting "$M" modelDir)" ] && [ "$(own_files "$M")" = 3 ] && same "$M/models/$CP/$SHARD" "$NV/$SHARD" && ! has "$OUT" "download" && same "$MINE/$SHARD" "$NV/$SHARD" && [ -f "$MINE/README.md" ]'
 run bash "$M/start-nibbler.sh" --print-only
 expect 'start-nibbler.sh then starts the server without --model-dir' '[ "$CODE" = 0 ] && ! has "$OUT" "--model-dir"'
+# an installation with RadixArk's checkpoint, from an earlier version: NVIDIA's takes its place (--unattended: yes)
+R=$WORK/install-r
+mkdir -p "$R/models/$CP"
+cp "$OLD"/* "$R/models/$CP/"
+install "$R" --source "$SRC"
+expect 'RadixArk'"'"'s checkpoint in the install folder: the installer says it is no longer supported' '[ "$CODE" = 0 ] && has "$OUT" "RadixArk${Q}s checkpoint in $R/models/$CP" && has "$OUT" "is no longer supported"'
+expect 'NVIDIA'"'"'s checkpoint is in its place, RadixArk'"'"'s shards are removed' '[ "$(own_files "$R")" = 3 ] && same "$R/models/$CP/$SHARD" "$NV/$SHARD" && same "$R/models/$CP/config.json" "$NV/config.json" && has "$OUT" "removed  $CP/model-00001-of-00011.safetensors" && [ ! -e "$R/models/$CP/model-00002-of-00011.safetensors" ]'
+install "$R"
+expect 'a rerun says nothing of it and keeps every file' '[ "$CODE" = 0 ] && ! has "$OUT" "RadixArk" && has "$OUT" "6 model files kept, 0 fetched"'
 
 # ---- H: settings.json and the server's command line --------------------------------------------------------------------------
 echo 'H: settings.json'
@@ -414,6 +429,14 @@ run bash "$A/start-nibbler.sh" --print-only
 WANT="nibbler --port 8123 --ctx 524288 --slots 4 --host 0.0.0.0 --api-key 'se cret' --kv-gib 12.5 --prompt-chunk 16384 --kv8 --prompt-r16 --prompt-hc2 --prompt-gdnc --no-prompt-k4x2 --prompt-a16 --copy-wide 128 --snap-stride 8192 --prompt-slice-ms 600 --qsa-key16 --tables-gpu --snapshots 8 --prompt-k8-min 0 --host-cache-gib 8 --models '$A/models' --alias 'my model' --no-vision --image-max-pixels 1048576 --image-cache-mib 64 --no-image-fetch --thinking-loop 0 --answer-room -1 --late-system-as-user --allowed-host spark.local --allowed-host '*' --trusted-origin http://a --build-info 'x y'"
 expect 'every key of settings.json becomes the option start-nibbler.ps1 gives it, in its order' '[ "$CODE" = 0 ] && [ "$(printf "%s\n" "$OUT" | tail -n 1)" = "$WANT" ]'
 expect 'a W4 file that does not exist is a note, not an option' 'has "$OUT" "the W4 file /nowhere/dense.safetensors does not exist" && ! has "$OUT" "--w4-file"'
+SAVED=$(cat "$A/settings.json")
+cat > "$A/settings.json" <<'EOF'
+{"port": 8123, "promptR16": false, "promptHc2": false, "promptGdnc": false, "promptA16": false, "qsaKey16": false,
+ "copyWide": 0, "snapStride": 0}
+EOF
+run bash "$A/start-nibbler.sh" --print-only
+expect 'false and 0 turn off the options that are on by default (2026-12-20)' '[ "$CODE" = 0 ] && [ "$OUT" = "nibbler --port 8123 --ctx 196608 --slots 8 --host 127.0.0.1 --no-prompt-r16 --no-prompt-hc2 --no-prompt-gdnc --no-prompt-a16 --copy-wide 0 --snap-stride 0 --no-qsa-key16 --models $Q$A/models$Q" ]'
+printf '%s\n' "$SAVED" > "$A/settings.json"
 install "$A"
 expect 'a rerun of the installer keeps the keys it does not know' '[ "$CODE" = 0 ] && [ "$(setting "$A" copyWide)" = 128 ] && [ "$(setting "$A" port)" = 8123 ] && has "$OUT" "settings.json: port 8123, context 524288, 4 slots, listening on 0.0.0.0, with an API key"'
 expect 'listening on 0.0.0.0, the last lines also give the address for other machines (the first IPv4 address)' 'has "$OUT" "Dashboard: http://127.0.0.1:8123/" && has "$OUT" "From other machines: http://192.0.2.7:8123/" && ! has "$OUT" "No API key is set"'
@@ -564,12 +587,45 @@ expect '--remove-models removes them and the folder' '[ "$CODE" = 0 ] && has "$O
 run bash "$N/uninstall.sh" --unattended --remove-models
 expect 'a model folder of the user'"'"'s own is never touched' '[ "$CODE" = 0 ] && has "$OUT" "kept     the model folder $EMPTY" && same "$EMPTY/$SHARD" "$NV/$SHARD" && [ ! -e "$N" ]'
 run bash "$D/uninstall.sh" --unattended --remove-models
-expect 'nor is one that holds the other checkpoint' '[ "$CODE" = 0 ] && same "$DOWN/model-00001-of-00002.safetensors" "$HUB/example/radix/model-00001-of-00002.safetensors" && [ ! -e "$D" ]'
-install "$M" --checkpoint radixark --source "$DOWN"
+expect 'nor is the one it downloaded into' '[ "$CODE" = 0 ] && same "$DOWN/$SHARD" "$NV/$SHARD" && [ ! -e "$D" ]'
+# RadixArk's shards beside the checkpoint, as a switch to NVIDIA's that did not finish leaves them
+cp "$OLD/model-00001-of-00011.safetensors" "$M/models/$CP/"
+cp "$OLD/model-00002-of-00011.safetensors" "$M/models/$CP/model-00002-of-00011.safetensors.part"
 run bash "$M/uninstall.sh" --unattended --remove-models
-expect 'with the checkpoint in the install folder, every checkpoint file goes' '[ "$CODE" = 0 ] && [ ! -e "$M" ]'
+expect 'with the checkpoint in the install folder, every checkpoint file goes (RadixArk'"'"'s leftovers too)' '[ "$CODE" = 0 ] && [ ! -e "$M" ]'
 run bash "$PKG/uninstall.sh" --target "$WORK/nothing" --unattended
 expect 'a folder without an installation is refused' '[ "$CODE" = 1 ] && has "$OUT" "No Nibbler installation in $WORK/nothing"'
+
+# ---- L: the dense W4 side file on or off (--w4 / --no-w4, settings.json "w4") -------------------------------------------
+echo 'L: the dense W4 side file'
+WF="$WORK/install w4"
+start_hub "$HUB"
+install "$WF" --no-w4
+expect '--no-w4: the install ends with 0 and does not download the side file' '[ "$CODE" = 0 ] && [ ! -e "$WF/models/w4/dense-nvfp4.safetensors" ] && ! grep -q dense-nvfp4 "$HUB_LOG"'
+expect 'settings.json says "w4": false' '[ "$(setting "$WF" w4)" = False ]'
+expect 'the totals leave it out (5 files of 6), and the model files section says so' 'has "$OUT" "Model files (5 files" && has "$OUT" "0 model files kept, 5 fetched" && has "$OUT" "without the dense W4 side file"'
+python3 -I -c 'import json, sys; p = sys.argv[1]; s = json.load(open(p)); s["w4File"] = sys.argv[2]; json.dump(s, open(p, "w"))' "$WF/settings.json" "$HUB/example/side/dense-nvfp4.safetensors"
+run bash "$WF/start-nibbler.sh" --print-only
+expect 'start-nibbler.sh passes --no-w4 and no --w4-file (even with w4File set to a file that is there)' '[ "$CODE" = 0 ] && has "$OUT" " --no-w4" && ! has "$OUT" "--w4-file"'
+python3 -I -c 'import json, sys; p = sys.argv[1]; s = json.load(open(p)); s.pop("w4File"); json.dump(s, open(p, "w"))' "$WF/settings.json"
+stop_hub
+install "$WF"
+expect 'a rerun keeps it off, nothing fetched' '[ "$CODE" = 0 ] && [ "$(setting "$WF" w4)" = False ] && has "$OUT" "5 model files kept, 0 fetched" && [ ! -e "$WF/models/w4/dense-nvfp4.safetensors" ]'
+start_hub "$HUB"
+install "$WF" --w4
+expect '--w4 downloads it and writes "w4": true' '[ "$CODE" = 0 ] && has "$OUT" "fetched  w4/dense-nvfp4.safetensors" && same "$WF/models/w4/dense-nvfp4.safetensors" "$HUB/example/side/dense-nvfp4.safetensors" && [ "$(setting "$WF" w4)" = True ]'
+run bash "$WF/start-nibbler.sh" --print-only
+expect 'start-nibbler.sh then leaves it to the server' '[ "$CODE" = 0 ] && ! has "$OUT" "--no-w4"'
+stop_hub
+install "$WF" --no-w4
+expect 'off again: the side file stays where it is' '[ "$CODE" = 0 ] && [ "$(setting "$WF" w4)" = False ] && has "$OUT" "5 model files kept, 0 fetched" && same "$WF/models/w4/dense-nvfp4.safetensors" "$HUB/example/side/dense-nvfp4.safetensors"'
+install "$WF" --w4
+expect 'on again: kept as checked before, nothing downloaded' '[ "$CODE" = 0 ] && has "$OUT" "ok       w4/dense-nvfp4.safetensors (checked before)" && has "$OUT" "6 model files kept, 0 fetched"'
+python3 -I -c 'import json, sys; p = sys.argv[1]; s = json.load(open(p)); s.pop("w4"); json.dump(s, open(p, "w"))' "$WF/settings.json"
+install "$WF"
+expect 'settings.json without "w4" (an older installation): on, and written so' '[ "$CODE" = 0 ] && [ "$(setting "$WF" w4)" = True ]'
+install "$WF" --w4 --no-w4
+expect '--w4 with --no-w4 is refused' '[ "$CODE" = 1 ] && has "$OUT" "give one of them"'
 
 echo "$CHECKS checks, $FAILS failed, $SECONDS s"
 if [ "$FAILS" -gt 0 ]; then exit 1; fi

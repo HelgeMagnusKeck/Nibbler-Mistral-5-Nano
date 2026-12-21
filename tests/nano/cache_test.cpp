@@ -9,6 +9,8 @@
 //   E  another prompt                                an empty slot (not D's), cached 0
 //   F  P + D's tokens + new                          D's slot, its own state: 31
 //   G  B's prompt with another cache_salt            nothing shared: cached 0
+// then on the same engine the cache divergence check (lever 47, divergence_section): earlier turns sent back unchanged,
+// shortened and rewritten.
 // Then an engine with snap_stride 8: A, then X = P's first 12 ids + other: the stride snapshot at 8.
 // Then snapshots along a long read (lever 32): 4 snapshots per slot, snap_stride 32, a 150-id document D:
 //   L1 D + qa                       fresh; snapshots at 32, 64, 96, 128 and 152 (the last chunk), thinned to 32 64 96 152
@@ -16,6 +18,13 @@
 //   L3 D + qc                       the fork point: 150
 //   L4 D edited at 70 + qa          the mid-read snapshot at 64 (kept by the spread thinning; root + newest would keep 32)
 //   L5 D edited at 70 and 120 + qa  L4's stride snapshot at 96, the fork point at 120
+// These sections run the earlier slot choice (slot_keep 0, the most reused tokens). Then the default choice
+// (slot_pick.h; stride 32, 4 snapshots):
+//   L1 D + qa                       fresh
+//   K2 D edited at 40 + qb          another conversation sharing 40 ids: an empty slot, cached 0 (not L1's for 32)
+//   K3 L1 + its answer + n1         L1's slot, its own state
+//   K4 K3 edited at 70              a new version of K3 (the same last 64 ids): K3's slot from a snapshot below 70
+//   no evictions
 // --mtp N: the cached engines with MTP rounds (the head's cache follows; the references stay those without MTP), their
 // drafts replaced by the reference tokens with every fifth wrong, so rounds keep several rows and stop inside a window.
 // The head's own drafts (before that) must equal those of an MTP engine without cache: its cache resumed exactly.
@@ -124,12 +133,91 @@ std::vector<int32_t> doc(int at1, int at2) {
 
 const std::vector<int32_t> kP = {1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 2358, 23665, 37, 3, 14603, 1460, 1327, 9056, 1398, 10188, 1063, 4};
 
+// Lever 47 on the engine of A-G (which left none: continued, retried, other conversations, salted): a client that sends
+// a conversation's earlier turn back changed (Finish::divergence, CacheStatus counters; engine_api.h cache_divergence).
+//   T1  Q                                fresh
+//   T2  Q + T1's reply + U2              T1's reply sent back unchanged: none
+//   H3  Q + T1's reply less its ids 2-3 (a client that drops the thinking) + U2 + T2's reply + U3
+//       differs in the history at |Q| + 2; the cached text ends 2 ids early in the new prompt
+//   T2  again                            a branch off H3's conversation (its reply never comes back): none, T2's tokens
+//   H3b T2 + T2's reply with id 5 rewritten + U3    differs in its last reply at |T2| + 5
+bool divergence_section(Engine& E) {
+    g_oracle = nullptr, g_record = nullptr;
+    const CacheStatus c0 = E.status().cache;
+    check(c0.divergences == 0 && c0.divergence_tokens_lost == 0 && c0.divergence_last_at == -1 && c0.divergence_last_ideal == -1,
+          std::format("A-G: no divergence counted ({}, last at {})", c0.divergences, c0.divergence_last_at));
+    const std::vector<int32_t> q = {1, 36, 4101, 4202, 4303, 4404, 4505, 4606, 4707, 4808, 4909, 37, 3, 4010},
+                               u2 = {5111, 5212, 5313, 5414, 5515, 5616, 5717, 5818, 5919, 5020, 5121, 5222},
+                               u3 = {6131, 6232, 6333, 6434, 6535, 6636};
+    Got t1, t2, h3, t2b, h3b;
+    if (!ask(E, {"T1", q, ""}, t1)) return false;
+    const std::vector<int32_t> h = t1.out;
+    if (h.size() < 6) return std::printf("FAIL T1 wrote %zu tokens (6 needed)\n", h.size()), false;
+    const std::vector<int32_t> p2 = cat({q, h, u2});
+    if (!ask(E, {"T2", p2, ""}, t2)) return false;
+    check(t2.fin.divergence.ideal < 0 && t2.fin.cached_tokens == static_cast<int>(q.size() + h.size()) - 1,
+          std::format("T2 (T1's reply sent back unchanged): no divergence (ideal {}), resumed at {}", t2.fin.divergence.ideal, t2.fin.cached_tokens));
+    const std::vector<int32_t> h2 = t2.out;
+    // T2's conversation as the slot keeps it: its prompt and reply but the last token
+    const std::vector<int32_t> conv = cat({p2, std::vector<int32_t>(h2.begin(), h2.end() - 1)});
+    const int n = static_cast<int>(conv.size());
+    std::vector<int32_t> hd = h;
+    hd.erase(hd.begin() + 2, hd.begin() + 4);
+    const std::vector<int32_t> p3 = cat({q, hd, u2, h2, u3});
+    if (!ask(E, {"H3", p3, ""}, h3)) return false;
+    int lcp = 0;
+    while (lcp < n && conv[static_cast<size_t>(lcp)] == p3[static_cast<size_t>(lcp)]) ++lcp;
+    auto snippets_ok = [&](const CacheDivergence& d, const std::vector<int32_t>& now) {
+        if (d.before_n != std::min(d.at, CacheDivergence::kBefore)) return false;
+        const int from = d.at - d.before_n;
+        if (d.cached_n != std::min(n - from, CacheDivergence::kSnip) || d.fresh_n != std::min(static_cast<int>(now.size()) - from, CacheDivergence::kSnip)) return false;
+        for (int k = 0; k < d.cached_n; ++k)
+            if (d.cached[static_cast<size_t>(k)] != conv[static_cast<size_t>(from + k)]) return false;
+        for (int k = 0; k < d.fresh_n; ++k)
+            if (d.fresh[static_cast<size_t>(k)] != now[static_cast<size_t>(from + k)]) return false;
+        return true;
+    };
+    const CacheDivergence& d3 = h3.fin.divergence;
+    check(d3.ideal == n && d3.at == lcp && lcp == static_cast<int>(q.size()) + 2 && d3.prompt == static_cast<int>(p2.size()) && d3.at < d3.prompt &&
+              d3.end == n - 2 && d3.resume == h3.fin.cached_tokens && d3.lost == d3.end - d3.resume && snippets_ok(d3, p3),
+          std::format("H3 (T1's reply less 2 ids): ideal {} (expected {}), differs at {} in the history (expected {}, conversation prompt {}), "
+                      "ends at {} (expected {}), resumes at {} (cached {}), {} read again",
+                      d3.ideal, n, d3.at, q.size() + 2, d3.prompt, d3.end, n - 2, d3.resume, h3.fin.cached_tokens, d3.lost));
+    const CacheStatus c3 = E.status().cache;
+    check(c3.divergences == 1 && c3.divergence_tokens_lost == d3.lost && c3.divergence_last_at == d3.at && c3.divergence_last_ideal == n,
+          std::format("H3: counters {} divergence(s), {} tokens lost, last at {} of {}", c3.divergences, c3.divergence_tokens_lost,
+                      c3.divergence_last_at, c3.divergence_last_ideal));
+    if (!ask(E, {"T2 again", p2, ""}, t2b)) return false;
+    check(t2b.fin.divergence.ideal < 0 && t2b.out == h2,
+          std::format("T2 again (a branch off H3's conversation): no divergence (ideal {}), T2's tokens: {}", t2b.fin.divergence.ideal, t2b.out == h2));
+    if (h2.size() < 3) return std::printf("FAIL T2 wrote %zu tokens (3 needed for H3b)\n", h2.size()), false;
+    const size_t at = std::min<size_t>(5, h2.size() - 2);
+    std::vector<int32_t> h2r = h2;
+    h2r[at] += 1;
+    const std::vector<int32_t> p4 = cat({p2, h2r, u3});
+    if (!ask(E, {"H3b", p4, ""}, h3b)) return false;
+    const CacheDivergence& d4 = h3b.fin.divergence;
+    const int at4 = static_cast<int>(p2.size() + at);
+    check(d4.ideal == n && d4.at == at4 && d4.prompt == static_cast<int>(p2.size()) && d4.end == n && d4.resume == h3b.fin.cached_tokens &&
+              d4.lost == n - d4.resume && snippets_ok(d4, p4),
+          std::format("H3b (T2's reply rewritten at {}): ideal {}, differs at {} in its last reply (expected {}), ends at {}, resumes at {}, {} read again",
+                      at, d4.ideal, d4.at, at4, d4.end, d4.resume, d4.lost));
+    const CacheStatus c4 = E.status().cache;
+    check(c4.divergences == 2 && c4.divergence_tokens_lost == d3.lost + d4.lost && c4.divergence_last_at == at4 && c4.divergence_last_ideal == n,
+          std::format("H3b: counters {} divergences, {} tokens lost, last at {} of {}", c4.divergences, c4.divergence_tokens_lost,
+                      c4.divergence_last_at, c4.divergence_last_ideal));
+    return true;
+}
+
 int run(int argc, char** argv) {
     nano::EngineOptions o;
     o.max_context = 256;
     o.prompt_chunk = 8;
     o.end_block = 2;
     o.slots = 3;
+    // the sections up to the long read check resumes under the earlier slot choice (the most reused tokens: C, D and L4
+    // take a slot whose conversation goes on far past the shared part); the slot choice section checks the default
+    o.slot_keep = 0;
     int mtp = 0;
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) == "--models") o.model_dir = argv[++i];
@@ -178,6 +266,9 @@ int run(int argc, char** argv) {
         if (!add({"L1", cat({d, qa}), ""}) || !add({"L2", cat({d, qb}), ""}) || !add({"L3", cat({d, qc}), ""}) ||
             !add({"L4", cat({doc(70, -1), qa}), ""}) || !add({"L5", cat({doc(70, 120), qa}), ""}))
             return 1;
+        const std::vector<int32_t> l1 = ref[8].out;   // L1's answer
+        if (!add({"K2", cat({doc(40, -1), qb}), ""}) || !add({"K3", cat({d, qa, l1, n1}), ""}) || !add({"K4", cat({doc(70, -1), qa, l1, n1}), ""}))
+            return 1;
         std::printf("references without cache: A %zu tokens, prompts B %zu, C %zu, F %zu, X %zu ids\n", a.size(), reqs[1].ids.size(),
                     reqs[2].ids.size(), reqs[5].ids.size(), reqs[7].ids.size());
     }
@@ -222,6 +313,7 @@ int run(int argc, char** argv) {
             if (k == 4) check(g.fin.slot != slot_d, std::format("E (another prompt) in an empty slot ({}), not D's ({})", g.fin.slot, slot_d));
             if (k == 5) check(g.fin.slot == slot_d, std::format("F (D's conversation) in D's slot ({})", g.fin.slot));
         }
+        if (!divergence_section(E)) return 1;
     }
     {
         nano::EngineOptions s = o;
@@ -263,6 +355,40 @@ int run(int argc, char** argv) {
         }
         const CacheStatus c = E.status().cache;
         check(c.snapshots_thinned >= 3, std::format("long read: {} snapshots taken, {} thinned", c.snapshots_taken, c.snapshots_thinned));
+    }
+    {   // the slot choice (slot_pick.h, keep 4): another conversation behind a shared part takes an empty slot instead of
+        // cutting an idle one; the idle one goes on in its own slot; a new version of it (an edit, the same end) takes it
+        nano::EngineOptions s = o;
+        s.snap_stride = 32;
+        s.snapshots = 4;
+        s.slot_keep = -1;   // the default
+        auto e = nano::open_engine(s);
+        if (!e) return std::printf("FAIL open (slot choice): %s\n", e.error().message.c_str()), 1;
+        Engine& E = **e;
+        const size_t order[] = {8, 13, 14, 15};
+        Got g[4];
+        for (int k = 0; k < 4; ++k) {
+            const size_t q = order[k];
+            g_oracle = mtp > 0 ? &ref[q].out : nullptr;
+            g_record = mtp > 0 ? &drafts[q] : nullptr;
+            drafts[q].clear();
+            if (!ask(E, reqs[q], g[k])) return 1;
+            if (mtp > 0) check(drafts[q] == dref[q], std::format("slot choice: {}: the head's {} drafts equal those without cache", reqs[q].name, drafts[q].size()));
+            check(g[k].out == ref[q].out, std::format("slot choice: {} ({} ids): the tokens of a fresh read", reqs[q].name, reqs[q].ids.size()));
+        }
+        check(g[0].fin.cached_tokens == 0, std::format("slot choice: L1 (document + qa) fresh in slot {}", g[0].fin.slot));
+        check(g[1].fin.cached_tokens == 0 && g[1].fin.slot != g[0].fin.slot,
+              std::format("slot choice: K2 (shares 40 ids, then its own) in an empty slot ({}, cached {}), not L1's: the earlier rule took L1's for 32",
+                          g[1].fin.slot, g[1].fin.cached_tokens));
+        const int l1_len = static_cast<int>(reqs[8].ids.size() + ref[8].out.size()) - 1;
+        check(g[2].fin.cached_tokens == l1_len && g[2].fin.slot == g[0].fin.slot,
+              std::format("slot choice: K3 (L1 goes on) in L1's slot ({}) from its own state: {} cached (expected {})", g[2].fin.slot,
+                          g[2].fin.cached_tokens, l1_len));
+        check(g[3].fin.cached_tokens > 0 && g[3].fin.slot == g[0].fin.slot,
+              std::format("slot choice: K4 (K3 edited at 70, the same end) takes K3's slot ({}), {} cached", g[3].fin.slot, g[3].fin.cached_tokens));
+        const CacheStatus c = E.status().cache;
+        check(c.evictions == 0 && c.evictions_branched == 0,
+              std::format("slot choice: {} evictions, {} of conversations cut behind a shared part", c.evictions, c.evictions_branched));
     }
     g_oracle = nullptr, g_record = nullptr;
     if (mtp > 0) std::printf("mtp %d: %d draft rounds with oracle drafts\n", mtp, g_oracle_calls);

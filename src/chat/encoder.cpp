@@ -856,7 +856,12 @@ void Encoder::Impl::render(Prompt& out) const {
                     const Part& part = s.parts[p];
                     if (part.kind == PartKind::think) {
                         control(tk::kThink);
-                        data(part.text);
+                        if (part.text.ends_with(kWrapUpText)) {   // as the model saw it (chat.h)
+                            data(part.text.substr(0, part.text.size() - kWrapUpText.size()));
+                            data(kWrapUpText);
+                        } else {
+                            data(part.text);
+                        }
                         if (part.closed) control(tk::kThinkEnd);
                         continue;
                     }

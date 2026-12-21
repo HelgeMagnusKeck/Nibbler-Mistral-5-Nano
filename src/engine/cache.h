@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "src/engine/core.h"
+#include "src/server/engine_api.h"
 
 namespace fp4::engine {
 
@@ -36,7 +37,10 @@ public:
     };
     // The best restart point for a prompt: the latest snapshot <= min(common prefix, limit) of any conversation with
     // the same salt (the request's cache_salt; empty: none). Different salts never share cells.
-    Match find(std::span<const int32_t> ids, int limit, std::string_view salt = {}) const;
+    // div (lever 47): when the prompt leaves the idle conversation it continues (the one with the longest common
+    // prefix) before that conversation's end, what fp4::cache_divergence says, with resume = the match's position;
+    // counted in Stats either way. Untouched otherwise.
+    Match find(std::span<const int32_t> ids, int limit, std::string_view salt = {}, CacheDivergence* div = nullptr) const;
 
     // Token ids here (find, open, close) are the ones the cache matches: image and video cells hold their media keys
     // (mrope.h media_key), so only the same media in the same cells match; Core::resume gets the pad ids back.
@@ -46,7 +50,8 @@ public:
     // find with the same one); the conversation keeps it.
     int open(int slot, std::span<const int32_t> ids, const Match& m, std::string* error, std::string_view salt = {});
     // Snapshot of a running conversation at its slot's position (design A17 points: root, end of the last turn).
-    // Evicts idle conversations when the pool is full; false only on a GPU error. Skipped (true) when no entry can
+    // A full pool gives up idle conversations' older entries first and evicts whole idle conversations only when each
+    // is down to the entry its next turn resumes from (alloc_snap); false only on a GPU error. Skipped (true) when no entry can
     // be had or the position already has one.
     bool snapshot(int conv, std::string* error);
     // The same at position `pos` < the slot's position, from the snapshot the slot's last read took inside its chunks
@@ -86,6 +91,12 @@ public:
         // go (its limit, or a full pool with nothing idle to evict)
         int64_t takeovers = 0, forks = 0, evictions_snapshots = 0, evictions_pages = 0, evictions_branched = 0;
         int64_t snapshots_thinned = 0;
+        // entries a full pool took from idle conversations instead of evicting one (snap_victim.h; lever 35)
+        int64_t snapshots_dropped = 0;
+        // lever 47: requests that left the conversation they continue before its end (find's div), the tokens read
+        // again for it, and the newest one's positions
+        int64_t divergences = 0, divergence_tokens_lost = 0;
+        int divergence_last_at = -1, divergence_last_ideal = -1;
         double save_ms = 0, restore_ms = 0;   // totals
         // host tier: conversations kept there now and the blocks they use; copies out (evictions that kept the
         // conversation), copies back, conversations dropped from it (its LRU) or too large for it; bytes and the
@@ -101,22 +112,33 @@ private:
         bool used = false, live = false;
         int slot = -1;
         std::vector<int32_t> tokens;                // live: the request's prompt; idle: the committed ids
+        int prompt = 0;                             // its last request's prompt length (lever 47)
         std::vector<int> pages;                     // idle only: references held by the cache
         std::vector<std::pair<int, int>> snaps;     // (position, pool entry), ascending
         uint64_t stamp = 0;
         std::string salt;                           // cache_salt of its requests (empty: none)
         bool branched = false;                      // a request branched off it: evicted first (lru), Stats
+        bool whole = false;                         // its last turn continued it as a whole (takeover): its client
+                                                    // sends replies back as written (snap_victim.h)
+        bool superseded = false;                    // a request branched off it at its resume point or later: an
+                                                    // older version of a conversation that went on (alloc_snap)
     };
     int new_conv();
     bool save(int conv, int pos, bool staged, std::string* error);
     int alloc_snap(int keep_conv);
+    // one entry of an idle conversation back to the pool, of snap_victim.h's ranks up to max_rank
+    bool drop_idle_snap(int except, int max_rank);
     void release_snap(int e);
     void evict(int c);
     // wait: with the host tier, 1 waits until the evicted conversation's snapshot entries are free, 2 its pages too.
-    // for_snap: the room is for a snapshot entry, not KV pages (Stats)
-    bool evict_lru(int except, int wait = 2, bool for_snap = false);
-    int lru(int except) const;
-    Match find_gpu(std::span<const int32_t> ids, int limit, std::string_view salt) const;   // find() without the stats
+    // for_snap: the room is for a snapshot entry, not KV pages (Stats); superseded_only: only an older version of a
+    // conversation that went on (Conv::superseded)
+    bool evict_lru(int except, int wait = 2, bool for_snap = false, bool superseded_only = false);
+    int lru(int except, bool superseded_only = false) const;
+    // find() without the stats; parent, parent_lcp: the idle conversation with the longest common prefix (the newest
+    // of equals) and that prefix, -1 / 0 without one
+    Match find_gpu(std::span<const int32_t> ids, int limit, std::string_view salt, int* parent = nullptr,
+                   int* parent_lcp = nullptr) const;
 
     // host tier
     struct HostSnap {
@@ -127,6 +149,7 @@ private:
     struct HostConv {
         bool used = false;
         std::vector<int32_t> tokens;     // the committed ids, as the idle conversation had them
+        int prompt = 0;                  // Conv::prompt
         std::vector<int> blocks;         // its KV pages (positions 0, 256, ..)
         std::vector<HostSnap> snaps;     // ascending
         uint64_t stamp = 0;              // the idle conversation's stamp (LRU across both tiers)

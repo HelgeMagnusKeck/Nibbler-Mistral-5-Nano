@@ -41,25 +41,30 @@ $data = [ordered]@{
     drafterConfig = Body 'drafter config ' 3;  drafter = Body 'drafter weights ' 400;  side = Body 'side file ' 300
     tokenizer = Body 'tokenizer ' 50                                    # the same file in both checkpoints
     nvConfig = Body 'nvidia config ' 5;  nvShard = Body 'nvidia shard ' 900
+    # RadixArk's checkpoint, which earlier versions installed and this one no longer offers: told by its shards' names
     rxConfig = Body 'radixark config ' 6;  rxShard1 = Body 'radixark shard one ' 500;  rxShard2 = Body 'radixark shard two ' 500
 }
 $others = @((Entry 'dflash2' 'config.json' $data.drafterConfig), (Entry 'dflash2' 'model.safetensors' $data.drafter),
             (Entry 'w4' 'dense-nvfp4.safetensors' $data.side))
 $nvidia = @((Entry $Cp 'config.json' $data.nvConfig), (Entry $Cp 'tiktoken.model' $data.tokenizer),
             (Entry $Cp 'model-00001-of-00001.safetensors' $data.nvShard))
-$radix = @((Entry $Cp 'config.json' $data.rxConfig), (Entry $Cp 'tiktoken.model' $data.tokenizer),
-           (Entry $Cp 'model-00001-of-00002.safetensors' $data.rxShard1), (Entry $Cp 'model-00002-of-00002.safetensors' $data.rxShard2))
+# as installer\models.json: NVIDIA's checkpoint in "files" and as the one choice
 $manifest = [ordered]@{
     format = 1
-    files = @($radix) + @($others)
+    files = @($nvidia) + @($others)
     checkpoints = [ordered]@{ dir = $Cp; default = 'nvidia'; choices = @(
-        [ordered]@{ id = 'nvidia'; name = 'NVIDIA'; repo = 'example/test'; detail = ''; files = $nvidia },
-        [ordered]@{ id = 'radixark'; name = 'RadixArk'; repo = 'example/test'; detail = ''; files = $radix }) }
+        [ordered]@{ id = 'nvidia'; name = 'NVIDIA'; repo = 'example/test'; detail = ''; files = $nvidia }) }
 }
 function Put-Nvidia([string]$Folder) {
     Put (Join-Path $Folder 'config.json') $data.nvConfig
     Put (Join-Path $Folder 'tiktoken.model') $data.tokenizer
     Put (Join-Path $Folder 'model-00001-of-00001.safetensors') $data.nvShard
+}
+function Put-Radix([string]$Folder) {
+    Put (Join-Path $Folder 'config.json') $data.rxConfig
+    Put (Join-Path $Folder 'tiktoken.model') $data.tokenizer
+    Put (Join-Path $Folder 'model-00001-of-00011.safetensors') $data.rxShard1
+    Put (Join-Path $Folder 'model-00002-of-00011.safetensors') $data.rxShard2
 }
 
 # ---- The package: the repository's scripts, a stand-in program, the manifest above -----------------------------------
@@ -75,7 +80,7 @@ Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\whoami.exe') -Destin
 [IO.File]::WriteAllText((Join-Path $Pkg 'package.json'), '{"version": "0.0.0", "commit": "test"}')
 
 # The user's own folder with NVIDIA's files, as Hugging Face has them (and a file that is not Nibbler's business);
-# an earlier installation's files: the drafter, the side file, RadixArk's checkpoint
+# an earlier installation's files: the drafter, the side file, RadixArk's checkpoint (its tokenizer is NVIDIA's)
 $Mine = Join-Path $Work 'My models\nvidia'
 Put-Nvidia $Mine
 Put (Join-Path $Mine 'README.md') (Body 'readme ' 3)
@@ -83,10 +88,7 @@ $Earlier = Join-Path $Work 'earlier'
 Put (Join-Path $Earlier 'dflash2\config.json') $data.drafterConfig
 Put (Join-Path $Earlier 'dflash2\model.safetensors') $data.drafter
 Put (Join-Path $Earlier 'w4\dense-nvfp4.safetensors') $data.side
-Put (Join-Path $Earlier 'radix\config.json') $data.rxConfig
-Put (Join-Path $Earlier 'radix\tiktoken.model') $data.tokenizer
-Put (Join-Path $Earlier 'radix\model-00001-of-00002.safetensors') $data.rxShard1
-Put (Join-Path $Earlier 'radix\model-00002-of-00002.safetensors') $data.rxShard2
+Put-Radix (Join-Path $Earlier 'radix')
 
 function Invoke-Script([string]$Script, [string[]]$Arguments) {
     $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $Script) + $Arguments
@@ -113,7 +115,7 @@ Write-Host 'A: a first install, the checkpoint read from a folder that holds it'
 $A = Join-Path $Work 'install-a'
 $r = Install $A @('-ModelDir', $Mine, '-Source', $Earlier)
 Expect ($r.Code -eq 0) 'the installer ends with 0'
-Expect (Has $r.Text 'checkpoint NVIDIA (nvidia)') 'it takes the checkpoint the folder holds (NVIDIA), not the default by chance'
+Expect (Has $r.Text 'checkpoint NVIDIA (example/test)') 'it names the checkpoint (NVIDIA) and its repository'
 Expect ((Settings $A).modelDir -eq $Mine) 'settings.json names the folder ("modelDir")'
 Expect ((OwnFiles $A).Count -eq 0) 'no copy of the checkpoint in the install folder'
 Expect ((Same (Join-Path $Mine 'model-00001-of-00001.safetensors') $data.nvShard) -and
@@ -140,6 +142,21 @@ $s = Start-Arguments $A
 Expect ($s.Code -eq 0 -and (Has $s.Text '--snap-stride 32768 --prompt-slice-ms 600') -and (Has $s.Text '--snapshots 96')) "snapStride, promptSliceMs and snapshots from settings.json: $($s.Text)"
 $s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-PromptSliceMs', '150')
 Expect ($s.Code -eq 0 -and (Has $s.Text '--prompt-slice-ms 150') -and -not (Has $s.Text '--prompt-slice-ms 600')) '-PromptSliceMs wins over settings.json'
+# the options on by default since 2026-12-20: absent says nothing (the server's default), false / 0 turn them off
+[IO.File]::WriteAllText($sf, $before)
+$s = Start-Arguments $A
+Expect ($s.Code -eq 0 -and -not (Has $s.Text '-r16') -and -not (Has $s.Text '-hc2') -and -not (Has $s.Text '-gdnc') -and
+        -not (Has $s.Text '-a16') -and -not (Has $s.Text 'key16') -and -not (Has $s.Text '--copy-wide') -and
+        -not (Has $s.Text '--snap-stride')) "the default options are left to the server: $($s.Text)"
+$j = $before | ConvertFrom-Json
+foreach ($k in 'promptR16', 'promptHc2', 'promptGdnc', 'promptA16', 'qsaKey16') { $j | Add-Member -NotePropertyName $k -NotePropertyValue $false -Force }
+$j | Add-Member -NotePropertyName copyWide -NotePropertyValue 0 -Force
+$j | Add-Member -NotePropertyName snapStride -NotePropertyValue 0 -Force
+[IO.File]::WriteAllText($sf, ($j | ConvertTo-Json -Depth 5))
+$s = Start-Arguments $A
+Expect ($s.Code -eq 0 -and (Has $s.Text '--no-prompt-r16 --no-prompt-hc2 --no-prompt-gdnc --no-prompt-a16 --copy-wide 0 --snap-stride 0 --no-qsa-key16')) "false and 0 in settings.json turn them off: $($s.Text)"
+$s = Invoke-Script (Join-Path $A 'start-nibbler.ps1') @('-PrintOnly', '-PromptR16', '-CopyWide', '128')
+Expect ($s.Code -eq 0 -and (Has $s.Text '--prompt-r16 --no-prompt-hc2') -and (Has $s.Text '--copy-wide 128') -and -not (Has $s.Text '--no-prompt-r16')) "the command line wins over settings.json: $($s.Text)"
 [IO.File]::WriteAllText($sf, $before)
 
 # ---- B: a rerun keeps it ---------------------------------------------------------------------------------------------
@@ -152,7 +169,7 @@ Expect ((Settings $A).modelDir -eq $Mine -and (OwnFiles $A).Count -eq 0) 'the fo
 # ---- C: an installation with its own copy goes over to the folder ----------------------------------------------------
 Write-Host 'C: a copy in the install folder, then the same checkpoint from the user''s folder'
 $C = Join-Path $Work 'install-c'
-$r = Install $C @('-Checkpoint', 'nvidia', '-Source', $Work)
+$r = Install $C @('-Source', $Work)
 Expect ($r.Code -eq 0 -and (OwnFiles $C).Count -eq 3 -and -not (Settings $C).modelDir) 'first: NVIDIA copied into the install folder, no model folder'
 $r = Install $C @('-ModelDir', $Mine)
 Expect ($r.Code -eq 0) 'the installer ends with 0'
@@ -218,7 +235,7 @@ $Down = Join-Path $Work 'downloads\qwen'
 # (its other way, BITS, wants a server that answers ranges); they also show that a .part is no foreign file
 foreach ($n in 'config.json', 'tiktoken.model', 'model-00001-of-00001.safetensors') { Put (Join-Path $Down "$n.part") (New-Object byte[] 0) }
 $env:NIBBLER_HF_BASE = "http://127.0.0.1:$port"
-try { $r = Install $F @('-ModelDir', $Down, '-Checkpoint', 'nvidia', '-Source', $Earlier) }
+try { $r = Install $F @('-ModelDir', $Down, '-Source', $Earlier) }
 finally { $env:NIBBLER_HF_BASE = $null; $listener.Stop(); $server.Dispose() }
 Expect ($r.Code -eq 0) 'the installer ends with 0'
 Expect ((Same (Join-Path $Down 'model-00001-of-00001.safetensors') $data.nvShard) -and (Same (Join-Path $Down 'config.json') $data.nvConfig) -and
@@ -236,8 +253,12 @@ $before = Get-Content -Raw -LiteralPath (Join-Path $A 'settings.json')
 $r = Install $A @('-ModelDir', $Foreign)
 Expect ($r.Code -eq 1 -and (Has $r.Text 'another-model.safetensors') -and (Has $r.Text 'the server would load them too')) 'a folder with another *.safetensors is refused, the file named'
 Expect ((Get-Content -Raw -LiteralPath (Join-Path $A 'settings.json')) -eq $before -and (Test-Path -LiteralPath (Join-Path $Foreign 'another-model.safetensors'))) 'nothing was changed: settings.json and the folder are as they were'
-$r = Install $A @('-Checkpoint', 'radixark')
-Expect ($r.Code -eq 1 -and (Has $r.Text 'not the RadixArk checkpoint''s') -and (Same (Join-Path $Mine 'model-00001-of-00001.safetensors') $data.nvShard)) 'the other checkpoint is not put among this folder''s shards'
+$OldMine = Join-Path $Work 'My models\radixark'
+Put-Radix $OldMine
+$r = Install $A @('-ModelDir', $OldMine)
+Expect ($r.Code -eq 1 -and (Has $r.Text 'holds RadixArk''s checkpoint') -and (Has $r.Text 'no longer supports') -and (Has $r.Text 'Nothing was changed')) 'a folder with RadixArk''s checkpoint is refused, and says why'
+Expect ((Get-Content -Raw -LiteralPath (Join-Path $A 'settings.json')) -eq $before -and (Same (Join-Path $OldMine 'model-00001-of-00011.safetensors') $data.rxShard1) -and
+        (Same (Join-Path $OldMine 'config.json') $data.rxConfig) -and @(Get-ChildItem -LiteralPath $OldMine -Force).Count -eq 4) 'nothing was changed: settings.json and that folder are as they were'
 $r = Install $A @('-ModelDir', (Join-Path $A 'models\dflash2'))
 Expect ($r.Code -eq 1 -and (Has $r.Text 'inside the install folder')) 'a folder inside the install folder is refused'
 $r = Install $A @('-ModelDir', $Mine, '-NoModelDir')
@@ -267,13 +288,29 @@ Expect ((Same (Join-Path $Mine 'model-00001-of-00001.safetensors') $data.nvShard
 $s = Start-Arguments $A
 Expect ($s.Code -eq 0 -and -not (Has $s.Text '--model-dir')) 'start-nibbler.ps1 starts the server without --model-dir'
 
+# ---- I2: RadixArk's checkpoint in the install folder, from an earlier version ---------------------------------------
+Write-Host 'I2: an installation with RadixArk''s checkpoint'
+$L = Join-Path $Work 'install-l'
+Put-Radix (Own $L)
+$r = Install $L @('-Source', $Work)
+Expect ($r.Code -eq 0) 'the installer ends with 0 (-Unattended takes yes)'
+Expect ((Has $r.Text 'RadixArk''s checkpoint in') -and (Has $r.Text 'is no longer supported')) 'it says plainly that RadixArk''s checkpoint is no longer supported'
+Expect (((OwnFiles $L).Count -eq 3) -and (Same (Join-Path (Own $L) 'model-00001-of-00001.safetensors') $data.nvShard) -and
+        (Same (Join-Path (Own $L) 'config.json') $data.nvConfig)) 'NVIDIA''s checkpoint is in its place'
+Expect ((Has $r.Text "removed  $Cp/model-00001-of-00011.safetensors") -and -not (Test-Path -LiteralPath (Join-Path (Own $L) 'model-00002-of-00011.safetensors'))) 'RadixArk''s shards are removed'
+$r = Install $L
+Expect ($r.Code -eq 0 -and -not (Has $r.Text 'RadixArk') -and (Has $r.Text '6 model files kept, 0 fetched')) 'a rerun says nothing of it and keeps every file'
+
 # ---- J: the uninstaller leaves the model folder alone ----------------------------------------------------------------
 Write-Host 'J: uninstall'
 $r = Invoke-Script (Join-Path $C 'uninstall.ps1') @('-Target', $C, '-Unattended', '-RemoveModels')
 Expect ($r.Code -eq 0 -and (Has $r.Text "kept     the model folder $Empty")) 'it says the model folder stays'
 Expect ((Same (Join-Path $Empty 'model-00001-of-00001.safetensors') $data.nvShard) -and -not (Test-Path -LiteralPath (Join-Path $C 'models\dflash2\model.safetensors'))) 'the model folder''s files are there; the install folder''s model files are gone'
+# RadixArk's shards beside it, as a switch to NVIDIA's that did not finish leaves them (models.json no longer names them)
+Put (Join-Path (Own $A) 'model-00001-of-00011.safetensors') $data.rxShard1
+Put (Join-Path (Own $A) 'model-00002-of-00011.safetensors.part') $data.rxShard2
 $r = Invoke-Script (Join-Path $A 'uninstall.ps1') @('-Target', $A, '-Unattended', '-RemoveModels')
-Expect ($r.Code -eq 0 -and (OwnFiles $A).Count -eq 0) 'with the checkpoint in the install folder, every checkpoint file goes (NVIDIA''s too, which "files" does not list)'
+Expect ($r.Code -eq 0 -and (OwnFiles $A).Count -eq 0) 'with the checkpoint in the install folder, every checkpoint file goes (RadixArk''s leftovers too)'
 
 # ---- K: where start-nibbler.ps1 waits for the server, and the address it names for other machines ------------------
 # Its two pieces taken from the script itself (starting a server window is more than this test does)

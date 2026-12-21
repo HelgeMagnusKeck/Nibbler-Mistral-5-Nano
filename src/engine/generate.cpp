@@ -31,7 +31,7 @@ bool Generator::begin(std::span<const int32_t> prompt, const GenConfig& cfg, std
     cfg_.prompt_window = std::clamp(cfg_.prompt_window, 1, kMaxWindow);
     if (cfg_.n_ctx <= 0 || cfg_.n_ctx > core_.max_context()) cfg_.n_ctx = core_.max_context();
     generated_ = rounds_ = 0;
-    offered_ = accepted_ = 0;
+    offered_ = accepted_ = pred_kept_ = 0;
     std::fill(std::begin(by_source_), std::end(by_source_), 0);
     policy_ = WindowPolicy();
     cost_ = RoundCost();
@@ -64,6 +64,11 @@ bool Generator::begin(std::span<const int32_t> prompt, const GenConfig& cfg, std
         return false;
     }
     lookup_.push(prompt);
+    // the prediction right after the prompt (README "Prediction field"); its copy in cfg_ is not needed again
+    if (!cfg_.prediction.empty()) {
+        lookup_.set_side(cfg_.prediction);
+        std::vector<int32_t>().swap(cfg_.prediction);
+    }
     anchor_ = prompt.back();
     in_think_ = cfg_.think.thinking;
     thought_ = run_n_ = 0;
@@ -221,8 +226,8 @@ WindowIn Generator::plan(const Proposal& p, int drafts, int leaves) {
             if (alt_[k] < 0 || alt_[k] >= kVocab || alt_[k] == drafts_[0]) plan_leaves_ = k;
     }
     else if (p.source == kSourceLookup) {
-        const std::span<const int32_t> seq = lookup_.tokens();
-        for (int j = 0; j < plan_drafts_; ++j) rows_.push_back(seq[static_cast<size_t>(match_.start + j)]);
+        const std::span<const int32_t> from = lookup_.proposal(match_);
+        rows_.insert(rows_.end(), from.begin(), from.begin() + plan_drafts_);
     }
     dp_ = cfg_.sampling;
     dp_.budget = std::min(p.budget, think_cap());
@@ -342,6 +347,7 @@ bool Generator::finish(const WindowOut& o, int row0, double ms, bool observe, bo
         }
     }
     if (source == kSourceLookup) policy_.update(match_.length, d, out->accepted, rejected, plan_confirmed_);
+    if (source == kSourceLookup && match_.side) pred_kept_ += out->accepted;
     confirmed_ = source == kSourceLookup && d >= kConfirmDrafts && out->accepted == d;
     // the copy run (CopyRuns): its age grows with every full lookup round; a refused draft ends it
     if (confirmed_) run_age_ += e;

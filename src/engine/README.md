@@ -442,7 +442,7 @@ keeping a host copy after a restore (a turn changes the conversation anyway). Th
 usually decides eviction (64 entries, ~4 per conversation: 16 conversations, while a 16 GiB kv8 pool holds 1.47M
 tokens), so with the tier on a conversation can move to RAM while the KV pool still has room.
 
-## Wide copy rounds (2026-12-17, option off by default: `NIBBLER_COPY_WIDE=64|128`, `CoreOptions::wide`)
+## Wide copy rounds (2026-12-17, `NIBBLER_COPY_WIDE=64|128`, `CoreOptions::wide`; the server's default 128 since 2026-12-20, the core's off)
 
 When the model copies prompt text, a lookup round of 32 rows keeps about 31 tokens in 35-38 ms, and long verbatim
 runs are copied 31 tokens at a time. A wide copy round verifies up to 64 or 128 rows in one graph.
@@ -506,7 +506,7 @@ runs are copied 31 tokens at a time. A wide copy round verifies up to 64 or 128 
   only 50-90 tokens. Left off by default for that reason; cheaper wide rounds (one head pass over all rows, a
   chunked GDN form for the window) would move the break-even down.
 
-### Wide round policy (2026-12-17, build wide2; the option stays off by default)
+### Wide round policy (2026-12-17, build wide2; the server's default since 2026-12-20)
 
 The user saw writing get slower with `copyWide` 128. Reproduced through the server (the app's 15 writing requests,
 A B B A off / 128, master 0a02a0a): rewrites and edits came out -3..+17 %, new code, tests and think-then-code lower
@@ -608,7 +608,7 @@ more. Exact: the same selections and outputs (`forward_tests prompt identity sho
 form 1 and form 3, timings aside). Speed: the bound kernel 0.83-0.89 per tile, the QSA chunk 0.98-0.99 (tprompt),
 whole reads (B A A B) 524,288 equal, 1,000,000 -3.4 % time (179.1 -> 173.0 s).
 
-## Key16: decode selection from an f16 copy of the index keys (2026-12-17, option off by default: `NIBBLER_QSA_KEY16=1`, `CoreOptions::qsa_key16`)
+## Key16: decode selection from an f16 copy of the index keys (2026-12-17, `NIBBLER_QSA_KEY16=1`, `CoreOptions::qsa_key16`; the server's default since 2026-12-20, the core's off)
 
 At long context the QSA indexer's selection dominates the full-attention layers of a decode round: `score` reads every
 group key in f32 per 8 rows, `select` sorts every row's scores (src/kern/qsa README "Key16": at 1M and 8 rows ~8.7 ms
@@ -654,6 +654,71 @@ the tokens do not change.
   device and pinned; defaults on: block 54.8 GiB (auto pool 10.2 GiB instead of 16), pinned 4.8 GiB. Server A B B A
   (defaults, greedy 1,536-token coding request, 32K read): writing 227.8 / 246.1 / 238.6 / 236.4 tok/s, reading 6,407 /
   6,616 / 6,389 / 6,284 tok/s (off, on, on, off); the same tokens in all four, and in the smallest start off and on.
+
+## N-gram table on the SSD (option off by default: `--ngram-ssd`, `CoreOptions::ngram_ssd`)
+
+- Why: the PLE n-gram table is 19.07 GiB of the ~20.3 GiB of gather tables, and every token reads only 16 rows of it
+  (128 bytes each). Pinned, it needs room the GPU can map (a 64 GB machine has too little, see "Tables in the GPU
+  share"); in the share (`--tables-gpu`) it takes 19 GiB that the conversation cache could use. With the option it
+  stays in the checkpoint files and the host reads the rows each window and prompt chunk needs.
+- What: `LoadOptions::skip_ngram` leaves the n-gram region empty (src/load/plan.cpp: the shards are still checked, not
+  placed; loader.cpp skips the empty region), so it is neither pinned nor in the block. `NgramSsd` (ngram_ssd.h) hashes
+  the rows on the host (spec 06 4.1, the twin of the device hash in src/kern/ple/ple.cu), keeps a page cache of 4 KiB
+  pages (`--ngram-cache-mib`, default 1024, plain host memory, clock replacement; a batch never evicts its own pages)
+  and reads the misses unbuffered: on Windows a pool of 32 threads with their own `FILE_FLAG_NO_BUFFERING` handles
+  (one thread issuing overlapped reads managed ~25K reads/s here, the SSD ~230-270K/s with 32 or more at once), started
+  with the first batch that misses; every batch goes through them (2026-12-21: a decode round's ~130 misses took a
+  median 1.7 ms this way against 2.7-3.4 ms as overlapped reads from the calling thread, which the first version used
+  for small batches; 17 ms between calls, 150 calls, A B A B); on Linux `O_DIRECT` and `pread` (through the file cache
+  with `POSIX_FADV_RANDOM` where the file system refuses `O_DIRECT`). `fill()` (every window) and `job_fill_chunk()`
+  (every prompt chunk) stage the rows into a mapped buffer of their own (`[rows][16][128]`, 0.25 MiB for windows, 16
+  MiB for 8,192-row chunks) right before the launch; `ple::Gather::staged` makes both gather kernels (one CTA per row
+  and the persistent form beside layer 0) read the staged rows instead of hashing into the table. The kernels take it
+  as a template argument, so without the option they are the same code as before. Same bytes, so the same bits.
+- `/metrics`: `engine.ngram_ssd` with pages, hits, ssd_reads and stage_us (the time spent staging).
+- Tests (tests/engine/ngram_ssd_tests.cpp): `cpu` stages 6,000 real tokens and compares every row with the bytes read
+  straight from the file, cold, warm and with a 64 MiB cache that evicts all the time; `gpu --ssd 0|1` + `compare`
+  read a 2,999-token prompt and take 64 greedy steps with the table pinned and on the SSD and compare the fingerprints
+  of every logits row. 2026-12-20, 0.4.8 base: `cpu` 0 rows differ in all four passes; `gpu` 65 of 65 lines the same,
+  also with `NIBBLER_TABLES_GPU=1`; the Linux build (GCC 13, CUDA 13.0, DGX Spark) builds everything, no warning in these files.
+- Measured (2026-12-20, a Surface Laptop Ultra with 128 GB, 64 GiB share, driver 621.47, the server's defaults, base
+  bfd9071, A B B A in one session; B = `--ngram-ssd`;
+  prosebench, one 34,234-token read of src/engine/core.cpp, one greedy 1,536-token coding request):
+
+  | run | Windows RAM in use | process | start | 34K read | greedy write | prose (mean of 6) |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | A | 40.93 GB | 26.25 GB | 21.9 s | 4,080 tok/s | 217.9 tok/s | 154.6 tok/s |
+  | B | 22.67 GB | 8.20 GB | 13.2 s | 2,139 tok/s | 185.3 tok/s | 123.7 tok/s |
+  | B | 22.66 GB | 8.20 GB | 12.1 s | 2,624 tok/s | 189.4 tok/s | 128.4 tok/s |
+  | A | 40.81 GB | 26.25 GB | 20.7 s | 3,975 tok/s | 213.4 tok/s | 153.7 tok/s |
+
+  The greedy request gave the same text in all four runs. So: 18 GB less Windows RAM and a start 8 s shorter, for
+  about 13 % slower writing, 18 % slower prose and 34-48 % slower reads. The reads wait for their pages before the
+  chunk starts, and drafted rows of new text find few of their pages in the cache: what costs is the waiting, not
+  the bandwidth. Left for later: read a round's pages while the GPU runs layer 0 (the gather would wait on a mapped
+  flag), and the next prompt chunk's during the current one.
+- Again with the server's defaults of 2026-12-20 (master with the pull request, 2026-12-21, same laptop, NVIDIA's
+  checkpoint, side file v3, 524,288 context, 8 slots; two runs each in one session, one greedy coding request of 1,010
+  tokens and a 96,732-token read of src/engine/core.cpp without the cache): table pinned 234.5 / 235.3 tok/s writing,
+  7,527 / 7,727 tok/s reading, start 10 s; `--ngram-ssd` 219.2 / 206.6 and 6,397 / 6,541, start 8-9 s. About 9 %
+  slower writing and 15 % slower reading; the same text in all four. Linux (WSL 2, GCC 14, the checkpoint on a Windows
+  drive): the `cpu` test passes through `O_DIRECT`, 0 rows differ in all four passes (its timings are the WSL bridge's,
+  not an SSD's).
+- With every batch through the reader pool (2026-12-21, A B B A in one session, the same requests): `--ngram-ssd`
+  212.6 / 204.8 tok/s writing and 6,250 / 6,173 reading, table pinned 217.0 / 231.3 and 7,025 / 7,618; about 7 %
+  slower writing and 15 % slower reading, the same text in all four. The faster decode reads (above) are not clearly
+  visible against the session's noise (the two pinned runs differ by 6 %).
+- Checked with the other arguments: `--ngram-cache-mib` outside 64..65536 stops the server (and `--plan`) at start;
+  batches are capped at 16,384 rows, the largest prompt chunk, so a large cache does not grow the per-batch reserves.
+- Settings: settings.json `"ngramSsd": true` and `"ngramCacheMib"` (start-nibbler.ps1 `-NgramSsd -NgramCacheMib`, the
+  Linux start-nibbler.sh, the installers' `--plan` arguments).
+- Where it pays: with `--tables-gpu` the block shrinks by the 19.07 GiB. On a 64 GB machine (docs/memory.md "64 GB
+  machines") the start of that section needs a 32 GB share instead of 48, or a 48 GB share holds 512K tokens of
+  context. Tested with the share made to look like that machine's (`NIBBLER_DEV_SHARE_FREE_GIB=47.41` on the 128 GB laptop;
+  what this cannot copy is the smaller machine's RAM): `--tables-gpu --ngram-ssd --ctx 524288 --slots 1 --kv8
+  --kv-gib 6 --snapshots 32 --image-cache-mib 512` started (block 30.93 GiB of 45.81 GiB free after the vision tower,
+  dedicated memory grew by the block and nothing spilled; pinned 2.48 GiB; process 4.43 GB), read a 143,079-token
+  prompt at 3,388 tok/s and wrote 1,536 greedy tokens at 201.3 tok/s, prose 144.1 tok/s.
 
 ## Speculative sampling (server default for sampled requests, design A14 "rs" / spec 11 I8)
 
@@ -773,7 +838,7 @@ prompt at one seed; and it gives up repeatable seeded output).
     README "Shared expert as K8"); its gate vector stays BF16;
   - `kStageMoeY` (2026-12-09): the routed experts' outputs y stored as f16 between the down product and the
     combine, all 40 layers, decode and prompt alike (`MoeLayer::yfmt`; src/kern/moe README "y as f16");
-  - `kStageKv8` (2026-12-09, A19 stage 2; passes the gate, tests/gate README "kv8"; not in `kStageServe`): the KV pages of the 10 attention layers as int8 codes
+  - `kStageKv8` (2026-12-09, A19 stage 2; passes the gate, tests/gate README "kv8"; not in `kStageServe`, but the server's default since 2026-12-20 through `Settings::kv8`): the KV pages of the 10 attention layers as int8 codes
     times a power-of-two scale per 64 values (src/kern/qsa README "kv8"; `Layer::kv8`, `Commit::kv8`): 11,680 instead
     of 21,760 B per token, so the same `kv_gib` holds 1.86x the tokens (the start-up line prints the format, the pages
     and the tokens). The format is fixed per start: pages, the resume copy (`page_b`), the fingerprint (codes and
@@ -782,8 +847,9 @@ prompt at one seed; and it gives up repeatable seeded output).
     group size (8..256); with 64 the cells hold exactly the values kv8 decodes to, so the logits equal kv8's bit for bit.
     Serving switch (2026-12-16): `NIBBLER_KV8=1` adds kv8 to the server's set (nibbler.exe, nibbler-run) for one
     start without spelling out NIBBLER_STAGE2, and `NIBBLER_KV8=0` drops it (`serve_stage2()`, core.cpp). To make it
-    the default, flip `kServeKv8` in core.h to true. It stays false until reading and the short-context decode
-    (+0.1 ms per round at position 490 on 2026-12-09) are measured with the rebuilt `prompt_sel8` (src/kern/qsa README).
+    the core's default too, flip `kServeKv8` in core.h to true. Since 2026-12-20 (docs/LEVERS.md 40, the user's
+    decision) the server adds kv8 itself (engine.cpp `core_options`: `Settings::kv8` -1 = on unless NIBBLER_KV8 is set,
+    `--no-kv8` off); `kServeKv8` stays false so nibbler-run and the tests keep their stored forms.
   - `kStageMoeA8` (2026-12-09, in `kStageServe` since int28): the routed experts on the 8-bit tensor rate, all 40 layers,
     decode and prompt alike (`MoeLayer::a8 = 2`; src/kern/moe README "W4A8"). Default form H4: gate+up W4A8 (x as
     MXFP8, the NVFP4 weights transcoded to E4M3 per 32 values), h as int8 with a power of two per 32, down weights
@@ -794,9 +860,10 @@ prompt at one seed; and it gives up repeatable seeded output).
     src/kern/prod README "W4"). Values from our own GPTQ side file, `CoreOptions::w4_file`: `<models>\w4\dense-nvfp4.safetensors`
     or `--w4-file`, by default `<models>\w4-own-20261209-full\dense-nvfp4.safetensors`
     (src/model/paths.h `kDevW4File`, every dense_w4 matrix: 150, nothing by RTN), SHA-256 checked against
-    `kW4Known` (0.5 s at start): this machine's file (41af76fd..., own corpus 2026-12-09) or the release's file
-    (5c2bc46f..., publishable text only, 2026-12-10; 6-10 % slower on C# / JS new code, src/kern/prod README "W4 side
-    file from public text"). The start log names the one it loaded.
+    `kW4Known` (0.5 s at start): this machine's file (41af76fd..., own corpus 2026-12-09), the release's file v3
+    (7c48f390..., publishable text only, 2026-12-20; as fast on new code as this machine's, src/kern/prod README "W4
+    side file from public text, v3") or v1 (5c2bc46f..., 2026-12-10, what releases up to 0.4.8 download). The start
+    log names the one it loaded.
     Default skip list `kW4DefaultSkip` = `gdn_out,shared,attn_o@11,attn_o@15,attn_o@19` (the gate's choice, src/kern/prod
     README "W4 defaults"): NVFP4 are the GDN in_proj, attention q, k, v, the index q/k projection and o_proj of
     layers 3, 7, 23, 27, 31, 35, 39 (77 matrices, 573.5 MB per pass instead of 1,045.0 MB: K8 997.8 + BF16 47.2);
@@ -924,6 +991,94 @@ M9 (2026-12-08, build s2 of stage2-more; `nibbler-run --profile 20` pass median 
 The M9 set reads 0.299 GB less per pass and the pass is 1.05 ms (7.6 %) shorter; m5 drafting off +8 %, chat/03 with
 drafts +5 %. chat/01 and copy/01 write other text under the M9 set (chat/01 256 tokens instead of 44, copy/01 19.1
 tokens per round instead of 22.0 with the same 439/439 golden prefix), so their tok/s are not comparable.
+
+## Tool calls with thinking off (lever 46, 2026-12-20, pr-toolgate)
+
+Why: issue #14 (an RTX 5090 port, our kernels unchanged) saw, on one prompt with tools and thinking off ("Read the
+file ... and tell me what it does"), P(reply starts with `<tool_call>`) fall from 25-26 % with the shortcuts off
+(`NIBBLER_STAGE2=kv8`; numpy reference on NVIDIA's weights 22 %) to 2-3 % with the defaults, and 4/10 real calls
+against llama.cpp's 10/10. Measured here on the N1X with `tools/toolgate.py`.
+
+**The shortcuts and their switches** (each off on its own: `NIBBLER_STAGE2` = the serving list without it):
+
+| Shortcut | What it changes | Off |
+|---|---|---|
+| gdn, attn_q, attn_k, attn_o, shared | those matrices as K8 (int8 rows) | drop it from `NIBBLER_STAGE2` |
+| dense_w4 | GDN in_proj, attention q/k/v, index q/k, o_proj (7 layers) as our calibrated NVFP4 (side file); overrides K8 in decode windows and short reads, so attn_o changes nothing while it is on | drop `dense_w4` (also turns prompt_k8 off) |
+| dense_a8 | int8 activations into the K8 products | drop `dense_a8` |
+| moe_a8 | routed experts on the 8-bit rate (H4) | drop `moe_a8` |
+| moe_y | expert outputs stored as f16 | drop `moe_y` |
+| hc | hyper-connection modules as E4M3 | drop `hc` |
+| head | lm_head as two int16 planes; plus `NIBBLER_HEAD_APPROX` (NVFP4 screen, exact top 128) for sampled rows | drop `head` / `NIBBLER_HEAD_APPROX=0`. Requests with logprobs always run the exact head, so the P below never sees the screen |
+| prompt_k8 (reads of 4,096+ tokens), prompt_k8_min | prompt chunks on K8 instead of NVFP4 | `NIBBLER_PROMPT_K8=0`; `NIBBLER_PROMPT_K8_MIN=0` = K8 for every read |
+| kv8, prompt_r16 / hc2 / gdnc / a16 / k4x2 | the server's defaults since 2026-12-20 (k4x2 since 0.4.2); the core's own stay off | `--no-...` flags |
+| drafts | speculative sampling keeps the distribution; the first token comes from the first decode window | `NIBBLER_SPEC=match` (seed-repeatable) |
+
+All off = stage 1 (`NIBBLER_STAGE=1`); issue #14's "off" is stage 1 + kv8. The first generated token is always the
+decode form: the prompt's last token is read by the first decode window (batch.cpp), so dense_w4 / moe_a8 decide it
+even after a K8 prompt read.
+
+**Method.** 30 named prompts (OpenAI tools for files, shell, web; agent-style tools in the Anthropic shape; two of
+~6K tokens with a file in the history; the #14 shape) and a grid of 96 (4 system prompts x 2 tool lists x 12
+tasks), all thinking off, a tool call the right answer. Per prompt P(call) = P(first id = `<tool_call>`) from the
+chat logprobs, and P(\n | call) = the probability that the call goes on in its format, read through /v1/completions
+with the rendered prompt plus `<tool_call>` (logprobs on that route are new, src/server README). Sampled: 10 or 20
+replies at the server's default sampling (T 1, top-p 0.95, top-k 20), counting parsed calls and calls the parser
+could not read. NVIDIA's checkpoint, the release W4 side file, `--ctx 32768 --slots 8 --no-vision`. The completions
+prompt is the rendered text tokenized whole: as many ids as the chat route's on every prompt without a tool result in
+its history; on those with one, 1 fewer (p11) and 17-18 fewer (the three ~6K prompts): a tool result splits
+differently there. A first token of white space never came (< 0.01 %).
+
+**P(call): no drop with the defaults.** Means over the prompts (min / max):
+
+| Configuration | 30 named: P(call) mean / min / max | grid 96: mean / min | sampled: calls of 80 (8 prompts x 10) |
+|---|---|---|---|
+| defaults | 83.5 / 17.1 / 100.0 | 72.9 / 0.8 | 73 (7 unreadable, all on p02) |
+| stage 1 | 77.4 / 8.3 / 100.0 | 76.7 / 2.1 | 80 |
+| stage 1 + kv8 (#14's off) | 74.7 / 3.4 / 99.9 | 73.2 / 1.3 | 78 |
+| installed settings (kv8, K8 for every read, r16, hc2, gdnc, a16, key16, wide 128) | 76.2 / 1.4 / 100.0 | 74.6 / 0.4 | 79 |
+| without dense_w4 / moe_a8 / dense_a8 | 76.3 / 78.4 / 79.7 (means) | 74.8 / 73.4 / 74.6 | - |
+| without gdn / hc / attn_q / attn_k / shared / moe_y | 78.1 / 78.0 / 79.9 / 83.4 / 81.6 / 84.3 | 71.8 / 80.9 / 77.0 / 76.3 / 76.8 / 78.5 | - |
+
+Per prompt the hesitant ones move by tens of points between any two configurations, in both directions, with no
+group to blame: "explain the project" 17 % (defaults) / 77 % (stage 1) / 33 % (kv8); "what does this repo do" 48 /
+8 / 3 %; "list the project root" 91 / 32 / 5 %. A single prompt like #14's is such a draw, so its 25 -> 3 % does not
+show a bias. Numpy reference (tools/ref/forward_ref.py, RadixArk's weights, ~4 min per prompt): the #14 shape (p01)
+99.8 % (the engine on NVIDIA's weights: 99.6 % defaults, 99.9 % stage 1), p02 90.5 % (97.6 / 55.4). In practice the model calls anyway: where
+it does not start with `<tool_call>` it writes "I'll check ..." and then calls; the sampled counts stay at 9-10 of 10
+on every hesitant prompt and configuration (the #14 answer "I cannot access the file" never came).
+
+**What does break: the call's second token.** On some prompts the model writes `<tool_call>read_file>` (or
+`<tool_call>=read_file>`, `<tool_call>function=...`) instead of `<tool_call>\n<function=read_file>`, and the parser
+cannot read the call: it reaches the client as text. Prompts with P(\n | call) below 90 % (of 117 different ones;
+the grid repeats 9 of the named prompts):
+
+| Configuration | P(\n after call) mean | prompts below 90 % |
+|---|---|---|
+| defaults | 97.6 % | 4: p02 35 %, g1001 5 %, g3002 67 %, p06 81 % |
+| stage 1 | 98.8 % | 2: g1001 6 %, g3002 41 % |
+| stage 1 + kv8 | 99.3 % | 2: g1001 89 %, g3002 23 % |
+| installed settings | 98.7 % | 2: p02 46 % read cold (97.5 % when its prefix came from the cache: with K8 reads a resumed prompt is not bit-identical, "prompt_k8" above), g3002 3 % |
+| without dense_w4 | 99.6 % | 1: g1001 55 % |
+| without moe_a8 / dense_a8 / gdn | 99.1 / 99.8 / 99.4 % | 1 each |
+| without hc / attn_q / attn_k / shared / moe_y | 99.5 / 99.5 / 98.3 / 97.8 / 99.0 % | 2 / 2 / 2 / 3 / 2 |
+| K8 for every read (`NIBBLER_PROMPT_K8_MIN=0`), grid only | 100.0 % | 0 of 96 |
+
+So the model does it on its own (stage 1 fails g1001 and g3002; the reference gives p02 100 %), and the shortcuts
+roughly double the prompts where it happens; turning one group off moves the knife edge rather than removing it
+(p02: 35 % defaults, 99.7 % without dense_w4, 5 % without attn_k, 8 % without shared). Sampled at the defaults: p02
+6/20 readable calls, g1001 2/20, g3002 13/20, g2000 10/20; stage 1: 19, 2, 7, 20 of 20.
+
+**Fix: the call guard** (src/server README "Call guard"; `NIBBLER_CALL_GUARD=0` off): when the model's id after its
+`<tool_call>` is not "\n", the server writes "\n<function" itself in a second pass (as for a forced call) and the
+model goes on with "=name>". Not "\n<function=": the model writes the "=" fused with the name ("=read" is one token),
+and a lone "=" pushed it to other tools (p02: 13 of 20 calls went to `run_command` with shell commands instead of
+`read_file`). Sampled with the guard, defaults: p02, g1001, g3002, g2000 20/20 readable calls each, every one the
+right tool with the right argument (read_file src/parser.py, read_file config/settings.yaml, list_directory);
+stage 1 with the guard 77/80 (3 replies without a call). Cost (greedy, one request at a time, A B B A in one session,
+median of 10): a guarded call 247 / 236 ms against 167 / 167 ms for the unreadable text without the guard (+70-80
+ms: the second pass); requests where it does not fire unchanged (p01 172 / 166 against 164 / 180 ms, g2004 169 / 166
+against 165 / 178 ms). The engine's numbers are untouched (no KLD or identity change).
 
 ## Measured (2026-12-08, this Surface, forward_tests speed / drafted m5 / prompt speed, through tools\gpu.ps1)
 
@@ -1071,6 +1226,53 @@ More conversations than slots (same session, `--agents 12 --target-tokens 65536 
   because WSL held 22 GiB of Windows' RAM: "48 would leave less than 4 GiB of the pinned room") took 361 s with the
   same 29 evictions. Hence the auto pool's 8 per slot (at least 64, at most 128, half again with snap_stride), and a
   set kv_gib above 4 grows it like an auto one.
+- Since lever 35 (below) a full pool gives up single entries before whole conversations: the same 12 agents on 32
+  entries now take 201-205 s with no eviction and no turn read again.
+
+### Snapshot entries before conversations (2026-12-20, lever 35, branch pr-evict)
+
+Before, a full snapshot pool evicted the least recently used idle conversation, with its KV pages and all its entries,
+for every entry it needed (`ConvCache::alloc_snap`). An agent's conversation keeps 3-4 entries (its first turn's end
+when that is 256 tokens or more in, earlier turns' ends, stride points, the last turn header, the reply end), but its
+next turn resumes from one of them. Now `alloc_snap` frees an entry in this order:
+1. idle conversations a later request branched off at their resume point or later (`Conv::superseded`: older versions
+   of conversations that went on, as with clients that render the last reply anew, issue 6; what they hold alone is
+   the old reply end). A fork at a shared system prompt does not count: that source's own next turn still needs it.
+2. older entries of idle conversations (`src/engine/snap_victim.h`): first the middle ones (neither the first nor the
+   newest two), then the first; the least recently used conversation first inside each rank.
+3. the asking conversation's middle entries (it keeps its first and newest; the new entry lies past them all).
+4. of each idle conversation's newest two the one its next turn is less likely to resume from: the reply end is kept
+   only for a conversation whose last turn was a takeover (its client sends replies back as written); otherwise the
+   turn header stays, which serves both kinds of client (a verbatim one then reads its last reply again).
+5. whole idle conversations (LRU, branched first, as before), and last the asking conversation's newest but one.
+
+An entry is only taken from a conversation that holds it alone (a fork's inherited entries are shared with their
+source, and dropping a shared reference frees nothing); running conversations other than the asking one keep theirs,
+and no idle conversation loses its last entry. `make_room` (KV pages) is unchanged: dropping entries frees no pages.
+`/metrics` `engine.cache.snapshots_dropped` counts step 2 and 4.
+
+Measured (2026-12-20, `tools/agentsbench.py --agents 12 --target-tokens 65536 --turn-tokens 12000`, server `--ctx
+262144 --slots 8 --kv8 --kv-gib 16 --snapshots 32`, the server's defaults otherwise; master 7ba1965 (A) against this
+change (B), A B B A in one session; the same 64 turns, 2.72M prompt tokens; the agents' turns here are all takeovers):
+
+| run | whole run | first token mean / p50 / p90 | a turn, mean | written tok/s | cached | evictions, turns read again | entries dropped / thinned |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A | 401.7 s | 62.8 / 65.1 / 102.4 s | 69.4 s | 27.9 | 35.8 % | 29, 27 | - / 30 |
+| B | 201.2 s | 29.2 / 32.5 / 36.4 s | 35.7 s | 55.1 | 71.3 % | 0, 0 | 95 / 1 |
+| B | 204.8 s | 29.9 / 34.1 / 36.9 s | 36.3 s | 52.8 | 71.3 % | 0, 0 | 95 / 1 |
+| A | 394.6 s | 61.5 / 61.9 / 100.5 s | 68.2 s | 29.1 | 35.8 % | 29, 27 | - / 30 |
+| B, `--snapshots 64` (room for all) | 208.3 s | 30.4 / 33.5 / 38.9 s | 36.9 s | 51.9 | 71.3 % | 0, 0 | 0 / 80 |
+
+- 1.96x the whole run, half the first-token time: 32 entries now do what 64 did (194 s in the series above). Every
+  later turn resumed (52 hits of 52 against 25), and B read 0.78M prompt tokens again against 1.75M.
+- With room in the pool nothing changes: `alloc_snap` takes a free entry before any of the steps (B with 64: nothing
+  dropped, nothing evicted; written and read tokens the same as the second B run, 10,810 and 781,978).
+- Tests: `engine_snapvictim_tests` (CPU: the ranks, the entry kept per kind of client, what is never taken, and a
+  model of the cache's bookkeeping with 12 agents on 8 slots and 32 entries: the old order resumes 38 of 60 turns at
+  their point, the new one 60 of 60, with forks and with takeovers); `engine_hostcache_tests evict` (GPU: 4
+  conversations of 3 turns on 8 entries, two with whole replies and two with cut ones: 17 entries dropped, only the 4
+  older versions evicted, every later turn resumed at its previous turn header or later with the same tokens and
+  state as the conversation alone).
 
 ## Prompt reading, where the time goes (2026-12-08, branch prompt-read)
 
@@ -1282,7 +1484,7 @@ does `NIBBLER_W4_HESS`, whose `hacc` reads `xb` and `hs`. Bytes per row with y a
   `cache` with k8, `gate_probe identity --stage`, `engine_media_tests`) passed; the commit gives the saving at
   `--prompt-chunk 16384` as 1,137 MiB (the 1,193 MB above). A run with `NIBBLER_SCRATCH_SHARE=0` is not recorded.
 
-### BF16 streams in K8 prompt chunks (prompt_r16, 2026-12-16, built in c0b03a0, option off by default; measured: reads +4.9-5.2 %)
+### BF16 streams in K8 prompt chunks (prompt_r16, 2026-12-16, built in c0b03a0, the server's default since 2026-12-20; measured: reads +4.9-5.2 %)
 
 Item H1 of docs/research/basalt-0.8-hc-dense.md (plan step 2 A). Off by default: `CoreOptions::prompt_r16`,
 `NIBBLER_PROMPT_R16=1`, the server's `--prompt-r16` (Settings::prompt_r16), `start-nibbler.ps1 -PromptR16` /
@@ -1319,7 +1521,7 @@ arithmetic stays f32. Every reader and writer of the streams and of `cY` in a K8
   < 2048 0.0172, 95 % bound 0.0200; dNLL -0.0196, S -0.0230); reads A B B A with `prompt_gdnc` on both sides
   +4.9-5.2 % (32K 6,982 -> 7,327). `cache k8` with it and `prompt_gdnc` on: 59/59. Kept as an option, off by default.
 
-### Faster hyper-connection kernels in K8 prompt chunks (prompt_hc2, 2026-12-18, option off by default; measured: reads +3.9-4.6 %)
+### Faster hyper-connection kernels in K8 prompt chunks (prompt_hc2, 2026-12-18, the server's default since 2026-12-20; measured: reads +3.9-4.6 %)
 
 `CoreOptions::prompt_hc2` (1 / 0; -1 = the environment, `NIBBLER_PROMPT_HC2=1`), the server's `--prompt-hc2`
 (Settings::prompt_hc2), `start-nibbler.ps1 -PromptHc2`, settings.json `"promptHc2": true`. It needs `prompt_r16` (the
@@ -1351,7 +1553,7 @@ reciprocal in the gates.
   The two runs are two sessions apart, so only the A B B A numbers above say what the option itself is worth.
 - The switch in the app: Nibbler-App, branch pr-hc2 ("Faster hyper-connections while reading").
 
-### GDN scan in chunked form (2026-12-16, built in 1e158b5, measured below; `prompt_gdnc`, default off)
+### GDN scan in chunked form (2026-12-16, built in 1e158b5, measured below; `prompt_gdnc`, the server's default since 2026-12-20)
 
 docs/research/basalt-0.8-gdn.md R1, plan step 2 item C. Prompt chunks call `gdn::chunk_wy` instead of `gdn::chunk`
 (src/kern/gdn README "Chunked form on tensor cores"): the delta rule 16 rows at a time on tensor cores, f16
@@ -1381,7 +1583,7 @@ No new memory: no weight copy, no scratch (95 KB of shared memory per CTA).
 - `prompt_mz16` (the GDN in_proj writing m and z as f16 rows for the scan, 2026-12-16) was measured without gain (reads
   A B B A: no difference) at a cost in accuracy and removed the same day; `chunk_wy` reads the f32 m / z rows only.
 
-### Prompt attention at 16 bits (prompt_a16, 2026-12-16, option off by default)
+### Prompt attention at 16 bits (prompt_a16, 2026-12-16, the server's default since 2026-12-20, acting with kv8 only)
 
 docs/research/basalt-0.8-attention.md R2 for prompt chunks: the K8 chunk graphs (`pk8`, as prompt_gdnc; score graphs
 with `NIBBLER_SCORE_FORM=prompt`) set `qsa::Layer::a16`, so kv8 rows that select run prompt_sel8's A16 form: q and P
@@ -1833,7 +2035,83 @@ through gpu.ps1 with the load): the cached 419-token prompt with cache_prompt fa
 the unsalted repeat after it still resumes at 401; a new prompt twice with cache_prompt false (0, 0), then ordinarily
 (0: nothing was kept) and again (405 of 423); the greedy replies are the same tokens either way.
 
-## Snapshots along long reads (2026-12-17, option off by default: `NIBBLER_SNAP_STRIDE=N`, `--snap-stride N`)
+## Prediction field (2026-12-20, pr-predict; OpenAI's predicted outputs, ported from the Mistral fork's lever 14)
+
+OpenAI's `prediction` (src/server/README.md) is text the client expects the answer to repeat largely, such as the
+edited file. The server tokenizes it (`RequestSpec::prediction`, bounded to the context length in `submit`), and
+`GenConfig::prediction` hands it to the Generator, whose `begin` gives it to the prompt lookup as a side text right
+after the prompt (`PromptLookup::set_side`). The server always runs lookup drafts, so it is always used; a runner with
+`--no-lookup` ignores it.
+
+**Where it sits.** The lookup walks the earlier places of the sequence's last token, newest first (at most
+`kMaxTries` = 4,096 of them), and takes the longest match, the newest on ties. The side text's places are linked
+into those chains as newer than every prompt place and older than every written token: a long agent prompt repeats
+common tokens (indentation, `}`, `;`) thousands of times, so behind the prompt the side text might never be reached,
+and on a tie with the prompt's copy of the file the side text, which is the edited one, wins. The side text is not
+part of the sequence: the match suffix is always the real text (prompt + written), a match inside the side text
+stops at its start (no junk n-grams across the prompt's end) and proposes only side tokens (none at its last token),
+and `tokens()` stays prompt + written, so the conversation cache, which closes a request with `Generator::
+sequence()`, keeps the real tokens. That is the difference from the Mistral fork, which pushed the prediction into
+its copy index itself (and its cache took its history from elsewhere). Without a side text `find` is the same walk
+as before; a side place costs one branch per candidate.
+
+**Counts.** A lookup round whose match lay in the side text adds its kept drafts to `Generator::prediction_accepted`
+-> `BatchDone` -> `Finish::prediction_accepted`, which the server reports as `accepted_prediction_tokens` (the rest of
+the prediction as `rejected_prediction_tokens`). The token the model chooses at the end of a round is not counted,
+even when it equals the prediction.
+
+**Tokens.** Drafts are only checked against the tokens the model chooses (A14), so greedy requests write the same
+tokens with and without the prediction, and sampled requests with sample-and-match (`NIBBLER_SPEC=match`) too. Under
+the server's default for sampled requests (rs, "Speculative sampling") a different draft source can change the text
+but not its distribution, as for every draft source; in the speed check below the sampled case still wrote the same
+text in all four runs.
+
+**Measured** (one session, build ppred, `tools/predbench.py` through gpu.ps1: server defaults, 32K context, 2 slots,
+one request at a time, `cache_prompt` false, thinking off). The file is src/engine/policy.cpp as of master 7ba1965
+(257 lines), returned with `max_drafts` renamed to `draft_cap` (11 places); the prediction is the renamed file in a
+```cpp block (4,333 tokens). Each case ran A B B A (without, with, with, without); tok/s is the server's
+`predicted_per_second`, the mean of the two runs with the runs in brackets.
+
+| case | without prediction | with prediction | drafts kept (without / with) | accepted / rejected prediction tokens |
+|---|---|---|---|---|
+| file in the prompt with line numbers (`cat -n`), greedy | 279.1 (286.4 / 271.9) | 847.7 (856.6 / 838.7), +204 % | 3,631 of 6,549 / 4,193 of 4,201 | 4,181 / 152 |
+| same, sampled (T 0.7, seed 42, rs) | 280.1 (278.8 / 281.4) | 801.8 (793.7 / 809.9), +186 % | 3,641 of 5,818 / 4,193 of 4,206 | 4,181 / 152 |
+| the file in the prompt as is, greedy | 691.2 (703.7 / 678.7) | 796.0 (792.1 / 799.9), +15 % | 4,161 of 4,452 / 4,194 of 4,201 | 4,185 / 148 |
+| new code, no prediction (control) | 271.4 / 278.5 | - | - | - |
+
+With wide copy rounds (`PREDBENCH_ARGS="--copy-wide 128"`, a second server start right after, the same A B B A per
+case; the option is off by default today):
+
+| case | without prediction | with prediction | drafts kept (without / with) | accepted / rejected prediction tokens |
+|---|---|---|---|---|
+| file in the prompt with line numbers, greedy | 267.9 (268.0 / 267.8) | 1,496.5 (1,489.5 / 1,503.5), +459 % | 3,629 of 6,900 / 4,293 of 4,301 | 4,281 / 52 |
+| same, sampled (T 0.7, seed 42, rs) | 288.9 (289.8 / 287.9) | 1,454.8 (1,445.2 / 1,464.5), +404 % | 3,640 of 6,124 / 4,293 of 4,304 | 4,281 / 52 |
+| the file in the prompt as is, greedy | 1,028.0 (1,028.0 / 1,027.9) | 1,481.8 (1,479.9 / 1,483.8), +44 % | 4,249 of 5,148 / 4,294 of 4,301 | 4,285 / 48 |
+| new code, no prediction (control) | 276.6 / 278.4 | - | - | - |
+
+A copy from the prompt with line numbers never confirms (no run of 15 kept drafts), so wide rounds do not help it;
+a copy from the prediction runs unbroken, so they add the most there.
+
+All cases wrote the same 4,334 tokens with and without the prediction in all four runs, and the answer was exactly
+the predicted text. With line numbers in the prompt, the prompt's copy of the file breaks at every line (each line
+costs a refused window and a new match: 6,549 drafts offered for 3,631 kept); the clean prediction lets the edit run
+near the speed of a plain rewrite. With the file as is in the prompt, the prompt is already a good source, and the
+prediction still adds 15 %: the copy no longer breaks at the edited places, where the prompt's text differs from the
+answer and the prediction's does not. The control (new code) is in the range of the defaults' new-code speeds
+(AGENTS.md: 232-257 tok/s on 2026-12-10, 224-257 with the speed options); it was not run A B B A against a master
+build, but without a prediction the code path differs only by one branch in `find` that is never taken.
+
+`engine_predict_tests` (tests/engine, 12 checks, 20 s through gpu.ps1 with the load): the side text's rules on the
+host (`lookup`: a tie goes to it, a longer prompt match beats it, written tokens beat it on a tie, no match across
+its start, nothing proposed from its last token, `tokens()` without it, `clear` drops it); through `fp4::Engine`
+(`engine`) a 772-token edit prompt with line numbers and a 518-token prediction: the same 519 tokens greedy and
+sampled (T 0.7, seed 42, `NIBBLER_SPEC=match`) with and without, 486 of 500 kept drafts from the prediction (0
+without), and a follow-up turn resumes at 1,290 cached tokens after the request with the prediction as after the one
+without (the cache kept the real tokens). `wide`: the engine part with 128-row copy rounds (4 checks, 18 s): same
+tokens, 497 of 511 kept drafts from the prediction. Engine tok/s in this test (one run each, small): 277 -> 595
+greedy, 290 -> 623 sampled; with 128-row rounds 328 -> 1,270 and 343 -> 1,240.
+
+## Snapshots along long reads (2026-12-17, `NIBBLER_SNAP_STRIDE=N`, `--snap-stride N`; the server's default 8192 since 2026-12-20)
 
 The case (ALDRISE PR #17: a new question on a 128K document took 9.4 s instead of 0.15 s), measured on ours with
 `tests/server/doc_cache_real.py` (system prompt + 104,681 tokens of repo sources + a question; serving set, thinking
@@ -1852,7 +2130,8 @@ points to a read (`Batch::start_read`):
   piece, so these points are chunk ends the read has anyway: the same chunks, the same rows, the same bits (with
   prompt_gdnc too). The cost is a cut: the ring commit of the piece and a snapshot save (0.8-1.0 ms, one 74 MiB pool
   entry; a conversation keeps at most 4: the first and the newest, so a long read thins its own; a conversation that
-  had 3 before (root, last turn, reply end) may now hold 4, and a full pool evicts idle conversations for it as before).
+  had 3 before (root, last turn, reply end) may now hold 4, and a full pool takes older entries of idle conversations
+  for it first, "Snapshot entries before conversations").
   Interleaved reads (other slots decoding) cut chunk parts at other places anyway.
 - (4) the fork point: `ConvCache::Match::common`, the longest common prefix with any conversation of the same salt
   (snapshot or not), when it lies `kForkMin` (1,024) or more past the restart point. The next prompt that shares it
@@ -1915,6 +2194,52 @@ layers. How the engine gets them without costing tokens per second:
   0..keep-1 hold the anchor and the kept drafts (row j >= 1 ran t_{j-1}); a kept leaf (taken > 0, keep 2): its own row
   W + taken - 1 after the chain ran t_0 = the leaf; forced rounds keep every row.
 
+## The server's defaults of 2026-12-20 (docs/LEVERS.md 39, 41, 42)
+
+The user's decision: the measured options below are on in the server without being asked for: `prompt_r16`,
+`prompt_hc2`, `prompt_gdnc`, `prompt_a16` (acts only with kv8, which stays off by default), Key16, wide copy rounds
+at 128 and `snap_stride` 8192. Where: engine.cpp `core_options`, which maps `Settings` (-1 = the server's default) to
+`CoreOptions`: on unless the option's environment variable is set, which then decides as before. `CoreOptions`' own
+defaults stay off, so the tests that open a `Core` keep their forms; the tests that open an `Engine` from `Settings`
+(`forward_tests greedy`, `think engine`, `engine_salt_tests`) now run the new defaults. Off: `--no-prompt-r16`,
+`--no-prompt-hc2`, `--no-prompt-gdnc`, `--no-prompt-a16`, `--no-qsa-key16`, `--copy-wide 0`, `--snap-stride 0` (all
+seven together give the old defaults; `--plan` then gives the old start's figures, 41.84 GiB in the share and 25.07
+GiB pinned at 192K and 8 slots, against 42.40 / 27.66 with the new defaults; no master binary was compared).
+
+Measured (2026-12-20, build pdef, `nibbler.exe --ctx 196608 --slots 8`, NVIDIA's checkpoint; A = the seven off flags,
+B = the defaults, the same binary; each leg its own server start through tools\gpu.ps1, the app benchmark's read
+prompts with a fresh prefix and its writing requests, sampled as the app sends them; other agents' GPU jobs ran
+between legs, so the legs drift by up to 40 %), tok/s:
+
+| leg | 8K / 4K (3,897) read | 32K read | 128K read | C++ rewrite | C# edit | C++ new code |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A1 | 4K 3,992 | 4,641 | 4,584 | 819 | 518 | 221 |
+| B1 | 4K 3,804 | 5,813 | 6,408 | 1,278 | 595 | 211 |
+| B2 | 4K 5,923 | 7,583 | 7,134 | 1,270 | 575 | 222 |
+| A2 | 4K 5,640 | 5,415 | 6,150 | 813 | 513 | 225 |
+| B3 | 8K 5,159 | 5,852 / 5,519 | 5,707 / 5,950 | 1,136 | 476 | 185 |
+| A3 | 8K 4,043 | 5,241 / 5,959 | 4,844 / 5,568 | 825 | 511 | 211 |
+| A4 | 8K 6,892 | 6,712 / 6,751 | 6,496 / 6,420 | 845 | 502 | 194 |
+| B4 | 8K 7,815 | 7,778 / 7,758 | 7,521 / 7,420 | 1,284 | 599 | 214 |
+
+- A4 / B4 ran back to back with nothing between them and repeat within 1.5 %: reads +13.4 % (8K), +15.4 % (32K),
+  +15.7 % (128K); the C++ rewrite +52 %, the C# edit +19 %. Over all four pairs: 32K +23 %, 128K +21 %, rewrite +51 %,
+  edit +10 %, new code -2 % (no wide round there; within the legs' spread). The 3,897-token "4K" read of the app's
+  benchmark stays under `prompt_k8_min` (4,096) and on the 4-bit path, so none of the prompt options touch it.
+- The gate for the combination in the prompt form (tests/gate README; `gate_run` with `NIBBLER_SCORE_FORM=prompt
+  NIBBLER_PROMPT_R16=1 NIBBLER_PROMPT_HC2=1 NIBBLER_PROMPT_GDNC=1`, the serving stage set, against F, cumulative
+  bounds), both PASS: the defaults (BF16 cache, so no a16): forced KLD < 2048 0.0108 (95 % 0.0133, bound 0.02), p99
+  0.105, top-1 decided 0.99810, dNLL -0.0144 (-0.0110); free output dNLL -0.0033 (+0.0050), safe steps lost 0.43 %.
+  With kv8 and `NIBBLER_PROMPT_A16=1` as well: forced 0.0113 (0.0145), p99 0.103, 0.99826, dNLL -0.0097 (-0.0063);
+  free +0.0032 (+0.0100), 0.43 %: the same figures as `prompt_hc2`'s "on" side above.
+- Tests with the new defaults (through `Settings`): `forward_tests greedy` PASS (copy/01, 439 of 439 reproduced, now
+  with wide rounds: 1,563 tok/s), `forward_tests think engine` 6/6, `engine_salt_tests` 15/15, `engine_memplan_tests`
+  132/132; tests/installer (`install_memory_tests` 48/48, `install_modeldir_tests` 65/65, linux `install_tests.sh`
+  109/109) with new checks for the off settings. The Linux build (`build.sh`, GCC 14) compiles `nibbler`.
+- The start reports: `prompt_r16`, `prompt_hc2` (level 2), `prompt_gdnc` on; `prompt_a16: off, it runs in the K8
+  prompt chunks on kv8 pages only (kv8 is off)`; KV pool 15.53 GiB + Key16 copy 0.47 GiB = 766,208 tokens (789,504
+  before); snapshot pool 96 x 77.2 MiB = 7.24 GiB pinned; `engine: snap_stride 8192`.
+
 ## Tests (`tests/forward`)
 
 - `ref`, `golden`, `greedy` as in M1. `window [short|long|pair]`: every W in 1..32 and every k against the 1-row path
@@ -1951,6 +2276,9 @@ layers. How the engine gets them without costing tokens per second:
   `NIBBLER_TREE=2` (leaves in every drafted round of every Generator).
 - Wide copy rounds: `engine_wide_tests [single|batch|profile]` (tests/engine, 44 checks, about 2 minutes for single
   and batch): wide rounds == rounds of at most 32 rows (tokens and state), see "Wide copy rounds".
+- Prediction field: `engine_predict_tests [lookup] [engine] [wide]` (tests/engine, 12 checks, 20 s): the same tokens
+  with and without `RequestSpec::prediction` (greedy, sampled with a fixed seed under `NIBBLER_SPEC=match`), the
+  side text's lookup rules, the cache keeps the real tokens; see "Prediction field".
 
 ## Limits
 

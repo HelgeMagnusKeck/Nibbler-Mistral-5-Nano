@@ -20,7 +20,7 @@ into one matrix) and shared_down (layers 0..19, the K8 shared expert's layers). 
 --merge <side file>: copy every tensor of that file this run does not write (a complete file from a partial solve;
 the manifest lists the merged file, its sha256 and its matrices).
 
-usage: python -I w4cal.py --hess hA [hB ..] [--eval hB] [--ref file] [--out file] [--types ...] [--layers ...]
+usage: python -I w4cal.py --hess hA [hB ..] (a folder as <dir>@<w>: its rows weigh w) [--eval hB] [--ref file] [--out file] [--types ...] [--layers ...]
                           [--damp 0.1] [--block 128] [--offsets -4..1] [--no-gptq] [--jobs 8] [--merge file]
 Numpy only (no torch on Windows ARM64).
 """
@@ -29,7 +29,8 @@ from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
-MODEL = r'<models>\RadixArk-Qwen4-35B-A3B-NVFP4'
+# the BF16 dense matrices: the RadixArk checkpoint (NIBBLER_MODEL_DIR when set; its folder since 2026-12-19)
+MODEL = os.environ.get('NIBBLER_MODEL_DIR') or r'D:\Models\RadixArk-Qwen4-35B-A3B-NVFP4'
 E2M1 = np.array([0, .5, 1, 1.5, 2, 3, 4, 6], np.float32)
 E2M1_THR = np.array([.25, .75, 1.25, 1.75, 2.5, 3.5, 5], np.float32)   # core.cpp e2m1_host: a >= thr
 
@@ -86,16 +87,21 @@ def model_tensor(name, wmap):
 
 
 def load_hess(dirs, layer, what):
+    """the mean X^T X over the folders' rows; a folder written <dir>@<w> counts its rows w times (a corpus mix)"""
     H, rows = None, 0
     for d in dirs:
+        w = 1.0
+        if '@' in os.path.basename(d):
+            d, w = d.rsplit('@', 1)
+            w = float(w)
         idx = {(e['layer'], e['what']): e for e in json.load(open(os.path.join(d, 'hess.json')))}
         e = idx.get((layer, what))
         if e is None:   # a folder of other kinds (NIBBLER_W4_HESS_SET)
             continue
         K = e['K']
-        h = np.fromfile(os.path.join(d, e['file']), np.float32).reshape(K, K).astype(np.float64)
+        h = np.fromfile(os.path.join(d, e['file']), np.float32).reshape(K, K).astype(np.float64) * w
         H = h if H is None else H + h
-        rows += e['rows']
+        rows += e['rows'] * w
     if H is None:
         raise KeyError(f'no Hessian {what} of layer {layer} in {dirs}')
     F = np.triu(H) + np.triu(H, 1).T   # upper 128-tiles valid (diagonal tiles complete and symmetric)

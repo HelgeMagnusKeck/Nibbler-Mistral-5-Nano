@@ -10,7 +10,8 @@
 // The same acceptance as MTP's, so the tokens never change; only the speed does. A request's RequestSpec::prediction
 // (OpenAI's `prediction` field) joins the copied text after the prompt: an edit can copy a file the prompt never held.
 // Conversation cache (option cache, on): a slot keeps what it was fed after its request ends. A new request goes to
-// the free slot it shares the longest usable prefix with (else an empty slot, else the least recently used) and reads
+// the free slot it shares the longest usable prefix with, unless taking it would drop too much of the idle
+// conversation there (slot_pick.h; else an empty slot, else the least recently used) and reads
 // only the rest: from the slot's own position when the prompt continues all of it, else from the latest snapshot at
 // or before the first differing token (forward.h; taken where a prompt's last chunk starts, and with snap_stride every
 // snap_stride tokens of a read and where a prompt leaves the slot's cached tokens; when all are taken the first stays
@@ -63,6 +64,9 @@ struct EngineOptions {
     int snapshots = 2;                   // with cache: state snapshots per slot (0..8; 28.4 MB each): the first, the rest spread
     int snap_stride = 0;                 // with cache: also a snapshot every this many tokens of a read and one where a prompt
                                          // leaves the slot's cached tokens (0 off; 8,192: at whole chunks, README "Snapshots along long reads")
+    int slot_keep = -1;                  // with cache: a takeover of an idle conversation's slot must reuse more than this many
+                                         // times the tokens it drops of it (slot_pick.h; 0: the earlier rule, most reuse;
+                                         // < 0: NIBBLER_NANO_SLOT_PICK, else 4)
     // ThinkControl (engine_api.h): the engine ends the thinking itself (wrap-up at the budget, close at a loop or at </s>
     // inside it) in the same pass, its ids fed as the next rows. false (or NIBBLER_THINK_CONTROL=0): the server cancels
     // and sends a second pass with the whole conversation again (engine.cpp: a slot that ran past the cut re-reads it).

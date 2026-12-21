@@ -14,7 +14,7 @@ case $name in '' | */* | .*) echo "build-release.sh: not a build name: $name" >&
 # The components nibbler needs (the test programs and labs are not built), as build-release.ps1 lists them.
 # src/vision (the vision tower) is linked by the server only when it is in the build.
 components='src/gpu+src/json+src/net+src/text+src/chat+src/media+src/model+src/load+src/kern/prod+src/kern/moe+'
-components+='src/kern/gdn+src/kern/qsa+src/kern/hc+src/kern/head+src/kern/draft+src/kern/ple+src/vision+src/engine+src/server'
+components+='src/kern/gdn+src/kern/qsa+src/kern/hc+src/kern/head+src/kern/draft+src/kern/ple+src/vision+src/engine+src/kern/gdp+src/kern/dsa+src/nano+src/server'
 
 # Where build.sh puts its builds (its own rule), named here so that both scripts mean the same folder
 if [ -n "${NIBBLER_BUILD_ROOT:-}" ]; then
@@ -36,10 +36,10 @@ if [ ! -x "$b/bin/nibbler" ]; then
     echo "The release build made no $b/bin/nibbler." >&2
     exit 1
 fi
-# Did the vision tower make it in? src/server/gpu_tower.cpp, built only with src/vision, says so at start.
-# A release without it could not read pictures, so it stops here, as build-release.ps1 does.
-if ! grep -q -a -F 'src/vision on the GPU' "$b/bin/nibbler"; then
-    echo 'The release build has no vision tower (no src/server/gpu_tower.cpp in nibbler): it cannot read pictures.' >&2
+# The Mistral 5 Nano engine made it in (src/nano, linked only when it is in the build): its messages say so.
+# Text only: the vision tower is not linked by this server.
+if ! grep -q -a -F 'nano engine' "$b/bin/nibbler"; then
+    echo 'The release build has no Mistral 5 Nano engine (src/nano): is it in the build?' >&2
     exit 1
 fi
 echo "Release build: $b/bin/nibbler"

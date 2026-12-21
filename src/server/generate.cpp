@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -29,11 +30,10 @@ namespace {
 constexpr int32_t kEos = text::tekken::kEos;            // </s>: the only end token
 constexpr int32_t kThink = text::tekken::kThink;        // [THINK]: the model opens its thinking
 constexpr int32_t kThinkEnd = text::tekken::kThinkEnd;  // [/THINK]
+constexpr int32_t kToolCalls = text::tekken::kToolCalls;  // [TOOL_CALLS]: a call starts
 constexpr int kMaxStops = 4;
 constexpr int64_t kAnswerRoomMinCap = 32;
 constexpr int64_t kAnswerReserveMin = 512;
-// The wrap-up (S14 2.8), Basalt's sentence closed with [/THINK]: written when the thinking reaches its budget.
-constexpr std::string_view kWrapUp = "\n\nI have thought about this long enough; time to give my answer.[/THINK]";
 constexpr const char* kTextOnly = "this model is served for text only: images and videos are not supported yet";
 
 struct Fail {
@@ -43,6 +43,73 @@ struct Fail {
     std::string code;
     std::string param;
 };
+
+// Lever 47 (src/server/README.md "Cache divergence"): NIBBLER_CACHE_TRACE=1 logs a line for every engine pass whose
+// prompt left the cached conversation it continues before the point the model's own text reached. Off by default:
+// the snippets are conversation text, for the local log only.
+bool cache_trace_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("NIBBLER_CACHE_TRACE");
+        return e && *e && e[0] != '0';
+    }();
+    return on;
+}
+
+// ids as text for one line of the log: newlines, tabs, quotes and other controls escaped, media cells as <media>;
+// `tail`: keep the end (at most `max` bytes, cut at a character's start) instead of the start
+std::string log_snippet(const text::Tokenizer& tok, std::span<const int32_t> ids, size_t max, bool tail) {
+    std::string raw;
+    for (size_t i = 0; i < ids.size();) {   // runs of text ids decoded at once: a character split over ids stays whole
+        size_t j = i;
+        while (j < ids.size() && ids[j] >= 0 && ids[j] < tok.vocab_size()) ++j;
+        if (j > i) tok.decode(ids.subspan(i, j - i), raw);
+        if (j < ids.size()) raw += "<media>", ++j;
+        i = j;
+    }
+    if (raw.size() > max) {
+        size_t cut = tail ? raw.size() - max : max;
+        while (cut > 0 && cut < raw.size() && (static_cast<unsigned char>(raw[cut]) & 0xC0) == 0x80) tail ? ++cut : --cut;
+        raw = tail ? raw.substr(cut) : raw.substr(0, cut);
+    }
+    std::string out;
+    for (char ch : raw) {
+        switch (ch) {
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        default:
+            if (static_cast<unsigned char>(ch) < 0x20) {
+                char b[8];
+                std::snprintf(b, sizeof b, "\\x%02x", static_cast<unsigned char>(ch));
+                out += b;
+            } else {
+                out += ch;
+            }
+        }
+    }
+    return out;
+}
+
+void log_divergence(const text::Tokenizer& tok, std::string_view request, SlotId sid, int pass, const Finish& f) {
+    const CacheDivergence& d = f.divergence;
+    if (d.ideal < 0 || !cache_trace_on()) return;
+    const std::span<const int32_t> cached(d.cached.data(), static_cast<size_t>(d.cached_n));
+    const std::span<const int32_t> fresh(d.fresh.data(), static_cast<size_t>(d.fresh_n));
+    const auto b = static_cast<size_t>(d.before_n);
+    const std::string before = log_snippet(tok, cached.first(std::min(b, cached.size())), 24, true);
+    const std::string was = log_snippet(tok, cached.subspan(std::min(b, cached.size())), 40, false);
+    const std::string now = log_snippet(tok, fresh.subspan(std::min(b, fresh.size())), 40, false);
+    std::fprintf(stderr,
+                 "nibbler: cache divergence: request %.*s pass %d (engine id %llu, slot %d): ideal %d, differs at %d "
+                 "(%s, conversation prompt %d), resumes at %d, cached text ends at %d in the new prompt: %d tokens read "
+                 "again; at \"%s|\": cached \"%s\" new \"%s\" (ids %d / %d)\n",
+                 static_cast<int>(request.size()), request.data(), pass, static_cast<unsigned long long>(sid), f.slot,
+                 d.ideal, d.at, d.at >= d.prompt ? "in its last reply" : "in the history", d.prompt, d.resume, d.end,
+                 d.lost, before.c_str(), was.c_str(), now.c_str(), b < cached.size() ? cached[b] : -1,
+                 b < fresh.size() ? fresh[b] : -1);
+}
 
 std::string show(const json::Value& v) {
     std::string s;
@@ -67,7 +134,7 @@ struct Params {
 };
 
 // OpenAI's predicted outputs: {"type": "content", "content": "<text>" | [{"type": "text", "text": "..."}, ...]}. Only
-// a speed hint (copy drafts), so a shape this does not know is ignored rather than refused; text parts are joined.
+// a speed hint (copy drafts: the engine's prompt lookup), so a shape this does not know is ignored rather than refused; text parts are joined.
 std::string read_prediction(const json::Value& r) {
     const json::Value* pr = r.find("prediction");
     if (!pr || !pr->is_object()) return {};
@@ -227,7 +294,9 @@ bool read_params(const json::Value& r, Params& p, Fail& f, Api api) {
         if (!cp->is_bool()) return fail(f, "cache_prompt: expected a boolean, not " + show(*cp), "cache_prompt");
         p.cache_prompt = cp->as_bool();
     }
-    p.prediction = read_prediction(r);
+    // OpenAI defines it for chat completions only (not for Messages or Responses, whose bodies reach here rewritten);
+    // /v1/completions takes it as well
+    if (api == Api::chat || api == Api::completions) p.prediction = read_prediction(r);
     return true;
 }
 
@@ -318,11 +387,12 @@ enum class Cat : uint8_t { content, reasoning, call };
 // How the thinking of a request ends besides the model's own [/THINK] (S14 2.8), worked out before the first pass.
 // The model opens the thinking itself with [THINK] (or not), so all of this counts from there (11-chat.md 6.5).
 struct ThinkPlan {
-    bool active = false;             // a chat request the model may think in (every one but a forced call)
+    bool active = false;             // a chat request the model may think in (every one but a named forced call)
     int64_t budget = 0;              // > 0: thinking tokens before the wrap-up
     std::vector<int32_t> wrap;       // the wrap-up, or a bare [/THINK] when the cap has no room for it
     std::vector<int32_t> close;      // a bare [/THINK]
     int32_t loop_tokens = 0;
+    std::vector<int32_t> after;      // tool_choice required: [TOOL_CALLS] right after the thinking (ThinkControl::after)
 };
 
 // What the first submit needs and the later passes reuse.
@@ -360,7 +430,16 @@ public:
     void start_parser(std::span<const chat::ToolSpec> tools, std::span<const int32_t> opening) {
         parser_.reset(false, tools);
         opening_.assign(opening.begin(), opening.end());
+        for (const chat::ToolSpec& t : tools) tool_names_.emplace_back(t.name);
     }
+
+    // tool_choice "required" among several tools: the model may think first (it opens nearly every reply with [THINK],
+    // even at effort low), and the answer must start with [TOOL_CALLS]. An [TOOL_CALLS] opening at the end of the
+    // prompt made it write its thinking as the tool's name (tools/nano/toolgate_nano.py: 4 of 117 greedy calls, 8 of
+    // 234 sampled, names like "I should respond ... [/THINK][TOOL_CALLS]get_weather"). The engine writes [TOOL_CALLS]
+    // after the model's [/THINK] (ThinkControl::after); where it does not, or the model answers without thinking, the
+    // server writes it in place of the answer's first id (one more pass), as vLLM's grammar allows think? calls.
+    void require_call() { call_due_ = true; }
 
     // The first pass: what the engine is asked first (the caller refuses the request if the engine does not take it).
     RequestSpec first_spec() {
@@ -379,6 +458,7 @@ public:
             spec.think.wrap = think_.wrap;
             spec.think.close = think_.close;
             spec.think.loop_tokens = think_.loop_tokens;
+            spec.think.after = think_.after;
         }
         return spec;
     }
@@ -463,7 +543,8 @@ private:
     };
     struct Call {
         std::string id, name, args;
-        bool complete = false, ended = false;
+        bool complete = false, ended = false, foreign = false;   // foreign: a name not in the request's tools
+        uint32_t shown = 0;                                       // its index for the client (foreign calls left out)
     };
 
     void enlist(SlotId sid) {
@@ -508,6 +589,9 @@ private:
                     const int32_t id = b.ids[i];
                     if (!chat_) {
                         ++generated_;
+                        // /v1/completions with logprobs (the chat form: tools/toolgate.py reads a call's second token)
+                        if (p_.logprobs && !stops_.hit() && i < b.info.size() && id != kEos)
+                            pending_.push_back({id, b.info[i]});
                         if (!stops_.hit()) raw_token(id);
                         continue;
                     }
@@ -516,6 +600,14 @@ private:
                         // The turn ended inside the thinking: close it and let the model answer (not counted).
                         decide(think_.close);
                         break;
+                    }
+                    if (call_due_ && !stops_.hit()) {   // require_call: the answer opens with [TOOL_CALLS]
+                        if (id == kToolCalls) {
+                            call_due_ = false;
+                        } else if (!in_think && id != kThink) {
+                            decide({kToolCalls});
+                            break;
+                        }
                     }
                     ++generated_;
                     kept_.push_back(id);
@@ -533,6 +625,7 @@ private:
                 }
             }
             if (b.done) {
+                log_divergence(s_.tok, writer_ ? writer_->id() : std::string_view(id_), sid, passes_, b.finish);
                 accumulate(b.finish);
                 if (!inject_.empty() && !gone_ && !stops_.hit() && b.finish.reason != FinishReason::error) {
                     write_own();
@@ -573,6 +666,7 @@ private:
     // The server ends the thinking with `ids`: the rest of this pass is dropped.
     void decide(const std::vector<int32_t>& ids) {
         inject_ = ids;
+        if (call_due_ && !ids.empty() && ids.back() == kThinkEnd) inject_.push_back(kToolCalls);   // require_call
         cut_ = true;
     }
 
@@ -604,6 +698,7 @@ private:
             if (generated_ >= cap_ || ended_) break;
             ++generated_;
             kept_.push_back(id);
+            if (id == kToolCalls) call_due_ = false;
             const bool was_in = parser_.in_thinking();
             ended_ = parser_.push(id, events);
             if (was_in || parser_.in_thinking()) ++reasoning_tokens_;
@@ -787,7 +882,9 @@ private:
         } else {
             out_ += "{\"index\": 0, \"text\": \"";
             append_escaped(out_, text);
-            out_ += "\", \"finish_reason\": null}";
+            out_ += "\", \"finish_reason\": null";
+            out_ += lp;
+            out_ += '}';
         }
         chunk_end();
     }
@@ -821,16 +918,24 @@ private:
                     else
                         rec_.calls_cut = true;
                 }
-                if (writer_) {
-                    writer_->call_start(out_, e.call, c.id, c.name);
+                // A name the request's tools do not have is no call (vLLM's grammar never lets one through): the
+                // client gets the call as the text the model wrote.
+                c.foreign = std::find(tool_names_.begin(), tool_names_.end(), c.name) == tool_names_.end();
+                if (c.foreign) {
+                    emit_text(Cat::content, "[TOOL_CALLS]" + c.name + "[ARGS]");
                     break;
                 }
-                const std::string lp = take_logprobs(Cat::call, e.call);
+                c.shown = shown_calls_++;   // the clients' index: calls to other names are not counted
+                if (writer_) {
+                    writer_->call_start(out_, c.shown, c.id, c.name);
+                    break;
+                }
+                const std::string lp = take_logprobs(Cat::call, c.shown);
                 if (!p_.stream) break;
                 chunk_begin();
                 JsonOut j(out_);
                 out_ += "{\"index\": 0, \"delta\": {\"tool_calls\": [";
-                j.obj().kv_int("index", e.call).kv("id", c.id).kv("type", "function").key("function").obj();
+                j.obj().kv_int("index", c.shown).kv("id", c.id).kv("type", "function").key("function").obj();
                 j.kv("name", c.name).kv("arguments", "").end_obj().end_obj();
                 out_ += "]}, \"finish_reason\": null" + lp + "}";
                 chunk_end();
@@ -843,14 +948,18 @@ private:
                     std::lock_guard lock(rec_.mu);
                     if (e.call < rec_.calls.size()) rec_.calls[e.call].arguments.add(e.text, kMonitorChars);
                 }
-                if (writer_) {
-                    writer_->call_args(out_, e.call, e.text);
+                if (calls_[e.call].foreign) {
+                    emit_text(Cat::content, e.text);
                     break;
                 }
-                const std::string lp = take_logprobs(Cat::call, e.call);
+                if (writer_) {
+                    writer_->call_args(out_, calls_[e.call].shown, e.text);
+                    break;
+                }
+                const std::string lp = take_logprobs(Cat::call, calls_[e.call].shown);
                 if (!p_.stream) break;
                 chunk_begin();
-                out_ += "{\"index\": 0, \"delta\": {\"tool_calls\": [{\"index\": " + std::to_string(e.call) +
+                out_ += "{\"index\": 0, \"delta\": {\"tool_calls\": [{\"index\": " + std::to_string(calls_[e.call].shown) +
                         ", \"function\": {\"arguments\": \"";
                 append_escaped(out_, e.text);
                 out_ += "\"}}]}, \"finish_reason\": null" + lp + "}";
@@ -860,9 +969,10 @@ private:
             case chat::EventKind::tool_end:
                 if (calls_.size() <= e.call) break;
                 calls_[e.call].ended = true;
-                calls_[e.call].complete = e.complete;
+                calls_[e.call].complete = e.complete && !calls_[e.call].foreign;
                 calls_[e.call].args = e.text;   // the spaced json.dumps form, for the answer without streaming
-                if (writer_) writer_->call_end(out_, e.call, e.complete);
+                if (calls_[e.call].foreign) break;
+                if (writer_) writer_->call_end(out_, calls_[e.call].shown, e.complete);
                 if (forced_ && e.complete) forced_done_ = true;
                 break;
             case chat::EventKind::end:
@@ -938,6 +1048,9 @@ private:
                 for (const chat::Event& e : events) on_event(e);
             }
             reason = stops_.hit() ? "stop" : forced_done_ ? "tool_calls" : std::string(parser_.finish_reason());
+            if (reason == "tool_calls" &&
+                std::none_of(calls_.begin(), calls_.end(), [](const Call& c) { return c.ended && c.complete; }))
+                reason = "stop";   // only calls to names the tools do not have: text
         } else {
             piece_.clear();
             utf_.finish(piece_);
@@ -947,7 +1060,7 @@ private:
         }
         // Entries that never met text of their own (a held "\n" before [/THINK] or a call) go with the last kind of text.
         std::string tail_lp;
-        if (p_.logprobs && api_ == Api::chat) {
+        if (p_.logprobs && (api_ == Api::chat || api_ == Api::completions)) {
             if (!pending_.empty()) {
                 tail_lp = take_logprobs(last_cat_, last_call_);
             }
@@ -1046,6 +1159,7 @@ private:
                 }
             } else {
                 j.kv("text", content_).kv("finish_reason", reason).kv_null("stop_reason");
+                if (p_.logprobs) j.key("logprobs").obj().key("content").raw(lp_content_.empty() ? "[]" : lp_content_).end_obj();
             }
             j.end_obj().end_arr().key("usage").raw(usage);
             if (chat_ && !timings.empty()) j.key("timings").raw(timings);
@@ -1115,6 +1229,8 @@ private:
     double first_token_s_ = -1, first_token_ms_ = -1, last_write_ = 0, started_ = 0;
     std::string content_, reasoning_;
     std::vector<Call> calls_;
+    std::vector<std::string> tool_names_;   // the request's tools (a call to another name goes out as text)
+    uint32_t shown_calls_ = 0;
     std::vector<Pending> pending_;
     Cat last_cat_ = Cat::content;
     uint32_t last_call_ = 0;
@@ -1125,6 +1241,7 @@ private:
     Finish total_;
     std::vector<int32_t> kept_, inject_, opening_;
     bool cut_ = false, forced_done_ = false, budget_spent_ = false;
+    bool call_due_ = false;   // require_call: no [TOOL_CALLS] yet
     int64_t thought_ = 0, run_n_ = 0;
     int32_t run_id_ = -1;
 };
@@ -1304,12 +1421,12 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
         }
         ids = prompt.ids;
         segments = prompt.segments;
-        // tool_choice required or named: the server ends the prompt with the call's opening, [TOOL_CALLS]name[ARGS]
-        // (only [TOOL_CALLS] for "required" among several tools), so the model writes the call at once. It cannot
-        // think first: a Mistral prompt never ends inside the thinking, and the opening would have to follow a
-        // [/THINK] the model may never write (11-chat.md 6.6: vLLM's grammar allows thinking before a forced call).
+        // tool_choice named (or required with one tool): the server ends the prompt with the call's opening,
+        // [TOOL_CALLS]name[ARGS], so the model writes the arguments at once, without thinking (a Mistral prompt never
+        // ends inside the thinking). "required" among several tools: no opening; the model may think and the answer
+        // must open with [TOOL_CALLS] (Generation::require_call; 11-chat.md 6.6: vLLM's grammar allows think? calls).
         forced = prompt.tool_choice == chat::ToolChoice::required || prompt.tool_choice == chat::ToolChoice::named;
-        if (forced) {
+        if (forced && !prompt.forced_tool.empty()) {
             chat::Encoder::forced_opening_ids(tok, prompt.forced_tool, opening);
             ids.insert(ids.end(), opening.begin(), opening.end());
         }
@@ -1364,12 +1481,16 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     // budget counts the tokens between the model's [THINK] and its [/THINK]; the room leaves one token for the
     // [THINK] itself, so with the wrap-up the thinking ends `reserve` tokens before the cap.
     ThinkPlan think;
-    if (chat && !forced) {
+    const bool call_due = forced && opening.empty();   // tool_choice required among several tools
+    if (chat && (!forced || call_due)) {
         think.active = true;
+        if (call_due) think.after = {kToolCalls};
         think.close = {kThinkEnd};
         think.loop_tokens = std::max(0, cfg.thinking_loop_tokens);
+        // The wrap-up (S14 2.8), Basalt's sentence closed with [/THINK], a text of its own (chat::kWrapUpText).
         std::vector<int32_t> wrap;
-        tok.encode_with_special(kWrapUp, wrap);
+        tok.encode(chat::kWrapUpText, wrap);
+        wrap.push_back(kThinkEnd);
         const auto wrap_n = static_cast<int64_t>(wrap.size());
         int64_t reserve = 0;
         if (cfg.answer_room < 0)
@@ -1397,7 +1518,7 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     base.ids = std::move(ids);
     base.segments.assign(segments.begin(), segments.end());
     base.sampling = p.sampling;
-    base.top_logprobs = api == Api::chat && p.logprobs ? p.top_logprobs : -1;
+    base.top_logprobs = (api == Api::chat || api == Api::completions) && p.logprobs ? p.top_logprobs : -1;
     base.cache_salt = std::move(p.cache_salt);
     base.cache_prompt = p.cache_prompt;
     if (!p.prediction.empty()) tok.encode(p.prediction, base.prediction);   // plain text: control-token names stay text
@@ -1409,6 +1530,7 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     Generation gen(*this, res, *rec, p, api, (chat ? "chatcmpl-" : "cmpl-") + random_hex(24), cfg.model_id, asked,
                    path, std::move(base), cap, std::move(think), forced, std::move(writer));
     if (chat) gen.start_parser(prompt.tools, opening);
+    if (call_due) gen.require_call();
     auto job = std::make_unique<Job>();
     Result<SlotId> sid = engine.submit(gen.first_spec(), job.get());
     if (!sid) {

@@ -9,13 +9,21 @@
 // Run: pwsh -File tools\gpu.ps1 -TimeoutSec 180 build\nanoeng\bin\nano_long.exe [--blocks 4] [--n 6000] [--k 16]
 //      [--chunk 512] [--mtp N] [--mtp-hot K] [--gen 24] [--trunk8 1] [--trunk4 1|groups] [--moe-host 1] [--moe-fused 0]
 //      [--prompt-a8 1|2] [--a8-fused 0] [--trunk4-skip blocks] [--trunk4-file side file] [--prompt-moe4 1]
-//      [--prompt-t4x2 1] [--speed R] [--speed-forms F,F,..] [--drift-form F] [--moe-sparse 1]
+//      [--prompt-t4x2 1] [--speed R] [--speed-forms F,F,..] [--drift-form F] [--moe-sparse 1] [--engines E] [--kv8 1]
+//      [--golden folder with an ids.json] [--text file;file] [--margin M] [--kl B] [--dump-logits F] [--ref-logits F]
+// --engines E: only this check (engines_check below): E engines opened one after the other in this process, the same bits.
 // --moe-host 1: prompt chunks' routed experts the old way (host sort, two launches per expert); --moe-fused 0: the
 // grouped path as two launches (w1, w2) instead of one kernel. Every form must give the same bits.
 // --prompt-a8 1|2 (with --trunk8; forward.h prompt_a8): prompt chunks on int8 activation rows, so A's last K rows no
-// longer have the bits of B's decode steps: A against B reports the streams' relative L2 per sublayer and needs the
-// same top-1 token at all K positions (with the head; a slice without it: the last sublayer within 10 %). C and D
-// (decode steps after an int8 prompt) keep their same-bits checks. --a8-fused 0: the shared expert's w2 rows through
+// longer have the bits of B's decode steps: A against B reports the streams' relative L2 per sublayer (all K positions
+// and the worst one) and, with the head, per position the decode form's top-1 margin and KL(decode || prompt). On a
+// prompt without repeats (--text files joined by ';', or --golden with an ids.json of at least N ids) it needs the same
+// top-1 wherever the decode margin is at least --margin M (default 1.0 logit) and a mean KL below --kl B (default
+// 0.02); on the default repeated prompt, which has bistable positions, only top-1 the same at 80 % of the positions and
+// a mean KL below 0.5. A flip on a near-tie is the forms' expected difference (README "Prompt forms against decode steps").
+// A slice without the head: the last sublayer within 10 %. C and D (decode steps after an int8 prompt) keep their
+// same-bits checks. --dump-logits F writes B's logits of the last K positions; --ref-logits F compares A's and B's with
+// them (e.g. a run without --trunk8, the BF16 trunk, as the reference). --a8-fused 0: the shared expert's w2 rows through
 // bf16 and kern/prod's quantization instead of inside the activation (the same codes, so the same bits).
 // --prompt-moe4 1 (forward.h prompt_moe4): prompt chunks' routed experts on two-term NVFP4 activation rows; like
 // --prompt-a8, A against B then reports the drift instead of equal bits. --prompt-t4x2 1 (with --trunk4; forward.h
@@ -25,7 +33,9 @@
 // more than the difference). --speed-forms F,F,..: one read per entry instead, F = 1 (t4x2) + 2 (moe4) + 4 (with
 // --moe-sparse 1: h as A4 rows and w2 on them, Forward::w2a4; without 4 h f16) + 8 (with 4: w1 on Qwen's 128 x 32 tiles,
 // Forward::w1wide false) + 16 (the quantization passes of lin() instead of the rows' producers writing the codes,
-// Forward::qfuse false), e.g. 0,1,3,3,1,0; the mean per form.
+// Forward::qfuse false) + 32 (no L2 prefetch before the PDL wait in kern/prod's products: kern::place::set_prefetch(0))
+// + 64 (prompt_a8 2's 2-chain products on the older kI8G tiles instead of the TMA tiles: kern::prod8g_tma_select(0)),
+// e.g. 0,1,3,3,1,0 or 3,35,35,3; the mean per form.
 // --drift-form F: sections A to D with that form (default: the options as given).
 #include <algorithm>
 #include <chrono>
@@ -41,10 +51,13 @@
 #include "src/gpu/gpu.h"
 #include "src/gpu/stream.h"
 #include "src/json/json.h"
+#include "src/kern/prod/k8.h"
+#include "src/kern/prod/place.cuh"
 #include "src/nano/dims.h"
 #include "src/nano/forward.h"
 #include "src/nano/generate.h"
 #include "src/nano/weights.h"
+#include "src/text/tokenizer.h"
 
 using namespace fp4;
 
@@ -57,6 +70,100 @@ using namespace fp4;
 
 namespace {
 
+// --engines E: E engines one after the other in this process (plan, arena, load, Forward::create, all freed before the
+// next), each straight after its start: a prompt of N - K tokens, K decode steps through the graph (greedy tokens on
+// the device), then with --mtp a greedy MTP continuation; every engine must give engine 0's bits. A second engine in a
+// process is what the server's retry of a failed start opens; writes the start left queued on the legacy stream would
+// show here (src/nano README "Start-up writes behind the engine's back").
+int engines_check(const std::string& models, const nano::PlanOptions& po, const nano::ForwardOptions& fo, const std::vector<int32_t>& ids,
+                  int N, int K, int mtp, int gen, int engines) {
+    const size_t RS = static_cast<size_t>(nano::kStreams) * nano::kDim;
+    auto fnv = [](uint64_t h, const void* p, size_t bytes) {
+        for (size_t i = 0; i < bytes; ++i) h = (h ^ static_cast<const uint8_t*>(p)[i]) * 1099511628211ull;
+        return h;
+    };
+    struct Out {
+        uint64_t streams = 0, logits = 0, tokens = 0, drafts = 0, mtp_tokens = 0;
+        int drafted = 0, accepted = 0;
+    };
+    std::vector<Out> out;
+    bool ok = true;
+    for (int e = 0; e < engines; ++e) {
+        auto plan = nano::make_plan(models, po);
+        if (!plan) return std::printf("FAIL %s\n", plan.error().message.c_str()), 1;
+        auto arena = gpu::Arena::create(plan->device_bytes() + nano::Forward::device_bytes(fo));
+        if (!arena) return std::printf("FAIL %s\n", arena.error().message.c_str()), 1;
+        auto stream = gpu::Stream::create();
+        if (!stream) return std::printf("FAIL %s\n", stream.error().message.c_str()), 1;
+        auto wr = nano::load(std::move(*plan), **arena, stream->get());
+        if (!wr) return std::printf("FAIL load: %s\n", wr.error().message.c_str()), 1;
+        auto fr = nano::Forward::create(**wr, **arena, fo, stream->get());
+        if (!fr) return std::printf("FAIL %s\n", fr.error().message.c_str()), 1;
+        nano::Forward& F = **fr;
+        F.graphs = true;
+        const bool head = (*wr)->has_head();
+        Out o;
+        // no legacy-stream call before the steps: what the start queued there must already be in place
+        if (auto r = F.reset(); !r) return std::printf("FAIL reset: %s\n", r.error().message.c_str()), 1;
+        if (auto r = F.run(std::span<const int32_t>(ids.data(), static_cast<size_t>(N - K)), 1); !r)
+            return std::printf("FAIL prompt: %s\n", r.error().message.c_str()), 1;
+        std::vector<int32_t> tok(static_cast<size_t>(K), -1);
+        for (int i = N - K; i < N; ++i) {
+            if (auto r = F.run(std::span<const int32_t>(&ids[static_cast<size_t>(i)], 1), 1); !r)
+                return std::printf("FAIL graph step at %d: %s\n", i, r.error().message.c_str()), 1;
+            if (head)
+                if (auto r = F.argmax(std::span<int32_t>(&tok[static_cast<size_t>(i - (N - K))], 1)); !r)
+                    return std::printf("FAIL argmax: %s\n", r.error().message.c_str()), 1;
+        }
+        std::vector<uint16_t> st(RS);
+        if (cudaMemcpy(st.data(), F.streams(), RS * 2, cudaMemcpyDeviceToHost) != cudaSuccess) return std::printf("FAIL streams copy\n"), 1;
+        o.streams = fnv(1469598103934665603ull, st.data(), st.size() * 2);
+        o.tokens = fnv(1469598103934665603ull, tok.data(), tok.size() * 4);
+        if (head) {
+            std::vector<float> lg(static_cast<size_t>(nano::kVocab));
+            if (cudaMemcpy(lg.data(), F.logits(), lg.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return std::printf("FAIL logits copy\n"), 1;
+            o.logits = fnv(1469598103934665603ull, lg.data(), lg.size() * 4);
+        }
+        if (mtp > 0) {   // the head's drafts after the last step and its logits (over the hot ids: their rows gathered at create)
+            std::vector<int32_t> d(static_cast<size_t>(mtp), -1);
+            const int slot = 0;
+            if (auto r = F.draft(std::span<const int>(&slot, 1), std::span<const int32_t>(&tok[static_cast<size_t>(K - 1)], 1), mtp, d); !r)
+                return std::printf("FAIL draft: %s\n", r.error().message.c_str()), 1;
+            const size_t cols = F.mtp_hot() > 0 ? static_cast<size_t>(F.mtp_hot()) : static_cast<size_t>(nano::kVocab);
+            std::vector<float> dl(cols);
+            if (cudaMemcpy(dl.data(), F.logits(), dl.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return std::printf("FAIL logits copy\n"), 1;
+            o.drafts = fnv(fnv(1469598103934665603ull, d.data(), d.size() * 4), dl.data(), dl.size() * 4);
+        }
+        if (mtp > 0) {
+            nano::GenOptions go;
+            go.n = gen;
+            go.sp.temperature = 0.0f;
+            go.stop = false;
+            go.mtp = mtp;
+            nano::GenStats gs;
+            auto g = nano::generate(F, 0, ids, go, &gs);
+            if (!g) return std::printf("FAIL generate: %s\n", g.error().message.c_str()), 1;
+            o.mtp_tokens = fnv(1469598103934665603ull, g->data(), g->size() * 4);
+            o.drafted = gs.drafted, o.accepted = gs.accepted;
+        }
+        std::printf("engine %d (loaded in %.1f s, mtp hot ids %d): %d decode steps after %d prompt tokens: streams %016llx, logits %016llx, "
+                    "tokens %016llx",
+                    e, (*wr)->stats.total_s, F.mtp_hot(), K, N - K, static_cast<unsigned long long>(o.streams),
+                    static_cast<unsigned long long>(o.logits), static_cast<unsigned long long>(o.tokens));
+        if (mtp > 0)
+            std::printf("; drafts and their logits %016llx; mtp %d continuation of %d: tokens %016llx, %d of %d drafts kept",
+                        static_cast<unsigned long long>(o.drafts), mtp, gen, static_cast<unsigned long long>(o.mtp_tokens),
+                        o.accepted, o.drafted);
+        const bool same = out.empty() || (o.streams == out[0].streams && o.logits == out[0].logits && o.tokens == out[0].tokens && o.drafts == out[0].drafts &&
+                                          o.mtp_tokens == out[0].mtp_tokens && o.drafted == out[0].drafted && o.accepted == out[0].accepted);
+        std::printf("%s\n", out.empty() ? "" : same ? " - the same as engine 0" : " - DIFFERS from engine 0");
+        ok = ok && same;
+        out.push_back(o);
+    }
+    std::printf("%d engines in one process: %s\n%s\n", engines, ok ? "the same bits" : "DIFFER", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 std::string read_file(const std::string& path) {
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return {};
@@ -65,6 +172,33 @@ std::string read_file(const std::string& path) {
     for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) s.append(buf, n);
     std::fclose(f);
     return s;
+}
+
+// One logits row as log-probabilities' pieces: its largest value, log of the softmax denominator, top-1 and the margin of
+// top-1 over the second id.
+struct RowLp {
+    double lz = 0;   // log sum exp
+    int top = -1;
+    double margin = 0;
+};
+RowLp row_lp(const float* l, size_t V) {
+    double m = -1e30, m2 = -1e30;
+    int top = 0;
+    for (size_t v = 0; v < V; ++v)
+        if (l[v] > m) m2 = m, m = l[v], top = static_cast<int>(v);
+        else if (l[v] > m2) m2 = l[v];
+    double z = 0;
+    for (size_t v = 0; v < V; ++v) z += std::exp(l[v] - m);
+    return {std::log(z) + m, top, m - m2};
+}
+// KL(p || q) of two logits rows.
+double row_kl(const float* lp, const RowLp& p, const float* lq, const RowLp& q, size_t V) {
+    double kl = 0;
+    for (size_t v = 0; v < V; ++v) {
+        const double a = lp[v] - p.lz, b = lq[v] - q.lz;
+        kl += std::exp(a) * (a - b);
+    }
+    return kl;
 }
 
 int run(int argc, char** argv) {
@@ -84,6 +218,11 @@ int run(int argc, char** argv) {
     int prompt_a8 = 0, a8_fused = 1, moe4 = 0, speed = 0, t4x2 = 0, moe_sparse = 0;
     std::vector<int> forms;   // --speed-forms
     int drift_form = -1;      // --drift-form
+    int engines = 0;          // --engines
+    int kv8 = 0;              // --kv8
+    std::string dump_logits, ref_logits;   // --dump-logits, --ref-logits
+    std::string text_files;                // --text
+    double margin_min = 1.0, kl_bound = 0.02;   // --margin, --kl (the prompt forms' check, see below)
     for (int i = 1; i + 1 < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--models") models = argv[++i];
@@ -108,6 +247,13 @@ int run(int argc, char** argv) {
         else if (a == "--prompt-t4x2") t4x2 = std::atoi(argv[++i]);
         else if (a == "--moe-sparse") moe_sparse = std::atoi(argv[++i]);
         else if (a == "--drift-form") drift_form = std::atoi(argv[++i]);
+        else if (a == "--engines") engines = std::atoi(argv[++i]);
+        else if (a == "--kv8") kv8 = std::atoi(argv[++i]);
+        else if (a == "--dump-logits") dump_logits = argv[++i];
+        else if (a == "--text") text_files = argv[++i];
+        else if (a == "--ref-logits") ref_logits = argv[++i];
+        else if (a == "--margin") margin_min = std::atof(argv[++i]);
+        else if (a == "--kl") kl_bound = std::atof(argv[++i]);
         else if (a == "--speed-forms")
             for (const char* q = argv[++i]; *q;) {
                 forms.push_back(std::atoi(q));
@@ -119,12 +265,29 @@ int run(int argc, char** argv) {
     if (K < 1 || K >= N) return std::printf("FAIL --k %d with --n %d\n", K, N), 1;
     if (trunk4 < 0) return std::printf("FAIL --trunk4: groups are gdp, dsa, dense, shared, latent, mtp (or 1 / all)\n"), 1;
     if (trunk4_skip < 0) return std::printf("FAIL --trunk4-skip: block numbers 0..39 and ranges joined by commas\n"), 1;
-    const std::string itext = read_file(golden + FP4_SEP "ids.json");
-    json::Document idj;
-    if (itext.empty() || !idj.parse(itext)) return std::printf("FAIL cannot read %s\\ids.json\n", golden.c_str()), 1;
     std::vector<int32_t> base;
-    for (const json::Value& v : idj.root()["ids"].items()) base.push_back(static_cast<int32_t>(v.as_int64()));
-    if (base.empty()) return std::printf("FAIL no ids\n"), 1;
+    if (!text_files.empty()) {   // --text: real text, BOS + the files' tokens (repeated only if shorter than N)
+        text::Tokenizer tok;
+        std::string terr, all;
+        if (!tok.load(models, &terr)) return std::printf("FAIL tokenizer: %s\n", terr.c_str()), 1;
+        for (size_t a = 0; a < text_files.size();) {
+            size_t b = text_files.find(';', a);
+            if (b == std::string::npos) b = text_files.size();
+            const std::string path = text_files.substr(a, b - a), t = read_file(path);
+            if (t.empty()) return std::printf("FAIL cannot read %s\n", path.c_str()), 1;
+            for (char c : t)
+                if (c != '\r') all += c;
+            a = b + 1;
+        }
+        base.push_back(tok.special_id("<s>"));
+        tok.encode(all, base);
+    } else {
+        const std::string itext = read_file(golden + FP4_SEP "ids.json");
+        json::Document idj;
+        if (itext.empty() || !idj.parse(itext)) return std::printf("FAIL cannot read %s\\ids.json\n", golden.c_str()), 1;
+        for (const json::Value& v : idj.root()["ids"].items()) base.push_back(static_cast<int32_t>(v.as_int64()));
+    }
+    if (base.empty() || base[0] < 0) return std::printf("FAIL no ids\n"), 1;
     std::vector<int32_t> ids(static_cast<size_t>(N));
     for (int i = 0; i < N; ++i) ids[static_cast<size_t>(i)] = base[static_cast<size_t>(i) % base.size()];
 
@@ -139,7 +302,8 @@ int run(int argc, char** argv) {
     if (!plan) return std::printf("FAIL %s\n", plan.error().message.c_str()), 1;
     nano::ForwardOptions fo;
     fo.max_chunk = chunk;
-    fo.max_logit_rows = a8 ? K : 1;   // prompt_a8: A's top-1 at each of the last K positions
+    const bool want_lg = a8 || !dump_logits.empty() || !ref_logits.empty();   // the last K positions' logits of A and B
+    fo.max_logit_rows = want_lg ? K : 1;
     fo.prompt_a8 = prompt_a8;
     fo.prompt_moe4 = moe4 != 0;
     fo.prompt_t4x2 = t4x2 != 0 && trunk4 != 0;
@@ -149,6 +313,8 @@ int run(int argc, char** argv) {
     fo.snapshots = 1;
     fo.moe_host = moe_host != 0;
     fo.moe_sparse = moe_sparse != 0;
+    fo.kv8 = kv8 != 0;
+    if (engines > 0) return engines_check(models, po, fo, ids, N, K, mtp, gen, engines);
     auto arena = gpu::Arena::create(plan->device_bytes() + nano::Forward::device_bytes(fo));
     if (!arena) return std::printf("FAIL %s\n", arena.error().message.c_str()), 1;
     auto stream = gpu::Stream::create();
@@ -171,9 +337,10 @@ int run(int argc, char** argv) {
                     drift_form);
     }
     std::printf("blocks 0..%d loaded in %.1f s; GPU arena %.2f GiB; context %d, caches %zu bytes per token; prompt %d tokens "
-                "(%zu golden ids repeated), chunk %d; prompt experts %s%s; trunk8 %d, prompt_a8 %d%s%s\n",
+                "(%zu %s ids%s), chunk %d; prompt experts %s%s; trunk8 %d, prompt_a8 %d%s%s\n",
                 W.end_block() - 1, W.stats.total_s, (*arena)->device_used() / 1073741824.0, fo.max_context,
-                nano::Forward::cache_bytes_per_token(fo), N, base.size(), chunk,
+                nano::Forward::cache_bytes_per_token(fo), N, base.size(), text_files.empty() ? "golden" : "text",
+                static_cast<int>(base.size()) < N ? " repeated" : "", chunk,
                 moe_host ? "host-sorted" : moe_fused ? "grouped, one kernel" : "grouped, two launches",
                 moe4 ? " on two-term FP4 rows (prompt_moe4)" : "", trunk8, prompt_a8,
                 prompt_a8 > 0 ? prompt_a8 == 2 ? " (scale per 32 values)" : " (scale per row)" : "",
@@ -196,12 +363,20 @@ int run(int argc, char** argv) {
     if (auto r = F.reset(); !r) return std::printf("FAIL reset: %s\n", r.error().message.c_str()), 1;
     // prompt_a8 with the head: the top-1 token of each of the last K positions, A's from its prompt rows, B's per step
     const bool top1 = a8 && W.has_head();
+    const bool lgs = want_lg && W.has_head();
+    if ((!dump_logits.empty() || !ref_logits.empty()) && !W.has_head()) return std::printf("FAIL --dump-logits / --ref-logits need the head (--blocks 40 or --mtp)\n"), 1;
     std::vector<int32_t> a_top(static_cast<size_t>(K), -1), b_top(static_cast<size_t>(K), -1);
+    const size_t V = static_cast<size_t>(nano::kVocab);
+    std::vector<float> a_lg, b_lg;   // top1: the logits of the last K positions, A's prompt rows and B's decode steps
+    if (lgs) a_lg.resize(static_cast<size_t>(K) * V), b_lg.resize(static_cast<size_t>(K) * V);
     auto t0 = clk::now();
-    if (auto r = F.run(ids, a8 ? K : 1); !r) return std::printf("FAIL prompt: %s\n", r.error().message.c_str()), 1;
+    if (auto r = F.run(ids, lgs ? K : 1); !r) return std::printf("FAIL prompt: %s\n", r.error().message.c_str()), 1;
     const double a_ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
-    if (top1)
+    if (lgs) {
         if (auto r = F.argmax(a_top); !r) return std::printf("FAIL argmax: %s\n", r.error().message.c_str()), 1;
+        if (F.logit_rows() != K || cudaMemcpy(a_lg.data(), F.logits(), a_lg.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+            return std::printf("FAIL A's logits (%d rows kept)\n", F.logit_rows()), 1;
+    }
     // B: N - K in chunks, then K decode steps
     form = 1;
     if (auto r = F.reset(); !r) return std::printf("FAIL reset: %s\n", r.error().message.c_str()), 1;
@@ -210,9 +385,12 @@ int run(int argc, char** argv) {
     for (int i = N - K; i < N; ++i) {
         if (auto r = F.run(std::span<const int32_t>(&ids[static_cast<size_t>(i)], 1), 1); !r)
             return std::printf("FAIL decode step at %d: %s\n", i, r.error().message.c_str()), 1;
-        if (top1)
+        if (lgs) {
             if (auto r = F.argmax(std::span<int32_t>(&b_top[static_cast<size_t>(i - (N - K))], 1)); !r)
                 return std::printf("FAIL argmax: %s\n", r.error().message.c_str()), 1;
+            if (cudaMemcpy(b_lg.data() + static_cast<size_t>(i - (N - K)) * V, F.logits(), V * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+                return std::printf("FAIL B's logits\n"), 1;
+        }
     }
     uint64_t digest = 1469598103934665603ull;   // of A's streams at the last K positions: to compare runs bit for bit
     for (const auto& [sub, va] : cap[0])
@@ -236,14 +414,21 @@ int run(int argc, char** argv) {
             continue;
         }
         if (a8) {   // int8 prompt rows (A) against decode rows (B): how far apart, not whether equal
-            double num = 0, den = 0;
-            for (size_t i = 0; i < va.size(); ++i) {
-                const double a = bf(va[i]), b = bf(it->second[i]);
-                num += (a - b) * (a - b), den += b * b;
+            double num = 0, den = 0, worst = 0;
+            int worst_p = 0;
+            for (int p = 0; p < K; ++p) {
+                double pn = 0, pd = 0;
+                for (size_t i = static_cast<size_t>(p) * RS; i < static_cast<size_t>(p + 1) * RS; ++i) {
+                    const double a = bf(va[i]), b = bf(it->second[i]);
+                    pn += (a - b) * (a - b), pd += b * b;
+                }
+                num += pn, den += pd;
+                const double pr = pd > 0 ? std::sqrt(pn / pd) : std::sqrt(pn);
+                if (pr > worst) worst = pr, worst_p = N - K + p;
             }
             last_rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
-            std::printf("  sublayer %2d %c: streams relative L2 %.2e over the last %d positions\n", sub, W.config.pattern[static_cast<size_t>(sub)],
-                        last_rel, K);
+            std::printf("  sublayer %2d %c: streams relative L2 %.2e over the last %d positions (worst position %d: %.2e)\n", sub,
+                        W.config.pattern[static_cast<size_t>(sub)], last_rel, K, worst_p, worst);
             last_sub = std::max(last_sub, sub);
             continue;
         }
@@ -260,17 +445,82 @@ int run(int argc, char** argv) {
     if (!a8) {
         std::printf("prompt path vs decode steps (probes): %s\n", ok ? "same bits" : "DIFFER");
     } else if (top1) {
-        int agree = 0;
-        for (int p = 0; p < K; ++p) agree += a_top[static_cast<size_t>(p)] == b_top[static_cast<size_t>(p)];
-        std::printf("int8 prompt path vs decode steps: last sublayer's streams %.2e apart; top-1 the same at %d of %d positions%s\n", last_rel,
-                    agree, K, agree == K ? "" : " (DIFFER)");
-        for (int p = 0; p < K; ++p)
-            if (a_top[static_cast<size_t>(p)] != b_top[static_cast<size_t>(p)])
-                std::printf("  position %d: prompt %d, decode %d\n", N - K + p, a_top[static_cast<size_t>(p)], b_top[static_cast<size_t>(p)]);
-        ok = ok && agree == K;
+        // The prompt forms quantize activations the decode form keeps in BF16, so a position's logits move a little and a
+        // near-tie can flip. On a prompt that does not repeat (--text, or an ids.json of N ids and more) the check: every
+        // position where the decode form's top-1 leads its second id by at least --margin (default 1.0 logit) keeps its
+        // top-1, and the mean KL(decode || prompt) stays below --kl (default 0.02). The default prompt, the golden ids
+        // repeated, has bistable positions (the model torn between repeating and answering), where even the BF16 trunk and
+        // the K8 decode form disagree at p 0.8 and a top-1 margin of 3 flips: there only a gross-error bound, top-1 the same
+        // at 80 % of the positions and a mean KL below 0.5 (README "Prompt forms against decode steps").
+        const bool repeated = static_cast<int>(base.size()) < N;
+        int agree = 0, firm = 0, firm_agree = 0;
+        double kl_sum = 0, kl_max = 0;
+        for (int p = 0; p < K; ++p) {
+            const float* la = a_lg.data() + static_cast<size_t>(p) * V;
+            const float* lb = b_lg.data() + static_cast<size_t>(p) * V;
+            const RowLp ra = row_lp(la, V), rb = row_lp(lb, V);
+            const int at = a_top[static_cast<size_t>(p)], bt = b_top[static_cast<size_t>(p)];
+            double dmax = 0, d2 = 0;
+            for (size_t v = 0; v < V; ++v) {
+                const double d = static_cast<double>(la[v]) - lb[v];
+                dmax = std::max(dmax, std::fabs(d)), d2 += d * d;
+            }
+            const double kl = row_kl(lb, rb, la, ra, V);
+            kl_sum += kl, kl_max = std::max(kl_max, kl);
+            agree += at == bt;
+            if (rb.margin >= margin_min) ++firm, firm_agree += at == bt;
+            std::printf("  position %d: decode top-1 %d (p %.3f, margin %.3f), prompt top-1 %d (p %.3f)%s; KL(decode || prompt) %.5f, "
+                        "logits rms diff %.3f, largest %.3f\n",
+                        N - K + p, bt, std::exp(lb[bt] - rb.lz), rb.margin, at, std::exp(la[at] - ra.lz),
+                        at == bt ? "" : rb.margin >= margin_min ? " FLIPPED past the margin" : " flipped (near-tie)", kl,
+                        std::sqrt(d2 / static_cast<double>(V)), dmax);
+        }
+        const double kl_mean = kl_sum / K;
+        const bool lg_ok = repeated ? agree * 5 >= K * 4 && kl_mean < 0.5 : firm_agree == firm && kl_mean < kl_bound;
+        std::printf("prompt forms vs decode steps: last sublayer's streams %.2e apart; top-1 the same at %d of %d positions, at %d of the %d "
+                    "with a decode margin >= %.2f; mean KL(decode || prompt) %.5f, largest %.5f\n",
+                    last_rel, agree, K, firm_agree, firm, margin_min, kl_mean, kl_max);
+        if (repeated)
+            std::printf("  repeated prompt (bistable positions): gross-error bound, top-1 the same at >= 80 %% of the positions and mean KL < 0.5: %s\n",
+                        lg_ok ? "within" : "BEYOND");
+        else
+            std::printf("  prompt without repeats: top-1 the same wherever the decode margin >= %.2f, mean KL < %.3f: %s\n", margin_min, kl_bound,
+                        lg_ok ? "within" : "BEYOND");
+        ok = ok && lg_ok;
     } else {
         std::printf("int8 prompt path vs decode steps: last sublayer's streams %.2e apart (bound 1e-1; no head here)\n", last_rel);
         ok = ok && last_rel < 0.1;
+    }
+
+    // --dump-logits F: B's logits of the last K positions (f32 [K][vocab]) to F, as a reference for another run of the
+    // same prompt (e.g. the BF16 trunk: no --trunk8). --ref-logits F: A's and B's logits against those of F.
+    if (lgs && !dump_logits.empty()) {
+        std::FILE* f = std::fopen(dump_logits.c_str(), "wb");
+        if (!f || std::fwrite(b_lg.data(), 4, b_lg.size(), f) != b_lg.size()) return std::printf("FAIL cannot write %s\n", dump_logits.c_str()), 1;
+        std::fclose(f);
+        std::printf("decode steps' logits of positions %d..%d written to %s\n", N - K, N - 1, dump_logits.c_str());
+    }
+    if (lgs && !ref_logits.empty()) {
+        std::vector<float> rl(static_cast<size_t>(K) * V);
+        std::FILE* f = std::fopen(ref_logits.c_str(), "rb");
+        if (!f || std::fread(rl.data(), 4, rl.size(), f) != rl.size()) return std::printf("FAIL cannot read %zu logits from %s\n", rl.size(), ref_logits.c_str()), 1;
+        std::fclose(f);
+        double ka = 0, kb = 0;
+        int ta = 0, tb = 0;
+        for (int p = 0; p < K; ++p) {
+            const float* lr = rl.data() + static_cast<size_t>(p) * V;
+            const float* la = a_lg.data() + static_cast<size_t>(p) * V;
+            const float* lb = b_lg.data() + static_cast<size_t>(p) * V;
+            const RowLp rr = row_lp(lr, V), ra = row_lp(la, V), rb = row_lp(lb, V);
+            const double kla = row_kl(lr, rr, la, ra, V), klb = row_kl(lr, rr, lb, rb, V);
+            ka += kla, kb += klb, ta += ra.top == rr.top, tb += rb.top == rr.top;
+            std::printf("  position %d: reference top-1 %d (p %.3f, margin %.3f); prompt %d (p of it %.3f), KL(ref || prompt) %.5f; decode %d "
+                        "(p of it %.3f), KL(ref || decode) %.5f\n",
+                        N - K + p, rr.top, std::exp(lr[rr.top] - rr.lz), rr.margin, ra.top, std::exp(la[ra.top] - ra.lz), kla, rb.top,
+                        std::exp(lb[rb.top] - rb.lz), klb);
+        }
+        std::printf("against the reference %s: prompt rows mean KL %.5f, top-1 %d of %d; decode steps mean KL %.5f, top-1 %d of %d\n",
+                    ref_logits.c_str(), ka / K, ta, K, kb / K, tb, K);
     }
 
     // C: as B through the decode graph, no probes; the last position's streams against B's
@@ -336,7 +586,10 @@ int run(int argc, char** argv) {
         for (int r = 0; r < speed; ++r) forms.insert(forms.end(), {0, on, on, 0});
     if (!forms.empty()) {
         std::map<int, std::vector<double>> t;
+        const int pf_keep = kern::place::prefetch();
         for (const int f : forms) {
+            kern::place::set_prefetch((f & 32) ? 0 : pf_keep);
+            kern::prod8g_tma_select((f & 64) ? 0 : -1);
             F.t4x2 = (f & 1) != 0;
             F.moe4 = (f & 2) != 0;
             F.w2a4 = (f & 4) != 0;
@@ -349,6 +602,8 @@ int run(int argc, char** argv) {
             t[f].push_back(std::chrono::duration<double, std::milli>(clk::now() - t1).count());
         }
         F.t4x2 = F.moe4 = F.w2a4 = F.w1wide = F.qfuse = true;
+        kern::place::set_prefetch(pf_keep);
+        kern::prod8g_tma_select(-1);
         std::map<int, double> mean;
         for (const auto& [f, v] : t) {
             double sum = 0;
@@ -356,10 +611,10 @@ int run(int argc, char** argv) {
             mean[f] = sum / static_cast<double>(v.size());
             std::string all;
             for (double x : v) all += std::format(" {:.0f}", (N - K) / x * 1000.0);
-            std::printf("E: form %d (%s, %s experts%s%s), %zu reads of %d tokens: mean %.0f ms (%.0f tok/s); tok/s%s\n", f,
+            std::printf("E: form %d (%s, %s experts%s%s%s%s), %zu reads of %d tokens: mean %.0f ms (%.0f tok/s); tok/s%s\n", f,
                         f & 1 ? "NVFP4 linears on A4 rows" : "NVFP4 linears on f16 rows", f & 2 ? "A4" : "A16",
                         (f & 2) && fo.moe_sparse ? (f & 4) ? (f & 8) ? ", h A4, w1 128 x 32" : ", h A4" : ", h f16" : "",
-                        f & 16 ? ", quantization passes" : "", v.size(), N - K, mean[f],
+                        f & 16 ? ", quantization passes" : "", f & 32 ? ", no L2 prefetch" : "", f & 64 ? ", no TMA tiles" : "", v.size(), N - K, mean[f],
                         (N - K) / mean[f] * 1000.0, all.c_str());
         }
         for (const auto& [f, m] : mean)

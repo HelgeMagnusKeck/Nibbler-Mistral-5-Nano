@@ -54,6 +54,9 @@ struct EngineOptions {
     bool kv8 = false;                    // attention K|V caches in the trained FP8 form (forward.h; option, default off)
     bool moe_sparse = false;             // routed experts' w2 over the hidden units in use (forward.h; option, default off)
     bool prompt_t4x2 = false;            // with trunk4: prompt chunks' NVFP4 block linears on two-term FP4 rows (forward.h; option, default off)
+    int k8_tma = -1;                     // prompt_a8 2's group products on the TMA-fed tiles (kern/prod k8tma.cu, lever 49): 1 on,
+                                         // 0 off (shape 4, the same bits, reads 2-3 % slower); -1: NIBBLER_K8_TMA decides (on unless
+                                         // "0"). Process-wide (kern::prod8g_tma_select), set before the load and any graph capture
     int mtp = 0;                         // MTP draft tokens per round (0..3; option, default off)
     int mtp_hot = 0;                     // with mtp: drafts over this many hot ids (forward.h; 0 = the whole head)
     int copy = 0;                        // copy drafts per round and slot at most (0 off, 2..32; option, default off):
@@ -88,6 +91,9 @@ struct EngineOptions {
 };
 
 Result<std::unique_ptr<Engine>> open_engine(const EngineOptions& options);
+// Whether prompt_a8 2's group products take the TMA-fed tiles in this process (EngineOptions::k8_tma, else
+// NIBBLER_K8_TMA; false also where the driver has no tensor-map encoder): for the server's start line.
+bool k8_tma_enabled();
 // From the server's settings: model_dir, max_context, prompt_chunk, slots, snap_stride; the other settings are the
 // Qwen engine's and do not apply.
 Result<std::unique_ptr<Engine>> open_engine(const Settings& settings);

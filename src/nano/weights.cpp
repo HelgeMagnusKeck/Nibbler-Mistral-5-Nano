@@ -894,8 +894,12 @@ Result<std::unique_ptr<Weights>> load(Plan&& plan, gpu::Arena& arena, cudaStream
             cf.resize(codes.size()), sf.resize(scales.size());
             kern::prod_nvfp4_layout(codes.data(), scales.data(), q.M, q.K, cf.data(), sf.data());
             uint8_t* base = static_cast<uint8_t*>(p.regions[p.r_q4].ptr) + q.offset;
-            FP4_CUDA(cudaMemcpy(base, cf.data(), cf.size(), cudaMemcpyHostToDevice));
-            FP4_CUDA(cudaMemcpy(base + cf.size(), sf.data(), sf.size(), cudaMemcpyHostToDevice));
+            // On the load's stream, then waited for (cf and sf are refilled for the next matrix): a plain cudaMemcpy
+            // runs on the legacy stream, which the engine's non-blocking streams do not wait for, and from pageable
+            // memory it may return before its DMA has landed (src/nano README "Start-up writes behind the engine's back")
+            FP4_CUDA(cudaMemcpyAsync(base, cf.data(), cf.size(), cudaMemcpyHostToDevice, stream));
+            FP4_CUDA(cudaMemcpyAsync(base + cf.size(), sf.data(), sf.size(), cudaMemcpyHostToDevice, stream));
+            FP4_CUDA(cudaStreamSynchronize(stream));
             q4_scale2[static_cast<size_t>(q.index)] = s2;
             st.t4_file_bytes += codes.size() + scales.size();
             ++st.t4_file_mats;

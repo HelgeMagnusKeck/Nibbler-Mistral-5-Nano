@@ -63,7 +63,7 @@ cudaError_t go(const ProdMatrix& m, const void* x, int ldx, float* y, int ldy, i
                cudaStream_t st, bool pdl, const ProdLaunch& L) {
     Dense<FMT, XT> p{static_cast<const uint8_t*>(m.w), static_cast<const uint8_t*>(m.s), m.scale2, m.M, m.K,
                      static_cast<const XT*>(x), ldx, y, ldy, n_live, ncap};
-    p.pf = place::prefetch();
+    p.pf = place::prefetch_for(ncap);
     const int warps = m.chains * L.groups, items = (m.M + 15) / 16;
     int grid = (items + L.groups - 1) / L.groups;
     if (L.ctas > 0 && grid > L.ctas) grid = L.ctas;
@@ -707,6 +707,10 @@ int& sparse_ref() {
 }
 int& prefetch_ref() {
     static int v = env_int("NIBBLER_PREFETCH", 32768);
+    return v;
+}
+int& prefetch_rows_ref() {
+    static int v = env_int("NIBBLER_PREFETCH_ROWS", 7);
     return v;
 }
 }  // namespace fp4::kern::place

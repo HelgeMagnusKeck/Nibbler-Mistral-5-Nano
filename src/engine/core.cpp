@@ -1127,6 +1127,11 @@ Result<void> Core::Impl::init() {
         std::fprintf(stderr, "NIBBLER_DUMP_QSA: index queries of every 64th position, layers 0, 4, 8, dump to %s\n", e);
     }
 
+    // What the start queued on the legacy stream (layout's cudaMemset of the gate words, counters and workspaces,
+    // hess_init's): the engine's streams are non-blocking and do not wait for it (Qwen fix bfeafa0, Nibbler's
+    // src/engine README "Weights written behind the engine's back")
+    FP4_CUDA(cudaDeviceSynchronize());
+
     // the chunks' PLE gather branch (README "PLE gather beside layer 0"): a stream and two events the captures fork
     // and join through; the graphs hold only the edges
     ple_ctas = chunk_graphs ? ple_branch_ctas() : 0;
@@ -2418,8 +2423,13 @@ Result<bool> Core::Impl::w4_side(const kern::ProdMatrix& m, const std::vector<W4
     std::vector<uint8_t> cf(codes.size()), sf(scales.size());
     kern::prod_nvfp4_layout(codes.data(), scales.data(), M, K, cf.data(), sf.data());
     uint8_t* dst = static_cast<uint8_t*>(const_cast<void*>(m.w));
-    FP4_CUDA(cudaMemcpy(dst, cf.data(), cf.size(), cudaMemcpyHostToDevice));
-    FP4_CUDA(cudaMemcpy(dst + cf.size(), sf.data(), sf.size(), cudaMemcpyHostToDevice));
+    // On the engine's stream, then waited for: a plain cudaMemcpy runs on the legacy stream, which the engine's
+    // non-blocking streams do not wait for, and from pageable memory it may return before its DMA has landed. It was
+    // seen (2026-12-21, Qwen fix bfeafa0) to land only after a second engine of one process had read whole prompts
+    // with BF16 bytes still in the scales of the last matrix converted here.
+    FP4_CUDA(cudaMemcpyAsync(dst, cf.data(), cf.size(), cudaMemcpyHostToDevice, stream.get()));
+    FP4_CUDA(cudaMemcpyAsync(dst + cf.size(), sf.data(), sf.size(), cudaMemcpyHostToDevice, stream.get()));
+    FP4_TRY(stream.sync());
     *out = kern::ProdMatrix{kern::WFmt::nvfp4, M, K, kern::prod_chains(kern::WFmt::nvfp4, M, K), dst, dst + cf.size(), s2};
     return true;
 }
@@ -2564,7 +2574,8 @@ Result<void> Core::Impl::convert_stage2() {
         auto* w0 = static_cast<uint16_t*>(const_cast<void*>(gdn[layer].fused ? gdn[layer].in.w : gdn[layer].a.w)) + off;
         FP4_CUDA(cudaMemcpy(&u1, w0, 2, cudaMemcpyDeviceToHost));
         u1 ^= 1;
-        FP4_CUDA(cudaMemcpy(w0, &u1, 2, cudaMemcpyHostToDevice));
+        FP4_CUDA(cudaMemcpyAsync(w0, &u1, 2, cudaMemcpyHostToDevice, cs));   // on the engine's stream (w4_side)
+        FP4_TRY(stream.sync());
         stage2g = 0, w4 = false;
         null_weight = true;
     }
@@ -2604,8 +2615,8 @@ Result<void> Core::Impl::convert_stage2() {
                     }
                 }
             }
-            FP4_CUDA(cudaMemcpy(p, buf.data(), buf.size() * 2, cudaMemcpyHostToDevice));
-            return {};
+            FP4_CUDA(cudaMemcpyAsync(p, buf.data(), buf.size() * 2, cudaMemcpyHostToDevice, cs));   // the engine's stream (w4_side)
+            return stream.sync();
         };
         for (const GdnLayer& g : gdn) {
             if (has("gdn.ab")) {

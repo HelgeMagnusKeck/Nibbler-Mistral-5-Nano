@@ -40,12 +40,13 @@ size_t a256(size_t v) { return (v + 255) & ~size_t{255}; }
 
 // ------------------------------------------------------------------------------------------------ grouping
 
-// One CTA, thread e = expert: counts, the slot ranges (experts ascending), each expert's column tiles, the slots.
+// One CTA, thread e = expert: counts, the slot ranges (experts ascending), each expert's column tiles, the slots and
+// each slot's expert.
 // The order of the pairs inside an expert's range depends on the atomics; it changes no value (columns are
 // independent, y is stored by pair).
 __global__ void __launch_bounds__(kExperts) group_kernel(const int32_t* __restrict__ ids, int npairs, ExpertTile* __restrict__ qt,
                                                          int* __restrict__ nq, int* __restrict__ qdone, int32_t* __restrict__ spair,
-                                                         ExpertTile* __restrict__ qt2, int* __restrict__ nq2) {
+                                                         ExpertTile* __restrict__ qt2, int* __restrict__ nq2, int32_t* __restrict__ sexp) {
     pdl_begin();
     __shared__ int cnt[kExperts], sc[kExperts], st[kExperts], st2[kExperts];
     const int e = threadIdx.x;
@@ -68,7 +69,10 @@ __global__ void __launch_bounds__(kExperts) group_kernel(const int32_t* __restri
     if (e == kExperts - 1) *nq = st[e], *nq2 = st2[e];
     cnt[e] = base;   // the scatter cursor (only thread e read cnt[e] since the counting barrier)
     __syncthreads();
-    for (int p = e; p < npairs; p += kExperts) spair[atomicAdd(&cnt[ids[p]], 1)] = p;
+    for (int p = e; p < npairs; p += kExperts) {
+        const int x = ids[p], slot = atomicAdd(&cnt[x], 1);
+        spair[slot] = p, sexp[slot] = x;
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ products
@@ -540,7 +544,7 @@ static_assert(A4Cfg::BM == kBM && A4Cfg::BN == kGroupCols && (kGroupCols * 16) %
 size_t moe_group_bytes(int max_pairs) {
     const size_t T = static_cast<size_t>(max_tiles(max_pairs)), T2 = static_cast<size_t>(max_tiles2(max_pairs));
     return a256(T * sizeof(ExpertTile)) + a256(4) + a256(T * 4) + a256(static_cast<size_t>(max_pairs) * 4) + a256(T2 * sizeof(ExpertTile)) +
-           a256(4);
+           a256(4) + a256(static_cast<size_t>(max_pairs) * 4);
 }
 
 MoeGroup moe_group(void* base, int max_pairs) {
@@ -558,12 +562,14 @@ MoeGroup moe_group(void* base, int max_pairs) {
     g.qt2 = reinterpret_cast<ExpertTile*>(p);
     p += a256(T2 * sizeof(ExpertTile));
     g.nq2 = reinterpret_cast<int*>(p);
+    p += a256(4);
+    g.sexp = reinterpret_cast<int32_t*>(p);
     return g;
 }
 
 cudaError_t moe_group_build(const int32_t* ids, int npairs, const MoeGroup& g, cudaStream_t s) {
     if (npairs <= 0) return cudaSuccess;
-    go(group_kernel, 1, kExperts, 0, s, ids, npairs, g.qt, g.nq, g.qdone, g.spair, g.qt2, g.nq2);
+    go(group_kernel, 1, kExperts, 0, s, ids, npairs, g.qt, g.nq, g.qdone, g.spair, g.qt2, g.nq2, g.sexp);
     return cudaGetLastError();
 }
 

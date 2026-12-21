@@ -192,6 +192,9 @@ void usage() {
         "  --prompt-a8 [N]        Nano engine, with --trunk8: prompt chunks run the 8-bit block linears on 8-bit rows\n"
         "                         (int8 x int8 tensor cores: faster reading, prompt numbers change slightly; decode steps\n"
         "                         stay as they are): 1 (alone) a scale per row, 2 a scale per 32 values (closer, slower)\n"
+        "  --no-k8-tma            Nano engine, with --prompt-a8 2: its 8-bit products on the tiles before the TMA-fed ones\n"
+        "                         (the same numbers, reads 2-3 %% slower; NIBBLER_K8_TMA=0 does the same; --k8-tma on, the\n"
+        "                         default)\n"
         "  --prompt-moe4          Nano engine: prompt chunks run the routed experts on 4-bit rows (two FP4 terms per value,\n"
         "                         FP4 tensor cores: faster reading, prompt numbers change slightly; decode steps stay)\n"
         "  --prompt-t4x2          Nano engine, with --trunk4 (nothing without it): prompt chunks run the NVFP4 block\n"
@@ -258,6 +261,7 @@ int main(int argc, char** argv) {
     bool prompt_t4x2 = false;             // the Nano engine's two-term FP4 prompt rows of its NVFP4 trunk (option, default off)
     bool kv8 = false;                     // the Nano engine's FP8 K|V caches (option, default off)
     bool moe_sparse = false;              // the Nano engine's sparse expert w2 (option, default off)
+    int k8_tma = -1;                      // --k8-tma / --no-k8-tma: prompt_a8 2's TMA tiles (-1: NIBBLER_K8_TMA, else on)
     int mtp = 0, mtp_hot = 0;             // the Nano engine's MTP drafts (option, default off)
     int copy = 0;                         // the Nano engine's copy drafts per round (option, default off)
     int head_screen = 0;                  // the Nano engine's head screen: ids rescored per row (option, default off)
@@ -292,6 +296,8 @@ int main(int argc, char** argv) {
         else if (a == "--kv8") kv8 = true;
         else if (a == "--no-kv8") kv8 = false;   // the Qwen server's form (its default is on); Nano's default stays off
         else if (a == "--moe-sparse") moe_sparse = true;
+        else if (a == "--k8-tma") k8_tma = 1;
+        else if (a == "--no-k8-tma") k8_tma = 0;
         else if (a == "--mtp" && has) mtp = std::atoi(next().c_str());
         else if (a == "--mtp-hot" && has) mtp_hot = std::atoi(next().c_str());
         else if (a == "--copy" && has) copy = std::atoi(next().c_str());
@@ -383,6 +389,7 @@ int main(int argc, char** argv) {
     }
     const double t_tok = since(t_main);
     std::unique_ptr<fp4::Engine> engine;
+    bool k8_tma_off = false;   // the start line: the TMA tiles off in effect (--no-k8-tma or NIBBLER_K8_TMA=0)
     if (fake) {
         cfg.model_path = model_dir + " (fake engine)";
         engine = std::make_unique<fp4::server::FakeEngine>(tok, fo);
@@ -416,6 +423,7 @@ int main(int argc, char** argv) {
         es.prompt_t4x2 = prompt_t4x2;
         es.kv8 = kv8;
         es.moe_sparse = moe_sparse;
+        es.k8_tma = k8_tma;
         es.mtp = mtp;
         es.mtp_hot = mtp_hot;
         es.copy = copy;
@@ -429,6 +437,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         engine = std::move(*e);
+        k8_tma_off = !fp4::nano::k8_tma_enabled();
         cfg.model_path = model_dir;
         cfg.held_memory = [] { return fp4::gpu::held(); };
 #endif
@@ -446,6 +455,7 @@ int main(int argc, char** argv) {
     (void)prompt_t4x2;
     (void)kv8;
     (void)moe_sparse;
+    (void)k8_tma;
     (void)mtp;
     (void)mtp_hot;
     (void)copy;
@@ -465,9 +475,9 @@ int main(int argc, char** argv) {
                     cfg.model_id.c_str(), cfg.address.c_str(), server.port(), fo.slots, fo.n_ctx, fo.decode_tok_s,
                     fo.prompt_tok_s);
     else
-        std::printf("nibbler: Mistral 5 Nano engine, %s on http://%s:%u, context %d, %d slot(s)%s%s%s%s%s%s%s%s%s\n", cfg.model_id.c_str(),
+        std::printf("nibbler: Mistral 5 Nano engine, %s on http://%s:%u, context %d, %d slot(s)%s%s%s%s%s%s%s%s%s%s\n", cfg.model_id.c_str(),
                     cfg.address.c_str(), server.port(), engine->status().n_ctx, engine->status().total_slots,
-                    trunk8 ? ", trunk8" : "", trunk8 && prompt_a8 > 0 ? ", prompt_a8" : "", prompt_moe4 ? ", prompt_moe4" : "", head8 ? ", head8" : "",
+                    trunk8 ? ", trunk8" : "", trunk8 && prompt_a8 > 0 ? ", prompt_a8" : "", k8_tma_off ? ", no k8 tma" : "", prompt_moe4 ? ", prompt_moe4" : "", head8 ? ", head8" : "",
                     head8 && head_screen > 0 ? ", head screen" : "", trunk4.empty() ? "" : ", trunk4 ", trunk4.c_str(),
                     !trunk4.empty() && prompt_t4x2 ? ", prompt_t4x2" : "", kv8 ? ", kv8" : "");
     std::fflush(stdout);

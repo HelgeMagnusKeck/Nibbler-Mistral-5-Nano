@@ -885,6 +885,9 @@ private:
         auto dev = gpu::start();
         if (!dev) return ready.set_value(dev.error().message);
         (void)gpu::pin_launch_thread();
+        // k8_tma (lever 49): the kernel's choice is process-wide and read at each launch or capture, so it is set
+        // before the load and Forward::create capture anything; -1 leaves it to NIBBLER_K8_TMA
+        if (o_.k8_tma >= 0) kern::prod8g_tma_select(o_.k8_tma);
         const int nb = 40;
         PlanOptions po;
         po.end_block = std::clamp(o_.end_block, 1, nb);
@@ -999,7 +1002,10 @@ private:
         if (o_.trunk4 && o_.trunk4_skip) t4 += " (blocks " + blocks_text(o_.trunk4_skip) + " left out)";
         if (o_.trunk4 && !o_.trunk4_file.empty())
             t4 += std::format(" ({} of {} NVFP4 matrices calibrated, from {})", (*w)->stats.t4_file_mats, (*w)->plan().n_q4, o_.trunk4_file);
-        const char* a8 = fo.prompt_a8 == 1 ? ", prompt_a8 (scale per row)" : fo.prompt_a8 == 2 ? ", prompt_a8 (scale per 32 values)" : "";
+        const char* a8 = fo.prompt_a8 == 1 ? ", prompt_a8 (scale per row)"
+                         : fo.prompt_a8 == 2 ? (kern::prod8g_tma_enabled() ? ", prompt_a8 (scale per 32 values)"
+                                                                           : ", prompt_a8 (scale per 32 values, k8 tma off)")
+                                             : "";
         if (o_.prompt_a8 > 0 && !o_.trunk8) std::printf("nano engine: prompt_a8 needs trunk8 (it runs K8 block linears): off\n");
         if (o_.prompt_t4x2 && !o_.trunk4) std::printf("nano engine: prompt_t4x2 needs trunk4 (it runs NVFP4 block linears): off\n");
         const std::string h8 = !o_.head8 ? std::string() : fo.head_screen ? std::format(", head8 (screened, {} ids per row)", fo.head_screen) : ", head8";
@@ -1318,6 +1324,8 @@ Result<std::unique_ptr<Engine>> open_engine(const EngineOptions& options) {
     FP4_TRY(e->start());
     return std::unique_ptr<Engine>(std::move(e));
 }
+
+bool k8_tma_enabled() { return kern::prod8g_tma_enabled(); }
 
 Result<std::unique_ptr<Engine>> open_engine(const Settings& s) {
     EngineOptions o;

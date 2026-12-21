@@ -7,9 +7,9 @@
 // Run: pwsh -File tools\gpu.ps1 -TimeoutSec 240 build\rows\bin\nano_rows.exe [--models dir] [--trunk4-file f]
 //      [--shapes 1x1,1x2,1x4,1x8,1x16,1x32,8x1,8x2,8x4] [--reps 7] [--parts 1] [--moe-sparse 0] [--sparsity 0] [--ablate 1,2,..]
 //      [--trunk4 gdp,dsa,dense,shared,mtp] [--mtp-hot 32768] [--bytes 0] [--rounds 0] [--prompts file] [--mk-ab 0]
-//      [--place-ab P,S[/P,S..]] [--ctalog <prefix>] [--l2probe 0]
-// --place-ab: steps alternating between the L2 prefetch / sparse w2 spread as started and P bytes / S (kern/prod
-// place.cuh). --ctalog: one step per shape with the CTA log on (a build with FP4_CTALOG for CUDA), records to
+//      [--place-ab P,S[,R[,F]][/P,S[,R[,F]]..]] [--dump-w2 <prefix>] [--ctalog <prefix>] [--l2probe 0]
+// --place-ab: steps alternating between the L2 prefetch / sparse w2 spread / prefetch row cap / sparse w2 kernel form as
+// started and P bytes / S / R rows / form F (kern/prod place.cuh, moe_sparse.h; R or F left out or -1: as started). --ctalog: one step per shape with the CTA log on (a build with FP4_CTALOG for CUDA), records to
 // <prefix>_<shape>.bin for tools/nano_ctalog.py (README "CTA placement under PDL").
 // --bytes 1: the bytes a one-row decode step reads, part by part, from the loaded formats (start-nano.ps1 -Best's
 // trunk4 groups by default). --rounds N: N greedy MTP rounds of slot 0 (draft, verify step of 2 rows, accept) per
@@ -34,6 +34,7 @@
 #include "src/kern/prod/place.cuh"
 #include "src/nano/dims.h"
 #include "src/nano/forward.h"
+#include "src/nano/moe_sparse.h"
 #include "src/nano/weights.h"
 #include "src/text/tokenizer.h"
 
@@ -128,10 +129,11 @@ int run(int argc, char** argv) {
     bool bytes = false;
     std::string prompts_file;
     bool mkab = false;   // A B B A of the persistent MoE block (Forward::mk off / on / on / off), wall medians per phase
-    // --place-ab P,S[/P,S..]: per pair, steps alternating between kern::place as started and L2 prefetch P bytes per
-    // warp, sparse w2 spread over S x 48 CTAs (place.cuh)
-    std::vector<std::array<int, 2>> placeabs;
+    // --place-ab P,S[,R][/P,S[,R]..]: per pair, steps alternating between kern::place as started and L2 prefetch P bytes
+    // per warp in products of at most R rows (-1: as started), sparse w2 spread over S x 48 CTAs (place.cuh)
+    std::vector<std::array<int, 4>> placeabs;
     bool l2probe = false;   // --l2probe 1: does the driver allow persisting L2 lines (cudaLimitPersistingL2CacheSize)?
+    std::string w2file;    // --dump-w2 <prefix>: one step's routed experts per shape for nano_w2_sparse --replay
     std::string ctafile;   // --ctalog <prefix>: one step per shape with the CTA log on, records to <prefix>_<shape>.bin
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string a = argv[i], v = argv[i + 1];
@@ -157,11 +159,12 @@ int run(int argc, char** argv) {
         else if (a == "--prompts") prompts_file = v;
         else if (a == "--mk-ab") mkab = std::atoi(v.c_str()) != 0;
         else if (a == "--ctalog") ctafile = v;
+        else if (a == "--dump-w2") w2file = v;
         else if (a == "--l2probe") l2probe = std::atoi(v.c_str()) != 0;
         else if (a == "--place-ab")
             for (size_t p = 0; p < v.size();) {
-                std::array<int, 2> t{0, 0};
-                std::sscanf(v.c_str() + p, "%d,%d", &t[0], &t[1]);
+                std::array<int, 4> t{0, 0, -1, -1};
+                std::sscanf(v.c_str() + p, "%d,%d,%d,%d", &t[0], &t[1], &t[2], &t[3]);
                 placeabs.push_back(t);
                 const size_t q = v.find('/', p);
                 p = q == std::string::npos ? v.size() : q + 1;
@@ -418,6 +421,37 @@ int run(int argc, char** argv) {
             std::printf("       experts per step: w1 %.1f MB, sparse w2 %.1f MB (units in use and their scale blocks): %.3f ms at 270 GB/s\n",
                         w1b / 1e6, w2b / 3 / 1e6, (w1b + w2b / 3) / 270e6);
         }
+        if (!w2file.empty()) {
+            // one step through the probes: per MoE layer the pairs' experts in slot order (the grouping sorts them
+            // ascending) and h by slot, as int32 npairs, int32 ids[npairs], uint16 h[npairs][4096]
+            const std::string fn = w2file + "_" + std::to_string(ns) + "x" + std::to_string(w) + ".bin";
+            FILE* f = std::fopen(fn.c_str(), "wb");
+            if (!f) return std::printf("FAIL cannot write %s\n", fn.c_str()), 1;
+            std::vector<int32_t> srt;
+            std::vector<uint16_t> h;
+            F.probe.router = [&](int moe, int, int n, const int32_t* rid, const float*) {
+                if (moe < 0) return;
+                srt.assign(rid, rid + static_cast<size_t>(n) * nano::kExpertsPerToken);
+                std::sort(srt.begin(), srt.end());
+            };
+            F.probe.expert_h = [&](int moe, int np, const uint16_t* dh) {
+                if (moe < 0) return;
+                h.resize(static_cast<size_t>(np) * nano::kExpertHidden);
+                cudaMemcpy(h.data(), dh, h.size() * 2, cudaMemcpyDeviceToHost);
+                const int32_t n32 = np;
+                std::fwrite(&n32, 4, 1, f);
+                std::fwrite(srt.data(), 4, srt.size(), f);
+                std::fwrite(h.data(), 2, h.size(), f);
+            };
+            for (int i = 0; i < ns; ++i)
+                for (int j = 0; j < w; ++j) wid[static_cast<size_t>(i * w + j)] = cont[static_cast<size_t>(i)][static_cast<size_t>(5 + j)];
+            if (auto r = F.step(sl, wid, w); !r) return std::printf("FAIL dump step: %s\n", r.error().message.c_str()), 1;
+            for (int i = 0; i < ns; ++i)
+                if (auto r = F.accept(i, 1); !r) return std::printf("FAIL accept: %s\n", r.error().message.c_str()), 1;
+            F.probe = {};
+            std::fclose(f);
+            std::printf("       w2 dump -> %s\n", fn.c_str());
+        }
         if (!ctafile.empty()) {
             // one step through the cached graph with the CTA log on (ctalog.h; FP4_CTALOG builds only)
             constexpr unsigned kCap = 1u << 21;
@@ -460,10 +494,14 @@ int run(int argc, char** argv) {
         for (const auto& placeab : placeabs) {
             // A and B alternate step by step (the drift of a GPU session hits both alike): each has its own graphs
             // (Forward::graph_tag), captured once with its settings
-            const int keep[2] = {kern::place::prefetch(), kern::place::sparse()};
+            const int keep[4] = {kern::place::prefetch(), kern::place::sparse(), kern::place::prefetch_rows(), nano::k::experts_w2_form()};
+            const int rows_b = placeab[2] < 0 ? keep[2] : placeab[2];
+            const int form_b = placeab[3] < 0 ? keep[3] : placeab[3];
             auto apply = [&](bool on) {
                 kern::place::set_prefetch(on ? placeab[0] : keep[0]);
                 kern::place::set_sparse(on ? placeab[1] : keep[1]);
+                kern::place::set_prefetch_rows(on ? rows_b : keep[2]);
+                nano::k::experts_w2_set_form(on ? form_b : keep[3]);
                 F.graph_tag = on ? 1u : 0u;
             };
             F.drop_graphs();
@@ -489,8 +527,8 @@ int run(int argc, char** argv) {
             apply(false);
             F.graph_tag = 0;
             F.drop_graphs();
-            std::printf("       place (prefetch %d, sparse %d / %d, %d), %zu steps each, alternating: A %.3f, B %.3f ms (%+.2f %%); pairs B - A median %+.3f ms\n",
-                        keep[0], keep[1], placeab[0], placeab[1], v0.size(), median(v0),
+            std::printf("       place (prefetch %d up to %d rows, sparse %d, w2 form %d / %d up to %d, %d, %d), %zu steps each, alternating: A %.3f, B %.3f ms (%+.2f %%); pairs B - A median %+.3f ms\n",
+                        keep[0], keep[2], keep[1], keep[3], placeab[0], rows_b, placeab[1], form_b, v0.size(), median(v0),
                         median(v1), 100.0 * (median(v1) - median(v0)) / median(v0), median(dif));
             std::fflush(stdout);
         }

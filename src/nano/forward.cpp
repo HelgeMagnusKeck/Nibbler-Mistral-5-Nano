@@ -344,7 +344,10 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
     {
         void* dsc = nullptr;
         FP4_DEV_RAW(dsc, z.dsc, "forward: attention work memory");
-        FP4_TRY(cu(cudaMemset(dsc, 0, z.dsc), "attention work memory"));   // hist and counters start at zero (dsa.h)
+        // hist and counters start at zero (dsa.h). Every start-up write is on s, the stream that reads it: a plain
+        // cudaMemset / cudaMemcpy runs on the legacy stream, which s (non-blocking) does not wait for (README
+        // "Start-up writes behind the engine's back")
+        FP4_TRY(cu(cudaMemsetAsync(dsc, 0, z.dsc, s), "attention work memory"));
         f->sc_ = dsa::carve(dsc, z.piece, o.max_context);
         f->dsa_piece_ = z.piece;
     }
@@ -354,7 +357,7 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
     f->snap_pos_.assign(S * static_cast<size_t>(o.snapshots), -1);
     FP4_DEV(drids_, int32_t*, z.tab, "forward: decode tables");
     FP4_DEV(mksync_, unsigned*, 4 * k::kMkCounters, "forward: persistent MoE block counters");
-    FP4_TRY(cu(cudaMemset(f->mksync_, 0, 4 * k::kMkCounters), "persistent MoE block counters"));
+    FP4_TRY(cu(cudaMemsetAsync(f->mksync_, 0, 4 * k::kMkCounters, s), "persistent MoE block counters"));
     if (o.mtp > 0) {
         FP4_DEV(mh_, uint16_t*, z.mh, "forward: MTP rows");
         // the trunk's reads xs_ and xf_ are free while the head runs (after a chunk or a step, before the next)
@@ -387,7 +390,8 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
         void *hw = nullptr, *hid = nullptr;
         FP4_DEV_RAW(hw, z.hot, "forward: MTP hot head rows (draft-only copy)");
         FP4_DEV_RAW(hid, z.hot_ids, "forward: MTP hot ids");
-        FP4_TRY(cu(cudaMemcpy(hid, f->hot_ids_.data(), z.hot_ids, cudaMemcpyHostToDevice), "hot ids"));
+        // on s: the gather below reads them on s right away (hot_ids_ lives as long as the Forward)
+        FP4_TRY(cu(cudaMemcpyAsync(hid, f->hot_ids_.data(), z.hot_ids, cudaMemcpyHostToDevice, s), "hot ids"));
         const Linear& head = w.head;
         auto* rows = static_cast<const int32_t*>(hid);
         if (head.is8()) {
@@ -409,7 +413,8 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
     {
         std::vector<int32_t> seq(std::max<size_t>(32, D) * kExpertsPerToken);
         for (size_t i = 0; i < seq.size(); ++i) seq[i] = static_cast<int32_t>(i);
-        FP4_TRY(cu(cudaMemcpy(f->dseq_, seq.data(), seq.size() * 4, cudaMemcpyHostToDevice), "decode tables"));
+        FP4_TRY(cu(cudaMemcpyAsync(f->dseq_, seq.data(), seq.size() * 4, cudaMemcpyHostToDevice, s), "decode tables"));
+        FP4_TRY(cu(cudaStreamSynchronize(s), "decode tables"));   // before seq goes
     }
     const size_t C = static_cast<size_t>(f->rows_);
     const size_t mapped = 4 * (C + C * kExpertsPerToken * 3 + 4 + static_cast<size_t>(f->o_.max_logit_rows) + 4 * D + 5 * S + 6 * C) + 4096;
@@ -486,6 +491,9 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
         f->mk_ok_ = ok;
         if (const char* v = std::getenv("NIBBLER_NANO_MK"); v && *v) f->mk = *v == '1';
     }
+    // Whatever the start still has queued on the legacy stream (moe_mk_grid's NIBBLER_NANO_MK_SPIN symbol copy, and
+    // any write added later) lands before the first pass or graph capture: the engine's streams do not wait for it
+    FP4_TRY(cu(cudaDeviceSynchronize(), "start"));
     return f;
 }
 

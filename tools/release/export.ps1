@@ -43,7 +43,8 @@ $Paths[$Home_] = '%USERPROFILE%'
 $words = New-Object System.Collections.Generic.List[string]
 $words.Add([regex]::Escape($User))
 $email = (& git -C $Repo config user.email 2>$null) -as [string]
-if ($email) {
+# A GitHub noreply address is public by design (it names the public account): it is no private word.
+if ($email -and $email.Trim() -notlike '*@users.noreply.github.com') {
     $words.Add([regex]::Escape($email.Trim()))
     $domain = ($email.Trim() -split '@')[-1] -replace '\.[^.]+$', ''   # the domain without its top level
     if ($domain.Length -ge 4) { $words.Add([regex]::Escape($domain)) }

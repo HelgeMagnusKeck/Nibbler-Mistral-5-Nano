@@ -34,6 +34,7 @@ struct MoeGroup {
     int32_t* spair;   // [max_pairs] slot -> pair (row 10 + rank), grouped by expert
     ExpertTile* qt2;  // [max wide tiles] the same pairs in tiles of kGroupCols2 columns
     int* nq2;         // [1] wide tiles in use
+    int32_t* sexp;    // [max_pairs] slot -> expert (moe_sparse's decode w2: an item per slot and chain)
 };
 size_t moe_group_bytes(int max_pairs);
 MoeGroup moe_group(void* base, int max_pairs);

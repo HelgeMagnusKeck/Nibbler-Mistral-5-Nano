@@ -28,9 +28,15 @@ cudaError_t experts_w2_to_units(uint8_t* codes, uint8_t* scales, int n, uint8_t*
 // the units in 32-blocks b = c mod 8 form chain c (ascending unit, f32 fma; zero values skipped: they add nothing),
 // the 8 chains meet in the tree ((0+1)+(2+3))+((4+5)+(6+7)), times scale2 (a power of two: before or after the tree,
 // the same bits). A pair's value depends on its own h alone.
-// max_tiles: the grouping's column tiles at most (the device reads how many there are).
-// Decode: parts[pair][8][768] = scale2 x chain c (a CTA per column tile and chain), then experts_w2_parts_sum.
-cudaError_t experts_w2_sparse_parts(const ExpertSet& e, const MoeGroup& g, int max_tiles, const uint16_t* h, float* parts, cudaStream_t s);
+// npairs: the step's pairs (all of the grouping's slots).
+// Decode: parts[pair][8][768] = scale2 x chain c (form 1: a CTA item per slot and chain), then experts_w2_parts_sum.
+cudaError_t experts_w2_sparse_parts(const ExpertSet& e, const MoeGroup& g, int npairs, const uint16_t* h, float* parts, cudaStream_t s);
+// The decode kernel's form (the same bits): 0 = the first kernel (an item per 32-pair column tile and chain, 4 pairs at a
+// time, walking the mask bits, f32 weights), 1 = an item per slot and chain, a unit list, f16 weights and FHFMA (the
+// default; NIBBLER_NANO_W2DEC=0, read once, for the first).
+// set_form(-1) goes back to the start's choice. For A B runs: a graph keeps the launches it captured.
+void experts_w2_set_form(int f);
+int experts_w2_form();
 // y[pair][768] (f32) = the tree of the parts, for pairs [0, npairs).
 cudaError_t experts_w2_parts_sum(const float* parts, float* y, int npairs, cudaStream_t s);
 // The placement queries of both decode kernels (kern/prod place.cuh, NIBBLER_PLACE_SPARSE), outside any graph capture.

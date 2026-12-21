@@ -512,6 +512,30 @@ the row kernel calls per step (same bits); prompt chunks (more rows) keep a warp
   (rows past it untouched) equals the row form's codes and scales; all checks pass.
 - nsys, `batch_probe same 1 tokens=256`: quantization 0.70 -> 0.19 ms per round (2-4 us per call); `same 4`: 0.95 ->
   0.38 ms. The products after it start the same way (PDL), so the saving goes straight off the round.
+
+### W8A8 groups on TMA tiles (2026-12-21, Qwen lever 23, ported to src/nano as lever 49)
+
+`k8tma.cu`, shape 6 of `prod8g_rows`, the default for ungated 2-chain matrices from 1,024 rows; `NIBBLER_K8_TMA=0`
+goes back to shape 4 (`prod8g_tma_select` for tests). The arithmetic is D2's above in the same order, so every value
+keeps its bits. Taken over unchanged from the Qwen server (master 2610fa0), where it was measured first (Nibbler
+`lab/k8tma`, not in this fork).
+
+- One persistent CTA of 8 warps per SM, 128 x 128 jobs in raster groups. Thread 0 issues every copy by TMA: the
+  weights through a 3-D map over the fragment-order tiles (128-byte swizzle, so the A fragments come by `ldmatrix.x4`
+  without bank conflicts), the rows through a 2-D map with 64-byte swizzle, the group scales through a 2-D f32 map;
+  full / empty mbarriers per stage, a slot refilled as soon as all 8 warps have left it.
+- The K-plan's two chains run side by side: warps 0-3 sum chain 0, warps 4-7 chain 1 of the same job, each a 64 x 64
+  tile; a stage holds step s of both chains (32 KiB, 2 stages). At the job's end each warp pair swaps half of its sums
+  through 16 KiB of shared memory, and each warp adds c0 + c1, scales and stores its half.
+- Rows: `n_live` is read on the device (jobs = tiles x ceil(n / 128)), PDL as the other tiles. Gated calls, 4- and
+  8-chain matrices and fewer than 1,024 rows keep shapes 4 / 1. Needs K % 256 == 0 and 16-byte aligned operands
+  (`prod8g_tma_ok`): Mistral 5 Nano's widths 768, 1,536, 3,072, 4,096 and 12,288 all qualify.
+- Qwen (kernel alone): in_proj 12352 x 2048 at 1,024 / 2,048 / 8,192 rows -5.5 / -7.2 / -7.5 %, out_proj 2048 x 4096
+  -6 to -8 %; reads +1.0 %. Mistral 5 Nano (src/nano README "W8A8 group tiles on TMA"): every prompt_a8 2 product
+  is a 2-chain matrix, reads +2.6 to +3.0 % with the App's settings.
+
+Tests: `k8_tests a8gcheck` (6 tile shapes + the loop, slice, n_live and gated cases == host on the five Qwen
+matrices; 10 CHECK lines) PASS in this tree.
 ## W4: the dense K8 groups as NVFP4 (2026-12-09, branch pr-w4, stage-2 modifier `dense_w4`)
 
 A speed test first (quality later, with calibrated values). `NIBBLER_STAGE2=...,dense_w4` (bit 4096; not in

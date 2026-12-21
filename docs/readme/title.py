@@ -11,7 +11,7 @@ import sys
 
 NAME = "Nibbler"
 WHAT = "NVFP4 LLM inference engine"
-RUNS = "for NVIDIA Blackwell \u00b7 RTX Spark and DGX Spark"
+RUNS = "for NVIDIA Blackwell \u00b7 RTX Spark and DGX Spark \u00b7 mistralai/NemoChonk-Nano-95B-A7B-Preview"   # the checkpoint it runs
 
 FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif"  # GitHub's
 SIZE_NAME, SIZE_WHAT, SIZE_RUNS = 32, 22, 17   # GitHub's h1 is 32 px; the rest sits below it
@@ -22,7 +22,7 @@ GAP_MARK, GAP_WHAT = 14, 11                    # mark to text, name to descripti
 ROOM = 1.10                                    # wider faces than Segoe UI (San Francisco, Noto) still fit
 
 # Segoe UI widths at the sizes above (PIL's getlength): semibold for the name, regular for the rest.
-WIDTH = {NAME: 108.0, WHAT: 279.0, RUNS: 366.0}
+WIDTH = {NAME: 108.0, WHAT: 279.0, RUNS: 733.0}
 
 
 def load_mark():

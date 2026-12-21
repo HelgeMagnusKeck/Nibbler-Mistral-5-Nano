@@ -130,10 +130,20 @@ cudaError_t prod8g_quantize_gated(const uint16_t* x16, int ldx, int K, int8_t* q
 cudaError_t prod8g(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
                    const int* n_live, cudaStream_t stream, bool pdl = true, int row0 = 0, Prod8Launch launch = {});
 // Tiles: shape 0 = prod8g_default_shape, 1-5 as prod8a8_rows (128-row shapes 3-5 only for K-plans of <= 4 chains,
-// else shape 1).
+// else shape 1), 6 = the TMA tiles below (matrices of 2 chains; others take the default).
 int prod8g_default_shape(const K8Matrix& m, int ncap);
 cudaError_t prod8g_rows(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
                         const int* n_live, cudaStream_t stream, bool pdl = true, Prod8RowsLaunch launch = {},
                         const RowGate* gate = nullptr);
+// The same product for matrices of 2 chains on TMA-fed tiles (k8tma.cu, lever 23: one thread feeds the stages by
+// TMA, ldmatrix weight fragments, 64 x 64 warp tiles, the two chains on two warp groups): the bits of the tiles
+// above. prod8g_rows takes it by default from 1,024 rows without a gate (prod8g_default_shape -> 6) unless
+// NIBBLER_K8_TMA=0. Needs q, xs and the codes 16-byte aligned (prod8g_tma_ok); y rows col < n are written.
+bool prod8g_tma_enabled();
+// Tests and lab: 1 / 0 force the TMA tiles on / off for calls made or captured after it, -1 the environment again.
+void prod8g_tma_select(int on);
+bool prod8g_tma_ok(const K8Matrix& m, int ncap, const int8_t* q, int ldq, const float* xs);
+cudaError_t prod8g_tma_rows(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
+                            const int* n_live, cudaStream_t stream, bool pdl = true);
 
 }  // namespace fp4::kern

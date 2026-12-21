@@ -658,7 +658,7 @@ void a8g(Mat& m, const std::vector<int>& ns, bool check_only) {
                 ref[static_cast<size_t>(n) * m.M + r] = part[0] * m.hs[r];
             }
         int bad_shapes = 0;
-        for (int shape = 1; shape <= 5; ++shape) {
+        for (int shape = 1; shape <= 6; ++shape) {
             CK(cudaMemset(y, 0xff, static_cast<size_t>(nmax) * m.M * 4));
             CK(prod8g_rows(k, q, m.K, xs, y, m.M, N, nullptr, nullptr, false, Prod8RowsLaunch{64, shape}));
             CK(cudaDeviceSynchronize());
@@ -730,7 +730,7 @@ void a8g(Mat& m, const std::vector<int>& ns, bool check_only) {
             CK(cudaMemset(y, 0xff, static_cast<size_t>(nmax) * m.M * 4));
             CK(prod8g_rows(k, q2, m.K, xs2, y, m.M, N, nl, nullptr, true, Prod8RowsLaunch{128, 0}));
             cmp(live, "slices, n_live");
-            for (int shape : {1, 3, 4}) {
+            for (int shape : {1, 3, 4, 6}) {
                 CK(cudaMemset(y, 0xff, static_cast<size_t>(nmax) * m.M * 4));
                 CK(prod8g_rows(k, q2, m.K, xs2, y, m.M, N, nl, nullptr, true, Prod8RowsLaunch{64, shape}));
                 cmp(live, "tiles, n_live");
@@ -742,7 +742,7 @@ void a8g(Mat& m, const std::vector<int>& ns, bool check_only) {
                 CK(cudaMalloc(&words, 64 * 4));
                 CK(cudaMemset(words, 0, 64 * 4));
                 const RowGate gin{words, 32, words + 32}, gout{words + 40, 16, words + 56};
-                for (int shape : {1, 3})
+                for (int shape : {1, 3, 6})
                     for (int lv : {N, live})
                         for (int rep = 0; rep < 3; ++rep) {
                             const bool pdl = rep < 2;
@@ -784,7 +784,7 @@ void a8g(Mat& m, const std::vector<int>& ns, bool check_only) {
                 const double e = ref[static_cast<size_t>(n) * m.M + r] - d;
                 e2 += e * e, r2 += d * d;
             }
-        std::printf("CHECK %-48s W8A8 groups: quantization %zu differ, 5 tile shapes + %d loop/slice/gated cases == "
+        std::printf("CHECK %-48s W8A8 groups: quantization %zu differ, 6 tile shapes + %d loop/slice/gated cases == "
                     "host: %s; rel. rms error vs BF16 %.2f %%\n", m.name.c_str(), bad_q, cases,
                     bad_q || bad_shapes ? "FAIL" : "ok", 100 * std::sqrt(e2 / r2));
         if (bad_q || bad_shapes) ++g_fail;
@@ -811,7 +811,7 @@ void a8g(Mat& m, const std::vector<int>& ns, bool check_only) {
                              CK(prod8g_rows(k, q, m.K, xs, y, m.M, N, nullptr, s, true));
                          }});
             v.push_back({"quant", [&](cudaStream_t s) { CK(prod8g_quantize(XFmt::x16, x, m.K, m.K, q, m.K, xs, N, nullptr, s, true)); }});
-            for (int shape = 1; shape <= 5; ++shape)
+            for (int shape = 1; shape <= 6; ++shape)
                 v.push_back({"grp s" + std::to_string(shape),
                              [&, shape](cudaStream_t s) { CK(prod8g_rows(k, q, m.K, xs, y, m.M, N, nullptr, s, true, Prod8RowsLaunch{64, shape})); }});
             constexpr int R = 5;

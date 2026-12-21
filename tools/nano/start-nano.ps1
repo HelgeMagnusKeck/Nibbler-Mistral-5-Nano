@@ -20,6 +20,8 @@
 #                                      (tools/w4cal/nano_w4cal.py) for the matrices the file holds
 #   start-nano.ps1 -Trunk8 -PromptA8   prompt chunks on 8-bit rows (int8 tensor cores: faster reading; --prompt-a8);
 #                                      -PromptA8Form 2: a scale per 32 values instead of per row (closer, slower)
+#   start-nano.ps1 -NoK8Tma            with -PromptA8Form 2: its products on the tiles before the TMA-fed ones (the same
+#                                      numbers, reads 2-3 % slower; --no-k8-tma)
 #   start-nano.ps1 -PromptMoe4         prompt chunks' routed experts on two-term FP4 rows (FP4 tensor cores: faster
 #                                      reading; --prompt-moe4)
 #   start-nano.ps1 -Kv8                 the attention caches' K|V in the trained FP8 form (528 instead of 1,024 bytes
@@ -56,6 +58,7 @@ param(
     [string]$Trunk4File = '',   # with -Trunk4: the calibrated side file (empty: rounded at load)
     [switch]$PromptA8,          # with -Trunk8: prompt chunks' 8-bit linears on 8-bit rows (option, default off)
     [int]$PromptA8Form = 1,     # with -PromptA8: 1 a scale per row, 2 a scale per 32 values
+    [switch]$NoK8Tma,           # with -PromptA8Form 2: the TMA-fed tiles off (default on; same bits)
     [switch]$HeadScreen,        # with -Head8: decode rows through the head screen (option, default off)
     [int]$HeadScreenIds = 0,    # with -HeadScreen: ids rescored per row at most (0: the server's default, 16,384)
     [switch]$PromptMoe4,        # prompt chunks' routed experts on two-term FP4 rows (option, default off)
@@ -166,6 +169,7 @@ if ($Snapshots -gt 0) { $serverArgs += " --snapshots $Snapshots" }
 if ($PromptChunk -gt 0) { $serverArgs += " --prompt-chunk $PromptChunk" }
 if ($PromptBudget -gt 0) { $serverArgs += " --prompt-budget $PromptBudget" }
 if ($PromptA8) { $serverArgs += " --prompt-a8 $PromptA8Form" }
+if ($NoK8Tma) { $serverArgs += " --no-k8-tma" }
 if ($PromptMoe4) { $serverArgs += " --prompt-moe4" }
 if ($PromptT4x2) { $serverArgs += " --prompt-t4x2" }
 if ($Kv8) { $serverArgs += " --kv8" }
@@ -189,6 +193,7 @@ if ($Trunk8 -or $Head8) { Write-Host "  8-bit: $(if ($Trunk8) { 'trunk8 ' })$(if
 if ($HeadScreen -and -not $Head8) { Write-Host '  -HeadScreen needs -Head8: off' -ForegroundColor Yellow }
 if ($Trunk4) { Write-Host "  NVFP4: trunk4 $(if ($Trunk4Groups) { $Trunk4Groups } else { 'all' })$(if ($Trunk4Skip) { ", blocks $Trunk4Skip left out" })$(if ($Trunk4File) { ", calibrated values from $Trunk4File" })" }
 if ($PromptA8) { Write-Host "  prompt_a8: 8-bit prompt rows ($(if ($PromptA8Form -eq 2) { 'a scale per 32 values' } else { 'a scale per row' }))$(if (-not $Trunk8) { ' - needs -Trunk8, off without it' })" }
+if ($NoK8Tma) { Write-Host "  no k8 tma: prompt_a8 2's products on the tiles before the TMA-fed ones" }
 if ($PromptMoe4) { Write-Host "  prompt_moe4: the prompt's routed experts on two-term FP4 rows" }
 if ($PromptT4x2) { Write-Host "  prompt_t4x2: the prompt's NVFP4 block linears on two-term FP4 rows$(if (-not $Trunk4) { ' - needs -Trunk4, off without it' })" }
 if ($Kv8) { Write-Host "  kv8: FP8 K|V caches" }

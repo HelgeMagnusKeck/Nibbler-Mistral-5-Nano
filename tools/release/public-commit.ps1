@@ -14,7 +14,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$Message,
     [string]$Commit = 'master',
-    [string]$Remote = 'https://github.com/HelgeMagnusKeck/Nibbler.git',
+    [string]$Remote = 'https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano.git',
     [string]$Work = '',          # a new folder for the export and the clone; empty: one under %TEMP%
     [string]$ModelDir = '',      # the checkpoint folder (its tokenizer rebuilds tests\text\golden.bin); empty: export.ps1's
     [string]$Python = '',        # Python with the regex module; empty: export.ps1's

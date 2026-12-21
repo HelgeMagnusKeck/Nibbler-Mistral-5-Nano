@@ -56,7 +56,7 @@ template <int NT, int G, class XT>
 cudaError_t go(const K8Matrix& m, const void* x, int ldx, float* y, int ldy, int ncap, const int* n_live, cudaStream_t st,
                bool pdl, int row0, const Prod8Launch& L) {
     Dense8<XT> p{m.w, m.scale, m.M, m.K, static_cast<const XT*>(x), ldx, y, ldy, n_live, ncap, row0};
-    p.pf = place::prefetch();
+    p.pf = place::prefetch_for(ncap);
     const int warps = m.chains * L.groups, items = m.M / 16;
     const int grid = (items + L.groups - 1) / L.groups;
     return prodcore::with_rb(m.chains, L.groups, L.sm == 1, [&](auto rb) {
@@ -807,7 +807,11 @@ cudaError_t prod8a8_rows(const K8Matrix& m, const int8_t* q, int ldq, const floa
 }
 
 // W8A8 groups. Default tiles (k8_tests a8g, README "W8A8 groups"): see prod8g_default_shape.
-int prod8g_default_shape(const K8Matrix& m, int ncap) { return m.M >= 512 && m.chains <= 4 && ncap >= 1024 ? 4 : 1; }
+// 6 (k8tma.cu; the Qwen server's lab/k8tma: 7-16 % faster than shape 4 on in_proj and out_proj at 4,096-16,384 rows) for 2 chains.
+int prod8g_default_shape(const K8Matrix& m, int ncap) {
+    if (m.M >= 512 && m.chains == 2 && ncap >= 1024 && prod8g_tma_enabled()) return 6;
+    return m.M >= 512 && m.chains <= 4 && ncap >= 1024 ? 4 : 1;
+}
 
 cudaError_t prod8g(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
                    const int* n_live, cudaStream_t stream, bool pdl, int row0, Prod8Launch L) {
@@ -832,7 +836,7 @@ cudaError_t prod8g(const K8Matrix& m, const int8_t* q, int ldq, const float* xs,
 cudaError_t prod8g_rows(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,
                         const int* n_live, cudaStream_t stream, bool pdl, Prod8RowsLaunch L, const RowGate* gate) {
     if (!valid(m) || !q || !xs || !y || ncap < 1 || ldq < m.K || ldq % 16 || ldy < m.M) return cudaErrorInvalidValue;
-    if (L.shape < 0 || L.shape > 5) return cudaErrorInvalidValue;
+    if (L.shape < 0 || L.shape > 6) return cudaErrorInvalidValue;
     if (gate && (ncap <= std::max(L.loop_rows, prodcore::kMaxRows) || !gate->done || !gate->exits || gate->nwords < 1))
         return cudaErrorInvalidValue;   // the gate needs the tiles
     if (ncap <= prodcore::kMaxRows) return prod8g(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl);
@@ -844,7 +848,12 @@ cudaError_t prod8g_rows(const K8Matrix& m, const int8_t* q, int ldq, const float
         }
         return cudaSuccess;
     }
-    const int shape = L.shape ? L.shape : prod8g_default_shape(m, ncap);
+    int shape = L.shape ? L.shape : prod8g_default_shape(m, ncap);
+    if (shape == 6) {   // TMA tiles: no gate (its rows wait for a writer), 2 chains, aligned operands
+        if (!gate && prod8g_tma_ok(m, ncap, q, ldq, xs))
+            return prod8g_tma_rows(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl);
+        shape = m.M >= 512 && m.chains <= 4 && ncap >= 1024 ? 4 : 1;
+    }
     switch (m.chains) {
     case 1: return tiles8g_s<1>(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl, shape, gate);
     case 2: return tiles8g_s<2>(m, q, ldq, xs, y, ldy, ncap, n_live, stream, pdl, shape, gate);

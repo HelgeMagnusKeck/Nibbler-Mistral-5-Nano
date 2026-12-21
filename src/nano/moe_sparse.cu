@@ -6,6 +6,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <cstdlib>
 
 #include "src/kern/prod/ctalog.cuh"
 #include "src/kern/prod/place.cuh"
@@ -244,6 +245,71 @@ __global__ void __launch_bounds__(kMThreads) units_mma_kernel(SparseArgs a) {
     }
 }
 
+// Decode, form 1 (the default): an item is (slot q, chain c), one pair per CTA, so an expert that several rows chose
+// spreads over several CTAs at once (their common scale and code lines meet in L2) instead of one CTA walking its pairs
+// 4 at a time. The slot's expert, pair and h load together (h is by slot, so its address needs no table); the thread's
+// own scale bytes go to shared memory by cp.async and are waited for only after the first code words are in flight;
+// the non-zero units become an ascending list; the sums take f16 weights and FHFMA (chain_h16). The same bits per
+// pair as sparse_dec_kernel.
+struct Dec1Args {
+    const uint8_t* codes;
+    const uint8_t* scales;
+    const float* scale2;
+    const int32_t* sexp;
+    const int32_t* spair;
+    const uint16_t* h;
+    float* parts;
+    int items;   // 8 x pairs
+};
+
+__global__ void __launch_bounds__(kLane, 6) sparse_dec1_kernel(Dec1Args a) {
+    FP4_CTA_MARK(1);
+    pdl_begin();
+    FP4_CTA_WAITED();
+    __shared__ __align__(16) uint16_t sh[kChainUnits];
+    __shared__ __align__(16) uint8_t ssc[kChainBlocks * kLatent];   // thread li's bytes: block i at i 768 + 8 li
+    __shared__ uint32_t mask[kChainBlocks];
+    __shared__ uint16_t list[kChainUnits];
+    const int li = threadIdx.x, o0 = 8 * li;
+    const uint32_t sbase = static_cast<uint32_t>(__cvta_generic_to_shared(ssc)) + o0;
+    for (int item = blockIdx.x; item < a.items; item += gridDim.x) {
+        const int q = item / kGroups, c = item - q * kGroups;
+        const int e = __ldg(a.sexp + q), pair = __ldg(a.spair + q);
+        const float s2 = __ldg(a.scale2 + 2 * e + 1);
+        const int i = li >> 2, quarter = li & 3;   // h: 64 threads, 8 units of chain block i each
+        uint4 v{};
+        if (li < 64) v = *reinterpret_cast<const uint4*>(a.h + static_cast<size_t>(q) * kExpertHidden + 32 * (c + kGroups * i) + 8 * quarter);
+        const uint8_t* ws = a.scales + static_cast<size_t>(e) * kExpertScales + kExpertMatScales + static_cast<size_t>(c) * kLatent + o0;
+#pragma unroll
+        for (int b = 0; b < kChainBlocks; ++b)
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(sbase + b * kLatent), "l"(ws + static_cast<size_t>(b) * kGroups * kLatent) : "memory");
+        cp_commit();
+        __syncthreads();   // the previous item is done with sh, mask and list
+        if (li < 64) {
+            *reinterpret_cast<uint4*>(&sh[32 * i + 8 * quarter]) = v;
+            const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+            uint32_t bits = 0;
+#pragma unroll
+            for (int x = 0; x < 4; ++x) {
+                bits |= ((w[x] & 0x7fffu) ? 1u : 0u) << (2 * x);
+                bits |= ((w[x] & 0x7fff0000u) ? 1u : 0u) << (2 * x + 1);
+            }
+            bits <<= 8 * quarter;
+            bits |= __shfl_xor_sync(0xffffffffu, bits, 1);   // the 4 lanes of a block are neighbours in one warp
+            bits |= __shfl_xor_sync(0xffffffffu, bits, 2);
+            if (quarter == 0) mask[i] = bits;
+        }
+        __syncthreads();
+        const int n = compact_global(mask, list, li, c);
+        __syncthreads();
+        float acc[8] = {};
+        chain_h16(a.codes + static_cast<size_t>(e) * kExpertCodes + kExpertMatCodes, ssc, list, n, sh, o0, acc);
+        float* o = a.parts + (static_cast<size_t>(pair) * kGroups + c) * kLatent + o0;
+        reinterpret_cast<float4*>(o)[0] = make_float4(acc[0] * s2, acc[1] * s2, acc[2] * s2, acc[3] * s2);
+        reinterpret_cast<float4*>(o)[1] = make_float4(acc[4] * s2, acc[5] * s2, acc[6] * s2, acc[7] * s2);
+    }
+}
+
 // Prompt chunks with prompt_moe4: A4 h rows (moe_prompt.h: two NVFP4 terms, unit kA4UnitH) against the unit-major
 // codes on kind::mxf4nvf4, the orientation of the fused A4 kernel (weights = A rows = outputs, h = B columns = pairs).
 // An item is (column tile, slice of 256 outputs), a CTA of 4 warps with 64 outputs each (4 m16 tiles) x 32 pairs
@@ -413,7 +479,26 @@ __global__ void __launch_bounds__(kQThreads, 3) units_a4_kernel(A4Args a) {
 
 constexpr int kSMs = 48;
 
+int g_form = -1;   // experts_w2_set_form
+int form_now() {
+    static const int env = [] {
+        const char* v = std::getenv("NIBBLER_NANO_W2DEC");
+        return v && *v ? std::atoi(v) : 1;
+    }();
+    return g_form >= 0 ? g_form : env;
+}
+
+template <class K>
+int per_sm(K kernel) {
+    int v = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&v, kernel, kLane, 0) != cudaSuccess || v < 1) v = 1;
+    return v;
+}
+
 }  // namespace
+
+void experts_w2_set_form(int f) { g_form = f; }
+int experts_w2_form() { return form_now(); }
 
 cudaError_t experts_w2_to_units(uint8_t* codes, uint8_t* scales, int n, uint8_t* scratch, int batch, cudaStream_t s) {
     const size_t pitch = kExpertMatCodes + kExpertMatScales;
@@ -431,21 +516,25 @@ cudaError_t experts_w2_to_units(uint8_t* codes, uint8_t* scales, int n, uint8_t*
     return cudaSuccess;
 }
 
-cudaError_t experts_w2_sparse_parts(const ExpertSet& e, const MoeGroup& g, int max_tiles, const uint16_t* h, float* parts, cudaStream_t s) {
-    if (max_tiles <= 0) return cudaSuccess;
-    const SparseArgs a{e.codes, e.scales, e.scale2, g.qt, g.nq, g.spair, h, parts};
-    static const int per = [] {
-        int v = 0;
-        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&v, sparse_dec_kernel, kLane, 0) != cudaSuccess || v < 1) v = 1;
-        return v;
-    }();
-    const int grid = std::min(max_tiles * kGroups, 2 * kSMs * per);
-    go(sparse_dec_kernel, grid, kLane, kern::place::smem(sparse_dec_kernel, grid, kLane, 0, kern::place::sparse(), s), s, a);
+cudaError_t experts_w2_sparse_parts(const ExpertSet& e, const MoeGroup& g, int npairs, const uint16_t* h, float* parts, cudaStream_t s) {
+    if (npairs <= 0) return cudaSuccess;
+    if (form_now() == 0) {   // the grouping's column tiles are at most npairs
+        const SparseArgs a{e.codes, e.scales, e.scale2, g.qt, g.nq, g.spair, h, parts};
+        static const int per = per_sm(sparse_dec_kernel);
+        const int grid = std::min(npairs * kGroups, 2 * kSMs * per);
+        go(sparse_dec_kernel, grid, kLane, kern::place::smem(sparse_dec_kernel, grid, kLane, 0, kern::place::sparse(), s), s, a);
+        return cudaGetLastError();
+    }
+    const Dec1Args a{e.codes, e.scales, e.scale2, g.sexp, g.spair, h, parts, npairs * kGroups};
+    static const int per = per_sm(sparse_dec1_kernel);
+    const int grid = std::min(a.items, 2 * kSMs * per);
+    go(sparse_dec1_kernel, grid, kLane, kern::place::smem(sparse_dec1_kernel, grid, kLane, 0, kern::place::sparse(), s), s, a);
     return cudaGetLastError();
 }
 
 void experts_w2_place_warm() {
     kern::place::warm(sparse_dec_kernel, kLane, 0, kern::place::sparse());
+    kern::place::warm(sparse_dec1_kernel, kLane, 0, kern::place::sparse());
     kern::place::warm(parts_kernel, 256, 0, kern::place::sparse());
 }
 

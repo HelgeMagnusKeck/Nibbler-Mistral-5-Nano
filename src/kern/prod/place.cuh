@@ -21,11 +21,19 @@ constexpr int kSMs = 48;
 int& sparse_ref();   // prod.cu
 inline int sparse() { return sparse_ref(); }
 inline void set_sparse(int w) { sparse_ref() = w; }
-// L2 prefetch per warp before the PDL wait, bytes (prodcore::run, k8core::run: Dense, Dense8). 0 = off.
+// L2 prefetch per warp before the PDL wait, bytes (prodcore::run, k8core::run: Dense, Dense8; prefetch_for()). 0 = off.
 // NIBBLER_PREFETCH (read once, default 32768); set_prefetch() for A B runs.
 int& prefetch_ref();   // prod.cu
 inline int prefetch() { return prefetch_ref(); }
 inline void set_prefetch(int b) { prefetch_ref() = b; }
+// Only products of at most prefetch_rows() rows (their ncap) prefetch: from 8 rows on the prefetch made a decode step
+// slower (8 rows -1 to -2.6 %, 16-32 rows -4 to -5 % without it), at 1-6 rows faster (src/nano README "Prefetch only
+// up to 7 rows"). NIBBLER_PREFETCH_ROWS (read once, default 7; 32 = every product); set_prefetch_rows() for
+// A B runs.
+int& prefetch_rows_ref();   // prod.cu
+inline int prefetch_rows() { return prefetch_rows_ref(); }
+inline void set_prefetch_rows(int r) { prefetch_rows_ref() = r; }
+inline int prefetch_for(int rows) { return rows <= prefetch_rows_ref() ? prefetch_ref() : 0; }
 
 struct Entry {
     const void* f;

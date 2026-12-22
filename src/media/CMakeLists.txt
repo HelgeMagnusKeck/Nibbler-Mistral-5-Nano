@@ -7,6 +7,7 @@ add_library(fp4_media STATIC
     decode.cpp
     resize.cpp
     preprocess.cpp
+    mistral_preprocess.cpp
     process.cpp
     video.cpp
     media.h

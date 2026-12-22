@@ -1,6 +1,6 @@
 # server_tests: the HTTP server with the FakeEngine in Mistral 5 Nano's tokens, driven over real sockets (own client
 # and curl.exe; Linux: curl) with Basalt's captured requests (tests/golden/basalt/agent, chat, raw; their answers
-# rewritten into Mistral replies) and hand-made ones; text only: pictures and video refused (vision_tests.cpp).
+# rewritten into Mistral replies) and hand-made ones; text-only refusals and fake-tower image/video paths (vision_tests.cpp).
 # fetch_tests.cpp (the Qwen server's URL fetcher and tool-result rewrite, no longer built into fp4_server) is kept and
 # not built.
 add_executable(server_tests

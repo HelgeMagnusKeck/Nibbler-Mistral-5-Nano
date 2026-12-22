@@ -133,6 +133,12 @@ struct Probe {
     std::function<void(int moe, int npairs, const uint16_t* h)> expert_h;
 };
 
+struct VisionRows {
+    int32_t cell = 0;
+    int32_t gh = 0, gw = 0;
+    const uint16_t* rows = nullptr;  // device BF16 [gh * gw][3072]
+};
+
 class Forward {
 public:
     // Device bytes create() takes from the arena for these options.
@@ -151,7 +157,7 @@ public:
     // Feeds `slot` the ids at positions pos(slot) .. + n - 1 and keeps the logits of the last min(logit_rows, n) rows
     // (0: none, no head; n == 1 is a decode step, which always has them).
     // One id: a decode step of that slot alone.
-    Result<void> run(int slot, std::span<const int32_t> ids, int logit_rows = 1);
+    Result<void> run(int slot, std::span<const int32_t> ids, int logit_rows = 1, std::span<const VisionRows> media = {});
     Result<void> run(std::span<const int32_t> ids, int logit_rows = 1) { return run(0, ids, logit_rows); }
     // One token for each of `slots` (distinct): row r is slots[r] fed ids[r]; logits row r is its next token's. A
     // graph per row count when `graphs` and no probe is set.
@@ -275,11 +281,12 @@ public:
 
 private:
     Forward() = default;
-    Result<void> chunk(int slot, const int32_t* ids, int n, int logit_rows);
+    Result<void> chunk(int slot, const int32_t* ids, int n, int logit_rows, std::span<const VisionRows> media);
     // The GPU work of n rows: a prompt chunk of `slot` (decode false), or a decode step whose rows' slots and positions
     // are in drow_ / dpos_ (no host sync unless a probe is set); window > 1: nseq slots of `window` rows each,
     // their GDP tables in wseq_ / wout_.
-    Result<void> pass(int n, int logit_rows, bool decode, int slot, int window = 1, int nseq = 0);
+    Result<void> pass(int n, int logit_rows, bool decode, int slot, int window = 1, int nseq = 0,
+                      int vision_splices = 0);
     // moe < 0: the MTP head's (no router probe).
     Result<void> routed(int moe, const MoeW& m, int n, int p0, const uint16_t* xs, float* out);
     Result<void> routed_host(int moe, const MoeW& m, int n, int p0, float* out);   // option moe_host, after the router
@@ -350,6 +357,7 @@ private:
     const uint16_t* q8_src_ = nullptr;
     // device buffers
     uint16_t* R_ = nullptr;
+    k::VisionSplice* vision_splices_ = nullptr;
     uint16_t *xa_ = nullptr, *xs_ = nullptr, *xf_ = nullptr;
     float* fproj_ = nullptr;
     uint16_t* bmid_ = nullptr;

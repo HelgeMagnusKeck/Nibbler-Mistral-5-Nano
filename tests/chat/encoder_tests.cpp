@@ -2,9 +2,11 @@
 // effort spellings, tool_choice, response formats, refused requests, the continued last message, argument
 // normalization, turns, the segment cache and encoding from several threads at once.
 #include <cstdio>
+#include <algorithm>
 #include <string>
 #include <thread>
 
+#include "src/chat/media.h"
 #include "tests/chat/check.h"
 
 namespace fp4::chat::test {
@@ -133,9 +135,67 @@ void test_encoder(const text::Tokenizer& tok) {
             "json_schema without schema");
     refused("{" + u + R"(, "response_format": {"type": "yaml"}})", "unknown type", "unknown response format");
 
-    // ---- refused content ----
-    refused(R"({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]})",
-            "text only", "an image");
+    // ---- image parts ----
+    const bool image_encoded =
+        r.encode(R"({"messages": [{"role": "user", "content": [{"type": "text", "text": "Look"}, {"type": "image_url", "image_url": {"url": "x"}}]}]})");
+    expect(image_encoded && r.p.media.size() == 1 && r.p.media[0].kind == MediaKind::image &&
+               r.p.ids[r.p.media[0].token] == text::tekken::kPad && r.p.text.find("Look<pad>") != std::string::npos,
+           "encoder: an image part becomes a Nano <pad> placeholder (%s)", r.error.c_str());
+    if (image_encoded && r.p.media.size() == 1) {
+        const MediaShape shape{1, 2, 3, {}};
+        std::vector<MediaSpan> spans;
+        std::string error;
+        const bool expanded = expand_mistral_media(r.p, std::span<const MediaShape>(&shape, 1), tok, spans, &error);
+        expect(expanded &&
+                   spans.size() == 1 && spans[0].gh == 2 && spans[0].gw == 3,
+               "media expansion: one span for the merged image grid (%s)", error.c_str());
+        const int32_t expected[] = {text::tekken::kImg, text::tekken::kImg, text::tekken::kImg,
+                                    text::tekken::kImgBreak, text::tekken::kImg, text::tekken::kImg,
+                                    text::tekken::kImg, text::tekken::kImgEnd};
+        expect(expanded && spans.size() == 1 && r.p.media[0].token == spans[0].cell &&
+                   std::equal(std::begin(expected), std::end(expected), r.p.ids.begin() + spans[0].cell),
+               "media expansion: [IMG] rows, row break, and terminal [IMG_END]");
+    }
+    const bool video_encoded =
+        r.encode(R"({"messages": [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": "x"}}, {"type": "image_url", "image_url": {"url": "y"}}]}]})");
+    expect(video_encoded && r.p.media.size() == 2 && r.p.media[0].kind == MediaKind::video &&
+               r.p.media[1].kind == MediaKind::image &&
+               r.p.ids[r.p.media[0].token] == text::tekken::kPad,
+           "encoder: a video part becomes a Nano <pad> placeholder (%s)", r.error.c_str());
+    if (video_encoded && r.p.media.size() == 2) {
+        const std::vector<std::string> stamps = {"<0.0 seconds>", "<0.5 seconds>"};
+        const MediaShape shapes[] = {{2, 2, 3, std::span<const std::string>(stamps)}, {1, 1, 1, {}}};
+        std::vector<MediaSpan> spans;
+        std::string error;
+        const bool expanded = expand_mistral_media(r.p, shapes, tok, spans, &error);
+        expect(expanded && spans.size() == 3 && spans[0].media == 0 && spans[0].group == 0 &&
+                   spans[1].media == 0 && spans[1].group == 1 && spans[2].media == 1 &&
+                   spans[0].gh == 2 && spans[0].gw == 3 && spans[0].cell < spans[1].cell &&
+                   spans[1].cell < spans[2].cell,
+               "media expansion: timestamped frames and following image spans stay in order (%s)", error.c_str());
+        std::vector<TokenId> expected;
+        for (const std::string& stamp : stamps) {
+            tok.encode_with_special(stamp, expected);
+            expected.insert(expected.end(), 3, tok.special_id("[IMG]"));
+            expected.push_back(tok.special_id("[IMG_BREAK]"));
+            expected.insert(expected.end(), 3, tok.special_id("[IMG]"));
+            expected.push_back(tok.special_id("[IMG_END]"));
+        }
+        expected.push_back(tok.special_id("[IMG]"));
+        expected.push_back(tok.special_id("[IMG_END]"));
+        std::vector<TokenId> first_stamp;
+        tok.encode_with_special(stamps[0], first_stamp);
+        const size_t start = expanded && spans.size() == 3 && spans[0].cell >= first_stamp.size()
+                                 ? spans[0].cell - first_stamp.size()
+                                 : 0;
+        expect(expanded && spans.size() == 3 && spans[0].cell >= first_stamp.size() &&
+                   start + expected.size() <= r.p.ids.size() &&
+                   std::equal(expected.begin(), expected.end(), r.p.ids.begin() + static_cast<std::ptrdiff_t>(start)) &&
+                   r.p.media[0].token == spans[0].cell && r.p.media[1].token == spans[2].cell,
+               "media expansion: timestamps and image markers are ordered per frame and media part");
+    }
+    refused(R"({"messages": [{"role": "system", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]})",
+            "user message", "an image outside a user message");
     refused(R"({"messages": [{"role": "system", "content": [{"type": "thinking", "thinking": "x"}]}, {"role": "user", "content": "Hi"}]})",
             "assistant message", "thinking in a system message");
     refused(R"({"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "reasoning_content": "a", "reasoning": "b", "content": "x"}, {"role": "user", "content": "y"}]})",

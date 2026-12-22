@@ -165,6 +165,8 @@ double window_tokens(double p, int d) {
 struct Job {
     SlotId id = 0;
     std::vector<int32_t> ids;
+    std::vector<MediaRows> media;
+    std::vector<VisionRows> vision;
     SampleParams sp;
     int32_t max_tokens = 0;
     std::vector<int32_t> stop_ids;
@@ -276,12 +278,34 @@ public:
     Result<SlotId> submit(const RequestSpec& spec, Sink* sink) override {
         if (!sink) return fail("submit without a sink");
         if (spec.ids.empty()) return fail("the prompt is empty");
-        if (!spec.media.empty()) return fail("this engine reads text only (no images or video)");
+        int64_t previous_end = -1;
+        for (size_t i = 0; i < spec.media.size(); ++i) {
+            const MediaRows& media = spec.media[i];
+            if (media.cell < 0 || media.gh < 1 || media.gw < 1 || media.rows == nullptr || !media.owner)
+                return fail("image {} has an invalid cell, grid, or embedding owner", i);
+            const int64_t end = int64_t{media.cell} + int64_t{media.gh - 1} * (int64_t{media.gw} + 1) + media.gw;
+            if (media.cell <= previous_end || end >= static_cast<int64_t>(spec.ids.size()))
+                return fail("image {} overlaps another image or extends past the prompt", i);
+            for (int32_t y = 0; y < media.gh; ++y) {
+                const int64_t row = int64_t{media.cell} + int64_t{y} * (media.gw + 1);
+                for (int32_t x = 0; x < media.gw; ++x)
+                    if (spec.ids[static_cast<size_t>(row + x)] != text::tekken::kImg)
+                        return fail("image {} row {} does not hold [IMG] tokens", i, y);
+                const int32_t marker = y + 1 < media.gh ? text::tekken::kImgBreak : text::tekken::kImgEnd;
+                if (spec.ids[static_cast<size_t>(row + media.gw)] != marker)
+                    return fail("image {} row {} has an invalid row break or [IMG_END]", i, y);
+            }
+            previous_end = end;
+        }
         if (static_cast<int>(spec.ids.size()) >= o_.max_context)
             return fail("the prompt has {} tokens; this engine holds {} in all", spec.ids.size(), o_.max_context);
         auto j = std::make_shared<Job>();
         j->id = next_id_.fetch_add(1);
         j->ids.assign(spec.ids.begin(), spec.ids.end());
+        j->media.assign(spec.media.begin(), spec.media.end());
+        j->vision.reserve(j->media.size());
+        for (const MediaRows& media : j->media)
+            j->vision.push_back({media.cell, media.gh, media.gw, media.rows});
         const Sampling& s = spec.sampling;
         j->sp.temperature = s.temperature, j->sp.top_p = s.top_p, j->sp.min_p = s.min_p, j->sp.top_k = s.top_k;
         j->sp.seed = s.seed, j->sp.presence = s.pen.presence, j->sp.frequency = s.pen.frequency;
@@ -291,7 +315,7 @@ public:
         j->top_logprobs = std::min(spec.top_logprobs, kMaxTopLogprobs);
         j->sink = sink;
         j->salt.assign(spec.cache_salt.begin(), spec.cache_salt.end());
-        j->cache = spec.cache_prompt;
+        j->cache = spec.cache_prompt && spec.media.empty();
         if (o_.copy > 0)   // without copy drafts nothing reads it; more than the context could never be repeated
             j->prediction.assign(spec.prediction.begin(),
                                  spec.prediction.begin() + std::min<ptrdiff_t>(std::ssize(spec.prediction), o_.max_context));
@@ -1098,7 +1122,8 @@ private:
                     break;
                 }
                 // the head only for the prompt's last row (about 6 ms a chunk)
-                if (!F_->run(i, std::span<const int32_t>(j.ids.data() + l.prefill_done, static_cast<size_t>(n)), l.prefill_done + n == T ? 1 : 0)) {
+                if (!F_->run(i, std::span<const int32_t>(j.ids.data() + l.prefill_done, static_cast<size_t>(n)),
+                             l.prefill_done + n == T ? 1 : 0, j.vision)) {
                     finish(i, FinishReason::error, "the forward pass failed while reading the prompt");
                     break;
                 }

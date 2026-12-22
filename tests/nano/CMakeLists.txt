@@ -16,6 +16,7 @@
 #   nano_kl           KL divergence of a configuration against a reference dump (tests/nano/kl.cpp)
 #   nano_w2_sparse    moe_sparse's decode w2 kernel forms on synthetic experts or replayed real steps (no model): the
 #                     same bits, their speed
+#   nano_vision_splice projected image rows copied into all three residual streams during prefill (no model)
 #   nano_hess         trunk4 calibration statistics: input Hessians of the block linears over a token-id corpus
 #                     (tools/w4cal/nano_corpus.py -> nano_hess -> tools/w4cal/nano_w4cal.py)
 find_package(CUDAToolkit REQUIRED)
@@ -57,3 +58,6 @@ target_link_libraries(nano_rows PRIVATE fp4_nano fp4_text)
 # nano_w2_sparse: moe_sparse's decode w2 forms on synthetic experts (no model): the same bits, their speed by rows
 add_executable(nano_w2_sparse w2_sparse.cpp)
 target_link_libraries(nano_w2_sparse PRIVATE fp4_nano)
+
+add_executable(nano_vision_splice vision_splice.cpp)
+target_link_libraries(nano_vision_splice PRIVATE fp4_nano)

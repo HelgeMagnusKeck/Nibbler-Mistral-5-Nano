@@ -1,7 +1,5 @@
-// media.cpp - expand_media (media.h): the pads of images and videos widened to their rows, and every token offset of
-// the prompt moved with them. Qwen4's layout, kept for the server's vision path: the Mistral encoder refuses images
-// (Prompt::media stays empty) and tekken has no <|image_pad|>, so this refuses any media until Mistral's image layout
-// ([IMG] per patch, [IMG_BREAK] per row, [IMG_END]) is a task of its own.
+// media.cpp - expand_media keeps Qwen4's marker layout; expand_mistral_media widens Nano's <pad> placeholders into
+// still-image spans, including timestamped independent frames for video.
 #include "src/chat/media.h"
 
 #include <algorithm>
@@ -151,6 +149,127 @@ bool expand_media(Prompt& p, std::span<const MediaShape> shapes, const text::Tok
     size_t first = 0;
     for (size_t k = 0; k < p.media.size(); ++k) {
         while (first < spans.size() && spans[first].media != k) ++first;
+        p.media[k].token = spans[first].cell;
+    }
+    p.ids.swap(ids);
+    return true;
+}
+
+bool expand_mistral_media(Prompt& p, std::span<const MediaShape> shapes, const text::Tokenizer& tok,
+                          std::vector<MediaSpan>& spans, std::string* error) {
+    spans.clear();
+    if (shapes.size() != p.media.size())
+        return fail(error, "expand_mistral_media: " + std::to_string(shapes.size()) + " shapes for " +
+                               std::to_string(p.media.size()) + " media parts");
+    if (p.media.empty()) return true;
+
+    const TokenId pad = text::tekken::kPad;
+    const TokenId image = tok.special_id("[IMG]");
+    const TokenId row_break = tok.special_id("[IMG_BREAK]");
+    const TokenId image_end = tok.special_id("[IMG_END]");
+    if (pad < 0 || image < 0 || row_break < 0 || image_end < 0)
+        return fail(error, "expand_mistral_media: the tokenizer has no Mistral image tokens");
+
+    std::vector<TokenId> replacement;
+    std::vector<size_t> ends(p.media.size());
+    std::vector<size_t> local_starts(p.media.size());
+    std::vector<size_t> local_ends(p.media.size());
+    std::vector<MediaSpan> local;
+    std::vector<int64_t> delta(p.media.size());
+    int64_t total = static_cast<int64_t>(p.ids.size());
+    uint32_t previous = 0;
+    for (size_t k = 0; k < p.media.size(); ++k) {
+        const Media& m = p.media[k];
+        const MediaShape& shape = shapes[k];
+        const bool is_image = m.kind == MediaKind::image;
+        const std::string at = std::string(is_image ? "image" : "video") + " part " + std::to_string(k) +
+                               " (message " + std::to_string(m.message) + ")";
+        if (is_image ? (shape.groups != 1 || !shape.stamps.empty())
+                     : (shape.groups < 1 || shape.groups > 768 ||
+                        static_cast<size_t>(shape.groups) != shape.stamps.size()))
+            return fail(error, "expand_mistral_media: " + at + " has inconsistent frame groups");
+        if (m.token >= p.ids.size() || p.ids[m.token] != pad || (k > 0 && m.token <= previous))
+            return fail(error, "expand_mistral_media: " + at + " does not name its <pad> placeholder");
+        previous = m.token;
+        const int64_t rows = int64_t{shape.gh} * shape.gw;
+        if (shape.gh < 1 || shape.gw < 1 || rows > kMaxRowsPerSpan)
+            return fail(error, "expand_mistral_media: " + at + " has an invalid grid");
+        if (!is_image && rows * shape.groups > kMaxRowsPerSpan)
+            return fail(error, "expand_mistral_media: " + at + " has too many image rows");
+
+        const size_t begin = replacement.size();
+        local_starts[k] = local.size();
+        if (is_image) {
+            local.push_back({0, shape.gh, shape.gw, static_cast<uint32_t>(k), 0});
+            for (int32_t y = 0; y < shape.gh; ++y) {
+                replacement.insert(replacement.end(), static_cast<size_t>(shape.gw), image);
+                if (y + 1 < shape.gh) replacement.push_back(row_break);
+            }
+            replacement.push_back(image_end);
+        } else {
+            for (int32_t group = 0; group < shape.groups; ++group) {
+                std::vector<TokenId> timestamp;
+                tok.encode_with_special(shape.stamps[static_cast<size_t>(group)], timestamp);
+                for (TokenId id : timestamp) {
+                    if (id == image || id == row_break || id == image_end || id == pad)
+                        return fail(error, "expand_mistral_media: " + at + " has vision markers in timestamp text");
+                }
+                replacement.insert(replacement.end(), timestamp.begin(), timestamp.end());
+                local.push_back({static_cast<uint32_t>(replacement.size() - begin), shape.gh, shape.gw,
+                                 static_cast<uint32_t>(k), static_cast<uint32_t>(group)});
+                for (int32_t y = 0; y < shape.gh; ++y) {
+                    replacement.insert(replacement.end(), static_cast<size_t>(shape.gw), image);
+                    if (y + 1 < shape.gh) {
+                        replacement.push_back(row_break);
+                    }
+                }
+                replacement.push_back(image_end);
+            }
+        }
+        local_ends[k] = local.size();
+        ends[k] = replacement.size();
+        total += static_cast<int64_t>(replacement.size() - begin) - 1;
+        if (total >= kMaxPromptTokens)
+            return fail(error, "expand_mistral_media: the widened prompt has more than 2^31 tokens");
+        delta[k] = total - static_cast<int64_t>(p.ids.size());
+    }
+
+    std::vector<TokenId> ids;
+    ids.reserve(static_cast<size_t>(total));
+    size_t from = 0, r0 = 0;
+    for (size_t k = 0; k < p.media.size(); ++k) {
+        const Media& m = p.media[k];
+        ids.insert(ids.end(), p.ids.begin() + static_cast<std::ptrdiff_t>(from),
+                   p.ids.begin() + static_cast<std::ptrdiff_t>(m.token));
+        const uint32_t base = static_cast<uint32_t>(ids.size());
+        ids.insert(ids.end(), replacement.begin() + static_cast<std::ptrdiff_t>(r0),
+                   replacement.begin() + static_cast<std::ptrdiff_t>(ends[k]));
+        for (size_t j = local_starts[k]; j < local_ends[k]; ++j) {
+            local[j].cell += base;
+            spans.push_back(local[j]);
+        }
+        from = m.token + 1;
+        r0 = ends[k];
+    }
+    ids.insert(ids.end(), p.ids.begin() + static_cast<std::ptrdiff_t>(from), p.ids.end());
+
+    const auto move = [&](uint32_t boundary) {
+        const auto it = std::lower_bound(p.media.begin(), p.media.end(), boundary,
+                                         [](const Media& media, uint32_t value) { return media.token < value; });
+        const size_t n = static_cast<size_t>(it - p.media.begin());
+        return n == 0 ? boundary : static_cast<uint32_t>(boundary + delta[n - 1]);
+    };
+    for (Segment& segment : p.segments) {
+        segment.token_begin = move(segment.token_begin);
+        segment.token_end = move(segment.token_end);
+    }
+    for (Turn& turn : p.turns) {
+        turn.token_begin = move(turn.token_begin);
+        turn.token_end = move(turn.token_end);
+    }
+    size_t first = 0;
+    for (size_t k = 0; k < p.media.size(); ++k) {
+        while (first < spans.size() && spans[first].media < k) ++first;
         p.media[k].token = spans[first].cell;
     }
     p.ids.swap(ids);

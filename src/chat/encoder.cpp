@@ -136,12 +136,13 @@ private:
     size_t block_ = 0, used_ = 0;
 };
 
-enum class PartKind : uint8_t { text, think };
+enum class PartKind : uint8_t { text, think, image, video };
 
 struct Part {
     PartKind kind;
     bool closed;            // think: false leaves out [/THINK]
     std::string_view text;  // never empty for a text part
+    Value media;            // image or video: the content part as the client sent it
 };
 
 struct Call {
@@ -165,6 +166,7 @@ struct Seg {
     uint32_t n;
     TokenId control;   // a control token, or -1 for text
     int32_t turn;      // index into Prompt::turns
+    int32_t media = -1;
 };
 
 bool truthy(const Value& v) {
@@ -347,8 +349,8 @@ void Encoder::forced_opening_ids(const text::Tokenizer& tok, std::string_view na
     out.push_back(tk::kArgs);
 }
 
-// Content: a string; a list of parts (text parts; thinking parts in an assistant message; images refused; other kinds
-// dropped); one part object; null. A number or boolean is written as JSON. Empty text adds no part.
+// Content: a string; a list of text, thinking, and image parts; one part object; null. A number or boolean is written
+// as JSON. Empty text adds no part.
 bool Encoder::Impl::read_content(const Value& content, Role role, Prompt::Scratch& s, std::string* error) const {
     const auto text = [&](std::string_view t) {
         if (!t.empty()) s.raw_parts.push_back({PartKind::text, true, t});
@@ -394,10 +396,18 @@ bool Encoder::Impl::read_content(const Value& content, Role role, Prompt::Scratc
                 return false;
             }
             s.raw_parts.push_back({PartKind::think, closed.is_null() || closed.as_bool(), v.as_string()});
-        } else if (t == "image_url" || t == "input_image" || t == "image" || t == "video_url" || t == "input_video" ||
-                   t == "video") {
-            *error = "this model is served for text only: images and videos are not supported yet";
-            return false;
+        } else if (t == "image_url" || t == "input_image" || t == "image") {
+            if (role != Role::user) {
+                *error = "an image part may only appear in a user message";
+                return false;
+            }
+            s.raw_parts.push_back({PartKind::image, true, {}, part});
+        } else if (t == "video_url" || t == "input_video" || t == "video") {
+            if (role != Role::user) {
+                *error = "a video part may only appear in a user message";
+                return false;
+            }
+            s.raw_parts.push_back({PartKind::video, true, {}, part});
         }
     }
     return true;
@@ -805,17 +815,28 @@ void Encoder::Impl::render(Prompt& out) const {
     int32_t turn = -1;
     const auto control = [&](TokenId id) {
         const std::string_view name = tok.token_bytes(id);
-        segs.push_back({name.data(), static_cast<uint32_t>(name.size()), id, turn});
+        segs.push_back({name.data(), static_cast<uint32_t>(name.size()), id, turn, -1});
     };
     const auto data = [&](std::string_view t) {
-        if (!t.empty()) segs.push_back({t.data(), static_cast<uint32_t>(t.size()), -1, turn});
+        if (!t.empty()) segs.push_back({t.data(), static_cast<uint32_t>(t.size()), -1, turn, -1});
     };
     const auto begin_turn = [&](int32_t message, Role role) {
         out.turns.push_back({message, role, 0, 0});
         turn = static_cast<int32_t>(out.turns.size()) - 1;
     };
     const auto texts = [&](const Msg& m) {
-        for (uint32_t p = m.parts_begin; p < m.parts_end; ++p) data(s.parts[p].text);
+        for (uint32_t p = m.parts_begin; p < m.parts_end; ++p) {
+            const Part& part = s.parts[p];
+            if (part.kind == PartKind::text) {
+                data(part.text);
+                continue;
+            }
+            const int32_t media = static_cast<int32_t>(out.media.size());
+            out.media.push_back({part.kind == PartKind::image ? MediaKind::image : MediaKind::video,
+                                 static_cast<uint32_t>(std::max(m.source, 0)), p - m.parts_begin, 0, part.media});
+            const std::string_view name = tok.token_bytes(tk::kPad);
+            segs.push_back({name.data(), static_cast<uint32_t>(name.size()), tk::kPad, turn, media});
+        }
     };
 
     begin_turn(kServerTurn, Role::system);
@@ -893,6 +914,7 @@ void Encoder::Impl::tokenize(Prompt& out, const EncodeOptions& eo) const {
         const uint32_t begin = static_cast<uint32_t>(out.ids.size());
         if (g.control >= 0) {
             out.ids.push_back(g.control);
+            if (g.media >= 0) out.media[static_cast<size_t>(g.media)].token = begin;
         } else if (t.size() < opt.cache_min_bytes) {
             tok.encode(t, out.ids);
         } else {
@@ -932,6 +954,7 @@ bool Encoder::encode(const json::Value& request, Prompt& out, std::string* error
     s.segs.clear();
     s.tools_json = s.settings_json = {};
     out.ids.clear();
+    out.media.clear();
     out.turns.clear();
     out.segments.clear();
     out.media.clear();

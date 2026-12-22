@@ -777,8 +777,6 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
     if (spec.max_tokens <= 0) return std::unexpected(Error{"max_tokens must be positive"});
     if (static_cast<int64_t>(spec.ids.size()) + spec.max_tokens > impl_->opt.n_ctx)
         return std::unexpected(Error{"the request does not fit into the context"});
-    // Mistral 5 Nano is served for text only: a request with media is refused, as the Nano engine refuses it.
-    if (!spec.media.empty()) return std::unexpected(Error{"media: this engine serves text only"});
     Seen seen;
     seen.prompt_tokens = spec.ids.size();
     seen.ids.assign(spec.ids.begin(), spec.ids.end());

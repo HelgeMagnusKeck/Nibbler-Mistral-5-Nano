@@ -72,9 +72,9 @@ snapshot stride on by default, **34.53 GiB in the share** (the KV pool 8.00 of i
 | `--kv8` (`kv8`; 8-bit conversation cache); on by default since 2026-12-20, `--no-kv8` off | the cache as 8-bit codes | 0: the pool holds 1.86x the tokens (8 GiB: 735,232 instead of 394,752) | 0 |
 | `--qsa-key16` (`qsaKey16`; Faster writing in long conversations); on by default since 2026-12-20, `--no-qsa-key16` off | a 16-bit copy of the attention's index keys | 0: taken from the pool, 3 % fewer tokens (382,976; kv8: 5.3 %, 696,064 instead of 735,232) | 0 |
 | `--snapshots N` (`snapshots`) | the snapshot pool's entries; auto by default (below) | 0: -0.06 GiB (staging) | 74.4 MiB each: 0: -2.33; 8: -1.75; 64: +2.33 GiB |
-| `--no-vision` (`images: false`; Pictures and videos) | no vision tower, no picture cache | -1.60 GiB | 0 |
-| `--image-max-pixels N` (`imageMaxPixels`; Largest picture) | the largest picture (default 4,194,304) | 1,048,576: -0.20 GiB (tower workspace) | 0 |
-| `--image-cache-mib N` (`imageCacheMib`; Picture cache) | the cache of encoded pictures (default 512) | 2,048: +1.50 GiB | 0 |
+| `--no-vision` (`images: false`; Pictures and videos) | no vision tower, no picture or video-frame cache | -1.60 GiB | 0 |
+| `--image-max-pixels N` (`imageMaxPixels`; Largest picture/frame) | the largest picture or video frame (default 524,288) | 1,048,576: +0.20 GiB (tower workspace) | 0 |
+| `--image-cache-mib N` (`imageCacheMib`; Picture/frame cache) | the cache of encoded pictures and video frames (default 32) | 2,048: +1.97 GiB | 0 |
 | `--prompt-chunk 16384` (`promptChunk`; Larger prompt chunks) | prompts read in 16K-token chunks | +1.02 GiB | 0 |
 | `--copy-wide 128` (`copyWide`; Wide copy rounds); the default since 2026-12-20, `--copy-wide 0` off | up to 128 rows per round after a copy from the prompt | +0.59 GiB (row buffers, PLE rings; 0.56 measured 2026-12-20 at 8 slots, 0.49 at 1 slot) | +0.09 GiB (larger snapshots: 77.2 instead of 74.4 MiB each) |
 | `--host-cache-gib G` (`hostCacheGib`; Keep evicted conversations in RAM) | conversations the GPU pool evicts kept in RAM | 0 | exactly G (8: +8.00) |

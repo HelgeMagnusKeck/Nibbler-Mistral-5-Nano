@@ -50,6 +50,19 @@ __global__ void __launch_bounds__(kRowThreads) embed_kernel(const uint16_t* __re
     }
 }
 
+__global__ void __launch_bounds__(kRowThreads) splice_vision_kernel(uint16_t* __restrict__ R,
+                                                                    const VisionSplice* __restrict__ rows, int count) {
+    const VisionSplice splice = rows[blockIdx.x];
+    const uint16_t* src = splice.embedding;
+    uint16_t* dst = R + static_cast<size_t>(splice.row) * kStreams * kDim;
+    for (int c = threadIdx.x; c < kDim; c += kRowThreads) {
+        const uint16_t v = src[c];
+        dst[c] = v;
+        dst[kDim + c] = v;
+        dst[2 * kDim + c] = v;
+    }
+}
+
 // A write (kWrite) and then up to two reads of the streams as written, in one pass over R: a write's new bf16 values
 // go to the reads in registers (the values a read loads back after it), each read with its own map and sums (element
 // c = thread + 256 j, ss in j order, block_sum), so a fused write + read has the bits of the two kernels. Fusing the
@@ -388,6 +401,12 @@ bool fuse_rw() {
 cudaError_t embed(const uint16_t* table, const int32_t* ids, int n, uint16_t* R, cudaStream_t s) {
     if (n <= 0) return cudaSuccess;
     go(embed_kernel, n, kRowThreads, 0, s, table, ids, R);
+    return cudaGetLastError();
+}
+
+cudaError_t splice_vision(uint16_t* R, const VisionSplice* rows, int count, cudaStream_t s) {
+    if (count <= 0) return cudaSuccess;
+    splice_vision_kernel<<<count, kRowThreads, 0, s>>>(R, rows, count);
     return cudaGetLastError();
 }
 

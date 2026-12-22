@@ -68,7 +68,7 @@ public:
     };
     Counters counters() const;
 
-    // What the latest 64 submits handed over. submit() refuses RequestSpec::media (text only).
+    // What the latest 64 submits handed over.
     struct Seen {
         size_t prompt_tokens = 0;
         std::vector<int32_t> ids;   // the prompt

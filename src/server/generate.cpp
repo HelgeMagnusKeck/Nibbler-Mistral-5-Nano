@@ -3,8 +3,8 @@
 // HTTP error), the Mistral 5 Nano prompt from fp4_chat (the other two families are first rewritten as chat requests,
 // dialects.h), the request handed to the engine, the ends of the thinking the model opens with [THINK] (answer room,
 // budget, loop, S14 2.8, docs/nano/11-chat.md 6.5) either by the engine (ThinkControl) or by further passes, and the
-// reply turned into each family's answer: one JSON body, or an event stream. Text only: src/chat refuses images and
-// video. The connection thread does all of this; the launch thread only fills the Job.
+// reply turned into each family's answer: one JSON body, or an event stream. Images flow through the server's vision
+// worker; video is refused. The connection thread does all of this; the launch thread only fills the Job.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -34,7 +34,6 @@ constexpr int32_t kToolCalls = text::tekken::kToolCalls;  // [TOOL_CALLS]: a cal
 constexpr int kMaxStops = 4;
 constexpr int64_t kAnswerRoomMinCap = 32;
 constexpr int64_t kAnswerReserveMin = 512;
-constexpr const char* kTextOnly = "this model is served for text only: images and videos are not supported yet";
 
 struct Fail {
     int status = 400;
@@ -399,6 +398,7 @@ struct ThinkPlan {
 struct PassBase {
     std::vector<int32_t> ids;                  // the prompt (a forced call's opening included)
     std::vector<chat::Segment> segments;
+    std::vector<MediaRows> media;
     Sampling sampling;
     int32_t top_logprobs = -1;
     std::string cache_salt;                    // Params::cache_salt, for every pass
@@ -446,6 +446,7 @@ public:
         RequestSpec spec;
         spec.ids = base_.ids;
         spec.segments = base_.segments;
+        spec.media = base_.media;
         spec.sampling = base_.sampling;
         spec.max_tokens = static_cast<int32_t>(cap_);
         spec.top_logprobs = base_.top_logprobs;
@@ -514,6 +515,7 @@ public:
             RequestSpec spec;
             spec.ids = ids;
             spec.segments = segments;
+            spec.media = base_.media;
             spec.sampling = base_.sampling;
             spec.max_tokens = static_cast<int32_t>(cap_ - generated_);
             spec.top_logprobs = base_.top_logprobs;
@@ -1288,6 +1290,8 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     thread_local json::Document doc, translated;
     thread_local chat::Prompt prompt;
     thread_local std::string translated_text;
+    MediaBatch media_batch;
+    std::vector<MediaRows> media_rows;
 
     auto refuse = [&](int status, std::string_view type, std::string_view message, std::string_view code = {},
                       std::string_view param = {}) {
@@ -1415,8 +1419,14 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
             refuse(400, "invalid_request_error", err, {}, api == Api::responses && err.starts_with("tool_choice") ? "tool_choice" : "");
             return;
         }
-        if (!prompt.media.empty()) {   // src/chat refuses pictures already; text only, whatever the encoder does
-            refuse(400, "invalid_request_error", kTextOnly, "invalid_image");
+        if (vision) {
+            VisionError ve;
+            if (!vision->prepare(prompt, tok, media_batch, ve)) {
+                refuse(ve.status, "invalid_request_error", ve.message, ve.code);
+                return;
+            }
+        } else if (!prompt.media.empty()) {
+            refuse(400, "invalid_request_error", "image input is not enabled on this server", "invalid_image");
             return;
         }
         ids = prompt.ids;
@@ -1476,6 +1486,15 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
         return;
     }
 
+    if (!prompt.media.empty()) {
+        VisionError ve;
+        if (!vision || !vision->rows(media_batch, media_rows, ve, p.cache_prompt)) {
+            if (vision) refuse(ve.status, "invalid_request_error", ve.message, ve.code);
+            else refuse(400, "invalid_request_error", "image input is not enabled on this server", "invalid_image");
+            return;
+        }
+    }
+
     // The ends of the thinking (S14 2.8): the answer room keeps a part of the cap for the answer; at the limit the
     // wrap-up closes the thinking. A budget field <= 0 opts out; a positive one below the limit replaces it. The
     // budget counts the tokens between the model's [THINK] and its [/THINK]; the room leaves one token for the
@@ -1517,10 +1536,11 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     PassBase base;
     base.ids = std::move(ids);
     base.segments.assign(segments.begin(), segments.end());
+    base.media = std::move(media_rows);
     base.sampling = p.sampling;
     base.top_logprobs = (api == Api::chat || api == Api::completions) && p.logprobs ? p.top_logprobs : -1;
     base.cache_salt = std::move(p.cache_salt);
-    base.cache_prompt = p.cache_prompt;
+    base.cache_prompt = p.cache_prompt && prompt.media.empty();
     if (!p.prediction.empty()) tok.encode(p.prediction, base.prediction);   // plain text: control-token names stay text
     const int64_t prompt_n = static_cast<int64_t>(base.ids.size());
     std::unique_ptr<Writer> writer;
@@ -1560,7 +1580,14 @@ void ApiServer::Impl::count_tokens(net::Request& req, net::Response& res) {
     chat::Prompt prompt;
     std::string err;
     if (!encoder.encode(arranged, prompt, &err)) return send_error(res, 400, "invalid_request_error", err);
-    if (!prompt.media.empty()) return send_error(res, 400, "invalid_request_error", kTextOnly);
+    if (vision) {
+        MediaBatch batch;
+        VisionError ve;
+        if (!vision->prepare(prompt, tok, batch, ve))
+            return send_error(res, ve.status, "invalid_request_error", ve.message, ve.code);
+    } else if (!prompt.media.empty()) {
+        return send_error(res, 400, "invalid_request_error", "image input is not enabled on this server", "invalid_image");
+    }
     std::string s;
     JsonOut(s).obj().kv_int("input_tokens", static_cast<int64_t>(prompt.ids.size())).end_obj();
     send_json(res, 200, s);

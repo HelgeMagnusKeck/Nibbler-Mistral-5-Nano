@@ -1,6 +1,4 @@
-// media.h - images and videos in the prompt: the one pad the encoder writes per media part, widened to the
-// picture's rows as the checkpoint's processor does it in token space (docs/spec/16-vision-in-the-model.md 2.2,
-// processing_qwen4.py `_expand_pad_ids`). The server calls it once src/media knows every part's grid.
+// media.h - image marker expansion for the Nano prompt and the retained Qwen media helper.
 #pragma once
 
 #include <cstdint>
@@ -15,7 +13,7 @@ namespace fp4::chat {
 
 // What the media side found for one Prompt::media entry, in the merged grid (one tower row per 2 x 2 patches).
 struct MediaShape {
-    int32_t groups = 1;                    // 1 for an image; a video's temporal groups (frame pairs)
+    int32_t groups = 1;                    // 1 for an image; video frames (Mistral) or temporal groups (Qwen)
     int32_t gh = 0, gw = 0;                // merged rows and columns of the image or of each group
     std::span<const std::string> stamps;   // a video: one timestamp text per group, "<0.5 seconds>"
 };
@@ -41,5 +39,10 @@ struct MediaSpan {
 // prompt unchanged, when the shapes do not fit the prompt.
 bool expand_media(Prompt& prompt, std::span<const MediaShape> shapes, const text::Tokenizer& tok,
                   std::vector<MediaSpan>& spans, std::string* error);
+
+// Replaces each Nano <pad> image/video placeholder with row-major Mistral [IMG] markers. Video frames each get
+// their own timestamped image span; no temporal tower markers are used.
+bool expand_mistral_media(Prompt& prompt, std::span<const MediaShape> shapes, const text::Tokenizer& tok,
+                          std::vector<MediaSpan>& spans, std::string* error);
 
 }  // namespace fp4::chat

@@ -58,8 +58,9 @@ struct DriverVersions {
 };
 Result<DriverVersions> check_driver();
 
-// Call once, first, before any other CUDA call of the process (check_driver() may come before it). Fails unless the
-// device is the N1X this engine is built for (compute capability 12.1, integrated, can map host memory).
+// Call before other CUDA work of the process (check_driver() may come before it). Repeated calls return the device
+// already started. Fails unless the device is the N1X this engine is built for (compute capability 12.1, integrated,
+// can map host memory).
 Result<DeviceInfo> start(const StartOptions& options = {});
 
 // The device found by start(); zeros before it.

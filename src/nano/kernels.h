@@ -39,8 +39,14 @@ struct A4To {
     bool keep16 = true;
 };
 
+struct VisionSplice {
+    int32_t row = 0;                     // row of the current prompt chunk
+    const uint16_t* embedding = nullptr; // device BF16 [3072]
+};
+
 // R [n][3][3072] BF16. ids device or mapped int32 [n]; table device-visible [vocab][3072].
 cudaError_t embed(const uint16_t* table, const int32_t* ids, int n, uint16_t* R, cudaStream_t s);
+cudaError_t splice_vision(uint16_t* R, const VisionSplice* rows, int count, cudaStream_t s);
 cudaError_t read(const uint16_t* R, int n, Read3 r, uint16_t* out, cudaStream_t s);
 // q[0 .. nr) (nr <= 2) in one pass over R: the bits of nr read()s. a4 (optional): q[0]'s rows also as A4 rows.
 cudaError_t reads(const uint16_t* R, int n, const ReadTo* q, int nr, cudaStream_t s, const A4To* a4 = nullptr);

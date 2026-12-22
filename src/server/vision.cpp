@@ -1,7 +1,6 @@
 // vision.cpp - the server's media path (vision.h): sources to bytes (http(s) URLs through fetch.h), pictures in tool
-// results (tool_images.h), plans and widened prompts, the embedding cache (one arena of rows, first-fit blocks, LRU
-// entries, blocks refcounted so a running request keeps its rows), the tower's worker thread, the CPU fake tower and
-// the monitor's short form of a request with pictures.
+// results (tool_images.h), sampled video frames, widened prompts, the embedding cache (one arena of rows, first-fit
+// blocks, LRU entries, blocks refcounted so a running request keeps its rows), the tower worker, and the CPU fake.
 #include "src/server/vision.h"
 
 #ifdef _WIN32
@@ -16,6 +15,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <list>
 #include <map>
 #include <mutex>
@@ -339,15 +339,16 @@ public:
         for (size_t i = 0; i < grids.size(); ++i) {
             const int64_t n = int64_t{grids[i].h} * grids[i].w / 4;
             for (int64_t r = 0; r < n; ++r) {
-                const float* q = p + r * 4 * media::kRowValues;
+                const float* q = p + r * 4 * media::kMistralRowValues;
                 uint16_t* y = out[i] + r * kVisionWidth;
                 for (int c = 0; c < kVisionWidth; ++c) {
-                    const int a = c % media::kRowValues, b = (c * 7 + 3) % media::kRowValues;
-                    y[c] = to_bf16(0.5f * q[a] - 0.25f * q[media::kRowValues + b] + 0.125f * q[3 * media::kRowValues + a] +
+                    const int a = c % media::kMistralRowValues, b = (c * 7 + 3) % media::kMistralRowValues;
+                    y[c] = to_bf16(0.5f * q[a] - 0.25f * q[media::kMistralRowValues + b] +
+                                   0.125f * q[3 * media::kMistralRowValues + a] +
                                    0.001f * static_cast<float>(r % 97));
                 }
             }
-            p += int64_t{grids[i].h} * grids[i].w * media::kRowValues;
+            p += int64_t{grids[i].h} * grids[i].w * media::kMistralRowValues;
         }
         return {};
     }
@@ -390,7 +391,7 @@ struct Vision::Impl {
     std::unique_ptr<TowerWorker> worker;
     std::unique_ptr<UrlFetcher> fetcher;   // null: --no-image-fetch (or no images)
 
-    // Plans by content: a resent video needs no ffmpeg run when all its groups are cached (images: a header read).
+    // Plans by content: a resent video needs no ffmpeg run when all its frames are cached (images: a header read).
     struct Plan {
         media::Grid grid;
         std::vector<int64_t> frames;
@@ -404,10 +405,25 @@ struct Vision::Impl {
     mutable std::mutex stats_mu;
     VisionStats st;
 
-    media::ImageOptions image_options() const {
-        media::ImageOptions o;
-        o.min_pixels = cfg.image_min_pixels;
+    media::MistralImageOptions image_options() const {
+        media::MistralImageOptions o;
         o.max_pixels = cfg.image_max_pixels;
+        return o;
+    }
+
+    media::VideoOptions video_options() const {
+        media::VideoOptions o;
+        const int64_t capacity = cfg.cache_mib * 1024 * 1024 / (kVisionWidth * sizeof(uint16_t));
+        const int64_t rows_per_frame =
+            std::max<int64_t>(1, cfg.image_max_pixels / (media::kMistralFactor * media::kMistralFactor));
+        o.max_frames = static_cast<int>(std::clamp<int64_t>(capacity / rows_per_frame, 4, 32));
+        const int64_t pixels_per_frame =
+            std::min(cfg.image_max_pixels, std::max<int64_t>(media::kMistralFactor * media::kMistralFactor,
+                                                             capacity / o.max_frames * media::kMistralFactor *
+                                                                 media::kMistralFactor));
+        o.max_video_tokens = static_cast<int>(std::max<int64_t>(1, pixels_per_frame /
+                                                                       (media::kFactor * media::kFactor)));
+        o.max_pixels = pixels_per_frame * o.max_frames;
         return o;
     }
 
@@ -430,16 +446,6 @@ struct Vision::Impl {
         }
     }
 
-    // The video plan as the prompt and the keys need it.
-    static Plan video_plan(const media::VideoPlan& vp) {
-        Plan p;
-        p.grid = vp.grid;
-        p.frames = vp.frame_indices;
-        if (p.frames.size() % 2) p.frames.push_back(p.frames.back());   // the processor pads with the last (PQ:203-217)
-        for (double t : vp.timestamps) p.stamps.push_back(media::timestamp_text(t));
-        return p;
-    }
-
     // The bytes at an http(s) URL, the exact text as the key (blanks around it are not part of a URL).
     Result<FetchedBytes> remote(std::string_view url) const {
         while (!url.empty() && (url.back() == ' ' || url.back() == '\t' || url.back() == '\r' || url.back() == '\n'))
@@ -459,7 +465,7 @@ struct Vision::Impl {
         if (memo_find(content, plan)) return {};
         auto size = media::probe_image(std::span<const uint8_t>(b.data(), b.size()));
         if (!size) return "the answer is not a picture this server reads (" + size.error().message + ")";
-        auto ip = media::plan_image(size->width, size->height, image_options());
+        auto ip = media::plan_mistral_image(size->width, size->height, image_options());
         if (!ip) return ip.error().message;
         plan.grid = ip->grid;
         memo_put(content, plan);
@@ -574,13 +580,11 @@ bool Vision::prepare(chat::Prompt& prompt, const text::Tokenizer& tok, MediaBatc
         it.kind = part.kind;
         const bool image = part.kind == chat::MediaKind::image;
         const std::string name = part_name(part.kind, image ? ++n_images : ++n_videos);
-        if (!image && !m.video) {
-#ifdef _WIN32
-            err = {400, name + ": videos are not served: ffmpeg.exe and ffprobe.exe are not on this server's PATH", "invalid_image"};
-#else
-            err = {400, name + ": videos are not served: ffmpeg and ffprobe are not on this server's PATH", "invalid_image"};
-#endif
-            return false;
+        if (!image) {
+            if (!m.video) {
+                err = {400, name + ": video requires ffmpeg and ffprobe on the server PATH", "invalid_image"};
+                return false;
+            }
         }
         if (!m.fetch(part.value, name, it.bytes, err)) return false;
         it.content = chat::hash64(it.bytes.data(), it.bytes.size());
@@ -593,36 +597,44 @@ bool Vision::prepare(chat::Prompt& prompt, const text::Tokenizer& tok, MediaBatc
                     err = {400, name + ": the picture could not be read: " + size.error().message, "invalid_image"};
                     return false;
                 }
-                auto ip = media::plan_image(size->width, size->height, m.image_options());
+                auto ip = media::plan_mistral_image(size->width, size->height, m.image_options());
                 if (!ip) {
                     err = {400, name + ": " + ip.error().message, "invalid_image"};
                     return false;
                 }
                 plan.grid = ip->grid;
             } else {
-                auto v = media::preprocess_video_bytes(it.bytes);
-                if (!v) {
-                    err = {400, name + ": the video could not be read: " + v.error().message, "invalid_image"};
+                auto video = media::plan_mistral_video_bytes(it.bytes, m.video_options(), m.image_options());
+                if (!video) {
+                    err = {400, name + ": the video could not be read: " + video.error().message, "invalid_image"};
                     return false;
                 }
-                plan = Impl::video_plan(v->plan);
-                it.video = std::make_shared<media::VideoPatches>(std::move(*v));
+                plan.grid = video->image.grid;
+                plan.frames = video->sampling.frame_indices;
+                for (double timestamp : video->timestamps) plan.stamps.push_back(media::timestamp_text(timestamp));
             }
             m.memo_put(memo_key, plan);
         }
         it.grid = plan.grid;
         it.frames = std::move(plan.frames);
         it.stamps = std::move(plan.stamps);
-        if (it.grid.h % 2 || it.grid.w % 2 || it.grid.h < 2 || it.grid.w < 2 || it.grid.t < 1 ||
-            (image && it.grid.t != 1) || (!image && (it.stamps.size() != static_cast<size_t>(it.grid.t) ||
-                                                     it.frames.size() != 2 * static_cast<size_t>(it.grid.t)))) {
+        if (it.grid.h % 2 || it.grid.w % 2 || it.grid.h < 2 || it.grid.w < 2 || it.grid.t != 1) {
             err = {500, name + ": the media side gave an unexpected grid", "server_error"};
             return false;
         }
-        shapes[k] = {image ? 1 : it.grid.t, it.grid.h / 2, it.grid.w / 2, it.stamps};
+        if (image) {
+            shapes[k] = {1, it.grid.h / 2, it.grid.w / 2, {}};
+        } else {
+            if (it.frames.empty() || it.frames.size() != it.stamps.size() ||
+                it.frames.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+                err = {500, name + ": the video plan has inconsistent sampled frames", "server_error"};
+                return false;
+            }
+            shapes[k] = {static_cast<int32_t>(it.frames.size()), it.grid.h / 2, it.grid.w / 2, it.stamps};
+        }
     }
     std::string why;
-    if (!chat::expand_media(prompt, shapes, tok, batch.spans, &why)) {
+    if (!chat::expand_mistral_media(prompt, shapes, tok, batch.spans, &why)) {
         err = {500, why, "server_error"};
         return false;
     }
@@ -631,8 +643,8 @@ bool Vision::prepare(chat::Prompt& prompt, const text::Tokenizer& tok, MediaBatc
         const MediaItem& it = batch.items[s.media];
         const bool image = it.kind == chat::MediaKind::image;
         batch.keys.push_back(image ? span_hash(0, it.content, it.grid, 0, -1, -1)
-                                   : span_hash(1, it.content, it.grid, static_cast<int32_t>(s.group), it.frames[2 * s.group],
-                                               it.frames[2 * s.group + 1]));
+                                   : span_hash(1, it.content, it.grid, static_cast<int32_t>(s.group),
+                                               it.frames[s.group], -1));
         batch.rows += int64_t{s.gh} * s.gw;
     }
     std::lock_guard lock(m.stats_mu);
@@ -689,10 +701,12 @@ bool Vision::rows(MediaBatch& batch, std::vector<MediaRows>& out, VisionError& e
         for (size_t s = 0; s < n; ++s)
             if (batch.spans[s].media == k && !blocks[s]) missing.push_back(s);
         if (missing.empty()) continue;
-        // The patches: a picture decoded now; a video unless prepare() decoded it.
+        // Decode only on cache misses, after the request's total row count has been checked.
         const auto tp = Clock::now();
-        media::Patches picture;
-        const media::Patches* patches = nullptr;
+        media::MistralPatches picture;
+        std::shared_ptr<media::MistralVideoPatches> video;
+        const float* patches = nullptr;
+        media::Grid g;
         if (image) {
             auto img = media::decode_image(it.bytes);
             if (!img) {
@@ -700,30 +714,35 @@ bool Vision::rows(MediaBatch& batch, std::vector<MediaRows>& out, VisionError& e
                 account();
                 return false;
             }
-            auto p = media::preprocess_image(*img, m.image_options());
-            if (!p) {
-                err = {400, name + ": " + p.error().message, "invalid_image"};
+            auto processed = media::preprocess_mistral_image(*img, m.image_options());
+            if (!processed) {
+                err = {400, name + ": " + processed.error().message, "invalid_image"};
                 account();
                 return false;
             }
-            picture = std::move(*p);
-            patches = &picture;
+            picture = std::move(*processed);
+            g = picture.grid;
+            patches = picture.values.get();
         } else {
-            if (!it.video) {
-                auto v = media::preprocess_video_bytes(it.bytes);
-                if (!v) {
-                    err = {400, name + ": the video could not be read: " + v.error().message, "invalid_image"};
+            if (!video) {
+                auto processed =
+                    media::preprocess_mistral_video_bytes(it.bytes, m.video_options(), m.image_options());
+                if (!processed) {
+                    err = {400, name + ": the video could not be decoded: " + processed.error().message,
+                           "invalid_image"};
                     account();
                     return false;
                 }
-                it.video = std::make_shared<media::VideoPatches>(std::move(*v));
+                video = std::make_shared<media::MistralVideoPatches>(std::move(*processed));
             }
-            patches = &it.video->patches;
+            g = video->image.grid;
+            patches = video->values.get();
         }
         prep_ms += ms_since(tp);
-        const media::Grid g = patches->grid;
         if (g.t != it.grid.t || g.h != it.grid.h || g.w != it.grid.w ||
-            patches->rows != int64_t{g.t} * g.h * g.w) {
+            (image && picture.rows != int64_t{g.t} * g.h * g.w) ||
+            (!image && (video->frame_indices != it.frames || video->timestamps.size() != it.frames.size() ||
+                        video->rows_per_frame != int64_t{g.h} * g.w))) {
             err = {500, name + ": the decoded grid differs from the planned one", "server_error"};
             account();
             return false;
@@ -762,7 +781,7 @@ bool Vision::rows(MediaBatch& batch, std::vector<MediaRows>& out, VisionError& e
                 ++j;
             }
             const auto tt = Clock::now();
-            Result<void> r = m.worker->run(patches->values.get() + int64_t{g0} * per_group * media::kRowValues, grids, outs);
+            Result<void> r = m.worker->run(patches + int64_t{g0} * per_group * media::kMistralRowValues, grids, outs);
             tower_ms += ms_since(tt);
             ++calls;
             if (!r) {

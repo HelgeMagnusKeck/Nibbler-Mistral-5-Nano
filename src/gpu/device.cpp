@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <mutex>
 #include <vector>
 
 #include "src/gpu/gpu.h"
@@ -23,6 +24,8 @@ namespace fp4::gpu {
 namespace {
 
 DeviceInfo g_device;
+std::mutex g_start_mu;
+bool g_started = false;
 uint64_t g_ballast = 0;   // dev_share_free's ballast (gpu.h), held until the process ends
 #ifdef _WIN32
 HANDLE g_power_request = nullptr;   // lives until the process ends
@@ -146,6 +149,8 @@ Result<DriverVersions> check_driver() {
 }
 
 Result<DeviceInfo> start(const StartOptions& options) {
+    std::lock_guard lock(g_start_mu);
+    if (g_started) return g_device;
     const auto versions = check_driver();
     if (!versions) return std::unexpected(versions.error());
     const int driver = versions->driver, runtime = versions->runtime;
@@ -243,6 +248,7 @@ Result<DeviceInfo> start(const StartOptions& options) {
     FP4_TRY(detail::start_memory(d));
     g_device = d;
 #endif
+    g_started = true;
     return d;
 }
 

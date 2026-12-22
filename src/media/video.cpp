@@ -1,8 +1,6 @@
-// video.cpp - a video becomes the vision tower's input as Qwen3VLVideoProcessor makes it: frames counted and timed as
-// torchcodec's exact scan does (ffprobe's packet list), sampled at 2 per second, resized with one size for all
-// frames (the video smart_resize), paired in time; plus the timestamp of each pair that the prompt shows.
-// ffprobe and ffmpeg run as child processes; the sampled frames come back as PPM through a pipe and are resized as
-// they arrive, so a long video never sits in memory decoded.
+// video.cpp - ffprobe counts and times frames; ffmpeg samples and resizes them once. Qwen pairs those frames for its
+// temporal tower, while Mistral preprocesses each as a still image with its own timestamp. Decoded frames arrive as
+// PPM through a pipe, so a long video never sits in memory decoded.
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -221,7 +219,7 @@ Result<VideoInfo> probe_video(std::string_view path, uint32_t timeout_ms) {
     return info;
 }
 
-Result<VideoPatches> preprocess_video(std::string_view path, const VideoOptions& o) {
+Result<VideoFrames> decode_video_frames(std::string_view path, const VideoOptions& o) {
     if (detail::ffmpeg_exe().empty()) return fail("ffmpeg is not on PATH");
     auto info = probe_video(path, std::min<uint32_t>(o.timeout_ms, 60'000));
     if (!info) return std::unexpected(info.error());
@@ -231,7 +229,7 @@ Result<VideoPatches> preprocess_video(std::string_view path, const VideoOptions&
     auto plan = plan_video(*info, o);
     if (!plan) return std::unexpected(plan.error());
 
-    VideoPatches out;
+    VideoFrames out;
     out.info = *info;
     out.plan = std::move(*plan);
     const size_t n = out.plan.frame_indices.size();
@@ -287,9 +285,29 @@ Result<VideoPatches> preprocess_video(std::string_view path, const VideoOptions&
     out.missing_frames = int(n - got);
     for (size_t k = got; k < n; ++k)
         std::memcpy(frames.data() + k * frame_bytes, frames.data() + (got - 1) * frame_bytes, frame_bytes);
+    out.rgb = std::move(frames);
+    return out;
+}
+
+Result<VideoFrames> decode_video_frames_bytes(std::span<const uint8_t> bytes, const VideoOptions& o) {
+    if (bytes.empty()) return fail("empty video");
+    detail::TempFile file;
+    if (auto w = file.write(bytes); !w) return std::unexpected(w.error());
+    return decode_video_frames(detail::narrow(file.path()), o);
+}
+
+Result<VideoPatches> preprocess_video(std::string_view path, const VideoOptions& o) {
+    auto frames = decode_video_frames(path, o);
+    if (!frames) return std::unexpected(frames.error());
+    VideoPatches out;
+    out.info = frames->info;
+    out.plan = std::move(frames->plan);
+    out.missing_frames = frames->missing_frames;
+    const size_t n = out.plan.frame_indices.size();
+    const size_t frame_bytes = size_t(out.plan.width) * out.plan.height * 3;
 
     std::vector<const uint8_t*> ptrs;
-    for (size_t k = 0; k < n; ++k) ptrs.push_back(frames.data() + k * frame_bytes);
+    for (size_t k = 0; k < n; ++k) ptrs.push_back(frames->rgb.data() + k * frame_bytes);
     while (ptrs.size() % kTemporalPatch) ptrs.push_back(ptrs.back());   // an odd count repeats the last frame
 
     Patches& p = out.patches;
@@ -307,6 +325,84 @@ Result<VideoPatches> preprocess_video_bytes(std::span<const uint8_t> bytes, cons
     detail::TempFile file;
     if (auto w = file.write(bytes); !w) return std::unexpected(w.error());
     return preprocess_video(detail::narrow(file.path()), o);
+}
+
+Result<MistralVideoPlan> plan_mistral_video(std::string_view path, const VideoOptions& video_options,
+                                            const MistralImageOptions& image_options) {
+    auto info = probe_video(path, std::min<uint32_t>(video_options.timeout_ms, 60'000));
+    if (!info) return std::unexpected(info.error());
+    if (int64_t(info->width) * info->height > video_options.max_input_pixels)
+        return fail("video frames of {}x{} pixels: above the limit of {}", info->width, info->height,
+                    video_options.max_input_pixels);
+    auto sampling = plan_video(*info, video_options);
+    if (!sampling) return std::unexpected(sampling.error());
+    auto image = plan_mistral_image(sampling->width, sampling->height, image_options);
+    if (!image) return std::unexpected(image.error());
+
+    MistralVideoPlan out;
+    out.info = *info;
+    out.sampling = std::move(*sampling);
+    out.image = *image;
+    const double fps = out.info.fps > 0 ? out.info.fps : 24.0;
+    for (int64_t index : out.sampling.frame_indices) out.timestamps.push_back(double(index) / fps);
+    return out;
+}
+
+Result<MistralVideoPlan> plan_mistral_video_bytes(std::span<const uint8_t> bytes,
+                                                  const VideoOptions& video_options,
+                                                  const MistralImageOptions& image_options) {
+    if (bytes.empty()) return fail("empty video");
+    detail::TempFile file;
+    if (auto w = file.write(bytes); !w) return std::unexpected(w.error());
+    return plan_mistral_video(detail::narrow(file.path()), video_options, image_options);
+}
+
+Result<MistralVideoPatches> preprocess_mistral_video(std::string_view path, const VideoOptions& video_options,
+                                                     const MistralImageOptions& image_options) {
+    auto frames = decode_video_frames(path, video_options);
+    if (!frames) return std::unexpected(frames.error());
+    if (frames->plan.frame_indices.empty()) return fail("video has no sampled frames");
+    auto image = plan_mistral_image(frames->plan.width, frames->plan.height, image_options);
+    if (!image) return std::unexpected(image.error());
+
+    MistralVideoPatches out;
+    out.image = *image;
+    out.frame_indices = frames->plan.frame_indices;
+    out.info = frames->info;
+    out.missing_frames = frames->missing_frames;
+    const double fps = out.info.fps > 0 ? out.info.fps : 24.0;
+    for (int64_t index : out.frame_indices) out.timestamps.push_back(double(index) / fps);
+
+    out.rows_per_frame = int64_t(out.image.grid.h) * out.image.grid.w;
+    if (out.rows_per_frame <= 0 ||
+        uint64_t(out.rows_per_frame) > std::numeric_limits<size_t>::max() / kMistralRowValues)
+        return fail("invalid Mistral video frame grid");
+    const size_t values_per_frame = size_t(out.rows_per_frame) * kMistralRowValues;
+    if (out.frame_indices.size() > std::numeric_limits<size_t>::max() / values_per_frame)
+        return fail("Mistral video patch array is too large");
+    const size_t frame_bytes = size_t(frames->plan.width) * frames->plan.height * 3;
+    out.values = std::make_unique_for_overwrite<float[]>(values_per_frame * out.frame_indices.size());
+
+    Image frame;
+    frame.width = frames->plan.width;
+    frame.height = frames->plan.height;
+    for (size_t i = 0; i < out.frame_indices.size(); ++i) {
+        const uint8_t* begin = frames->rgb.data() + i * frame_bytes;
+        frame.rgb.assign(begin, begin + frame_bytes);
+        std::span<float> dst(out.values.get() + i * values_per_frame, values_per_frame);
+        if (auto written = write_mistral_image_patches(frame, out.image, dst); !written)
+            return std::unexpected(written.error());
+    }
+    return out;
+}
+
+Result<MistralVideoPatches> preprocess_mistral_video_bytes(std::span<const uint8_t> bytes,
+                                                           const VideoOptions& video_options,
+                                                           const MistralImageOptions& image_options) {
+    if (bytes.empty()) return fail("empty video");
+    detail::TempFile file;
+    if (auto w = file.write(bytes); !w) return std::unexpected(w.error());
+    return preprocess_mistral_video(detail::narrow(file.path()), video_options, image_options);
 }
 
 }  // namespace fp4::media

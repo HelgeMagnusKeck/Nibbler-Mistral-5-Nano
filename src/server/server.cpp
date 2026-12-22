@@ -146,10 +146,8 @@ void send_error(net::Response& res, int status, std::string_view type, std::stri
     send_json(res, status, error_body(type, message, code, {}, !code.empty()));
 }
 
-// Mistral 5 Nano is served for text only (src/chat refuses image and video parts): /health, /props and /v1/models
-// say so, and tool results' pictures stay as the client sent them.
-ApiServer::Impl::Impl(const ServerConfig& c, Engine& e, const text::Tokenizer& t)
-    : cfg(c), engine(e), tok(t), encoder(t), metrics(unix_now()), since(unix_now()), http(net_config(c)) {
+ApiServer::Impl::Impl(const ServerConfig& c, Engine& e, const text::Tokenizer& t, Vision* v)
+    : cfg(c), engine(e), tok(t), vision(v), encoder(t), metrics(unix_now()), since(unix_now()), http(net_config(c)) {
     n_ctx = engine.status().n_ctx;
     // The server's own names for the Host check: the listen address, the loopback names, this PC's name (and its
     // mDNS name); host.docker.internal when containers can reach it (bound beyond loopback).
@@ -332,7 +330,7 @@ void ApiServer::Impl::props(net::Response& res) {
     j.end_obj().end_obj();
     j.kv_int("total_slots", st.total_slots).kv("model_alias", cfg.model_id);
     j.kv("chat_template", "mistral tekken v15 encoder (src/chat)");
-    j.key("modalities").obj().kv_bool("vision", false).kv_bool("video", false).end_obj();
+    j.key("modalities").obj().kv_bool("vision", vision && vision->images()).kv_bool("video", vision && vision->video()).end_obj();
     j.kv_bool("models_autoload", false).kv_bool("is_sleeping", false);
     j.key("chat_template_caps").obj().kv_bool("supports_tool_calls", true).kv_bool("supports_parallel_tool_calls", true);
     j.kv_bool("supports_reasoning_effort", true).kv_bool("supports_system_role", true);
@@ -392,7 +390,10 @@ void ApiServer::Impl::models(net::Response& res, std::string_view id) {
     r.obj().kv("id", cfg.model_id).kv("object", "model").kv_int("created", static_cast<int64_t>(since)).kv("owned_by", "nibbler");
     r.key("status").obj().kv("value", "loaded").end_obj().kv_bool("asleep", false);
     r.key("meta").obj().kv_int("n_ctx", n_ctx).end_obj();
-    r.key("architecture").obj().key("input_modalities").arr().str("text").end_arr();
+    r.key("architecture").obj().key("input_modalities").arr().str("text");
+    if (vision && vision->images()) r.str("image");
+    if (vision && vision->video()) r.str("video");
+    r.end_arr();
     r.key("output_modalities").arr().str("text").end_arr().end_obj().end_obj();
     if (!id.empty()) {
         if (id != cfg.model_id)
@@ -424,8 +425,9 @@ void ApiServer::Impl::metrics_route(net::Response& res) {
     j.kv_int("snapshots_thinned", c.snapshots_thinned).kv_int("snapshots_dropped", c.snapshots_dropped);
     j.kv_int("divergences", c.divergences).kv_int("divergence_tokens_lost", c.divergence_tokens_lost);
     j.kv_int("divergence_last_at", c.divergence_last_at).kv_int("divergence_last_ideal", c.divergence_last_ideal).end_obj();
-    // the Qwen server's image counters, as a stub of the same name: text only
-    j.key("vision").obj().kv_bool("images", false).kv_bool("video", false).kv_bool("image_fetch", false).end_obj();
+    j.key("vision").obj().kv_bool("images", vision && vision->images())
+        .kv_bool("video", vision && vision->video())
+        .kv_bool("image_fetch", vision && vision->image_fetch()).end_obj();
     j.end_obj();
     send_json(res, 200, metrics.json(engine_json));
 }
@@ -551,6 +553,14 @@ void ApiServer::Impl::apply_template(net::Request& req, net::Response& res) {
     // the order of the tools as the generating routes render it
     const json::Value arranged = arrange_tools(*root, members, items);
     if (!encoder.encode(arranged, prompt, &err, {.want_text = true})) return send_error(res, 400, "invalid_request_error", err);
+    if (vision) {
+        MediaBatch batch;
+        VisionError ve;
+        if (!vision->prepare(prompt, tok, batch, ve))
+            return send_error(res, ve.status, "invalid_request_error", ve.message, ve.code);
+    } else if (!prompt.media.empty()) {
+        return send_error(res, 400, "invalid_request_error", "image input is not enabled on this server", "invalid_image");
+    }
     std::string s;
     JsonOut(s).obj().kv("prompt", prompt.text).kv_int("token_count", static_cast<int64_t>(prompt.ids.size())).end_obj();
     send_json(res, 200, s);
@@ -594,8 +604,8 @@ void ApiServer::Impl::detokenize(net::Request& req, net::Response& res) {
     send_json(res, 200, s);
 }
 
-ApiServer::ApiServer(const ServerConfig& config, Engine& engine, const text::Tokenizer& tok)
-    : impl_(std::make_unique<Impl>(config, engine, tok)) {}
+ApiServer::ApiServer(const ServerConfig& config, Engine& engine, const text::Tokenizer& tok, Vision* vision)
+    : impl_(std::make_unique<Impl>(config, engine, tok, vision)) {}
 
 ApiServer::~ApiServer() { stop(0); }
 

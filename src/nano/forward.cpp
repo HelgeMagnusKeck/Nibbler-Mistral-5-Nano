@@ -39,7 +39,7 @@ constexpr int kIdxW = 128, kIdxQ = 256;
 constexpr size_t kScoreBudget = size_t{256} << 20;   // kern/dsa prompt scores [rows][context] f32: rows per launch
 
 struct Sizes {
-    size_t R, x, fproj, bmid, f3072, fz, wts, flat, lat16, fh, a16, fy, rn, logits, gdp, tab;
+    size_t R, vision_splices, x, fproj, bmid, f3072, fz, wts, flat, lat16, fh, a16, fy, rn, logits, gdp, tab;
     size_t work = 0;                                 // one region for fproj | bmid, a16 and the MTP's mcat, mx (create())
     size_t kv, ikc, iks, fidx, dsc;                  // kern/dsa caches (all attention layers) and work memory
     size_t mh = 0, mcat = 0, m3072 = 0;              // the MTP head's
@@ -54,7 +54,7 @@ struct Sizes {
     size_t shd = 0;                                  // decode's shared expert on its own graph branch: its rows
     int piece = 64;                                  // rows per kern/dsa prompt launch
     size_t total() const {
-        return align_up(R) + 3 * align_up(x) + align_up(work) + 2 * align_up(f3072) + align_up(fz) + align_up(wts) +
+        return align_up(R) + align_up(vision_splices) + 3 * align_up(x) + align_up(work) + 2 * align_up(f3072) + align_up(fz) + align_up(wts) +
                align_up(flat) + align_up(lat16) + align_up(fh) + align_up(fy) + align_up(rn) + align_up(logits) +
                align_up(gdp) + align_up(tab) + align_up(kv) + align_up(ikc) + align_up(iks) + align_up(fidx) + align_up(dsc) + align_up(mh) +
                3 * align_up(m3072) + align_up(hot) + align_up(hot_ids) + align_up(snap) + align_up(pids) + align_up(grp) +
@@ -112,6 +112,7 @@ Sizes sizes(const ForwardOptions& o) {
     const size_t B = static_cast<size_t>(banks_of(o)), D = static_cast<size_t>(drows_of(o)), P1 = static_cast<size_t>(wmax_of(o));
     Sizes z;
     z.R = C * kStreams * kDim * 2;
+    z.vision_splices = static_cast<size_t>(o.max_chunk) * sizeof(k::VisionSplice);
     z.x = C * kDim * 2;
     z.fproj = C * static_cast<size_t>(std::max({kGdpIn, kDenseHidden, kDsaIn, kExpertHidden})) * 4;
     z.bmid = C * static_cast<size_t>(std::max({kGdpGate, kHeads * kHeadDim, kDenseHidden, kExpertHidden})) * 2;
@@ -280,6 +281,7 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
         f->field = static_cast<type>(*p_);                   \
     } while (0)
     FP4_DEV(R_, uint16_t*, z.R, "forward: streams");
+    FP4_DEV(vision_splices_, k::VisionSplice*, z.vision_splices, "forward: vision splice rows");
     FP4_DEV(xa_, uint16_t*, z.x, "forward: reads");
     FP4_DEV(xs_, uint16_t*, z.x, "forward: reads");
     FP4_DEV(xf_, uint16_t*, z.x, "forward: reads");
@@ -623,11 +625,23 @@ Result<void> Forward::restore(int slot, int k) {
     return {};
 }
 
-Result<void> Forward::run(int slot, std::span<const int32_t> ids, int logit_rows) {
+Result<void> Forward::run(int slot, std::span<const int32_t> ids, int logit_rows, std::span<const VisionRows> media) {
     const int n = static_cast<int>(ids.size());
     if (n == 0) return {};
     if (slot < 0 || slot >= o_.slots) return fail("slot {} of {}", slot, o_.slots);
-    if (n == 1) return step(std::span<const int>(&slot, 1), ids);
+    if (w_->first_block() > 0 && !media.empty()) return fail("vision embeddings require a model slice that starts at block 0");
+    int64_t previous_end = -1;
+    for (size_t i = 0; i < media.size(); ++i) {
+        const VisionRows& image = media[i];
+        if (image.cell < 0 || image.gh < 1 || image.gw < 1 || image.rows == nullptr)
+            return fail("image {} has an invalid cell, grid, or embedding pointer", i);
+        const int64_t row_stride = int64_t{image.gw} + 1;
+        const int64_t end = int64_t{image.cell} + int64_t{image.gh - 1} * row_stride + image.gw;
+        if (image.cell <= previous_end || end >= o_.max_context)
+            return fail("image {} overlaps another image or extends past the context", i);
+        previous_end = end;
+    }
+    if (n == 1 && media.empty()) return step(std::span<const int>(&slot, 1), ids);
     if (wrow_[static_cast<size_t>(slot)] >= 0) return fail("slot {}: accept() the windowed step first", slot);
     const int p = pos_[static_cast<size_t>(slot)];
     if (p + n > o_.max_context) return fail("context of {} tokens is more than the {} this Forward holds", p + n, o_.max_context);
@@ -637,7 +651,7 @@ Result<void> Forward::run(int slot, std::span<const int32_t> ids, int logit_rows
         const int c = std::min(o_.max_chunk, n - done);
         const int left = n - done - c;   // rows after this chunk
         const int lr = std::max(0, logit_rows - left);   // kept rows inside this chunk
-        FP4_TRY(chunk(slot, ids.data() + done, c, std::min(lr, c)));
+        FP4_TRY(chunk(slot, ids.data() + done, c, std::min(lr, c), media));
         done += c;
     }
     logit_rows_ = logit_rows;
@@ -752,9 +766,26 @@ void Forward::prof_flush(int n) {
 
 // Rows of this chunk: positions pos_ .. pos_ + n - 1. Logits for its last `logit_rows` rows go to the first rows of
 // logits_ that the chunks of one run() have not filled yet (a run longer than one chunk keeps rows of the last ones).
-Result<void> Forward::chunk(int slot, const int32_t* ids, int n, int logit_rows) {
+Result<void> Forward::chunk(int slot, const int32_t* ids, int n, int logit_rows, std::span<const VisionRows> media) {
     // ids_ is read by the embedding kernel; the stream is idle here (the previous chunk ended with a sync)
     std::memcpy(ids_, ids, static_cast<size_t>(n) * 4);
+    std::vector<k::VisionSplice> splices;
+    if (!media.empty()) {
+        const int64_t begin = pos_[static_cast<size_t>(slot)];
+        const int64_t end = begin + n;
+        for (const VisionRows& image : media)
+            for (int32_t y = 0; y < image.gh; ++y)
+                for (int32_t x = 0; x < image.gw; ++x) {
+                    const int64_t token = int64_t{image.cell} + int64_t{y} * (int64_t{image.gw} + 1) + x;
+                    if (token < begin || token >= end) continue;
+                    const size_t row = static_cast<size_t>(y) * image.gw + x;
+                    splices.push_back({static_cast<int32_t>(token - begin), image.rows + row * kDim});
+                }
+        if (splices.size() > static_cast<size_t>(n)) return fail("image splice rows exceed the prompt chunk");
+        if (!splices.empty())
+            FP4_TRY(cu(cudaMemcpyAsync(vision_splices_, splices.data(), splices.size() * sizeof(k::VisionSplice),
+                                       cudaMemcpyHostToDevice, s_), "copy vision splice rows"));
+    }
     if (w_->first_block() > 0) {
         if (!input_streams) return fail("a model slice that starts after block 0 needs input_streams");
         FP4_TRY(cu(cudaMemcpyAsync(R_, input_streams, static_cast<size_t>(n) * kStreams * kDim * 2, cudaMemcpyHostToDevice, s_), "input streams"));
@@ -763,7 +794,7 @@ Result<void> Forward::chunk(int slot, const int32_t* ids, int n, int logit_rows)
         g_prof->on = true, g_prof->k = 0, g_prof->in_mtp = false;
         prof_mark("(chunk start)");
     }
-    FP4_TRY(pass(n, logit_rows, false, slot));
+    FP4_TRY(pass(n, logit_rows, false, slot, 1, 0, static_cast<int>(splices.size())));
     FP4_TRY(cu(cudaStreamSynchronize(s_), "forward chunk"));
     pos_[static_cast<size_t>(slot)] += n;
     if (g_prof) g_prof->in_mtp = true;
@@ -1044,7 +1075,7 @@ void Forward::probe_moe_input(int kind, int moe, int n, const uint16_t* x, int l
         if (b.ffn == Ffn::moe && b.moe == moe) return probe.input(kind, b.ffn_tensors, n, x, ld, K);
 }
 
-Result<void> Forward::pass(int n, int logit_rows, bool decode, int slot, int window, int nseq) {
+Result<void> Forward::pass(int n, int logit_rows, bool decode, int slot, int window, int nseq, int vision_splices) {
     const Weights& W = *w_;
     const Config& c = W.config;
     cudaStream_t s = s_;
@@ -1089,6 +1120,8 @@ Result<void> Forward::pass(int n, int logit_rows, bool decode, int slot, int win
     };
     if (W.first_block() == 0) {
         FP4_TRY(cu(k::embed(W.embed, ids_, n, R_, s), "embed"));
+        if (!decode && vision_splices > 0)
+            FP4_TRY(cu(k::splice_vision(R_, vision_splices_, vision_splices, s), "splice vision embeddings"));
         mark("embed");
         FP4_TRY(probe_streams(-1));
     }

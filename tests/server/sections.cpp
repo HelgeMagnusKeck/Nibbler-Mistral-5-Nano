@@ -244,7 +244,7 @@ void test_errors(const text::Tokenizer& tok) {
         {"blank model", chat_body("hi", "\"model\": \" \""), 404, "model"},
         {"model not a string", chat_body("hi", "\"model\": 5"), 404, "model"},
         {"unknown role", "{\"messages\": [{\"role\": \"wizard\", \"content\": \"hi\"}]}", 400, "role"},
-        {"image part", "{\"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"image_url\", \"image_url\": {\"url\": \"data:,\"}}]}]}", 400, "images"},
+        {"image part", "{\"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"image_url\", \"image_url\": {\"url\": \"data:,\"}}]}]}", 400, "image input"},
         {"tool_choice required without tools", chat_body("hi", "\"tool_choice\": \"required\""), 400, ""},
         {"tool without a name", chat_body("hi", "\"tools\": [{\"type\": \"function\", \"function\": {\"description\": \"x\"}}]"), 400, ""},
         {"raw prompt list of two", "{\"prompt\": [\"a\", \"b\"]}", 400, "prompt", "/v1/completions"},

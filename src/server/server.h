@@ -1,7 +1,7 @@
 // server.h - the HTTP API of the engine (docs/spec/14-api-compat.md): OpenAI chat and text completions, Anthropic
 // Messages and OpenAI Responses, streamed or not, with tools, reasoning effort, the answer room, logprobs, stop
 // strings and cancellation, and the status routes llmtop, the speed test and the controller read (/health, /props,
-// /slots, /metrics, /api/monitor), for Mistral 5 Nano (text only: images and video are refused). Built on fp4_net,
+// /slots, /metrics, /api/monitor), for Mistral 5 Nano (images supported, video refused). Built on fp4_net,
 // fp4_chat and an Engine (engine_api.h): the Nano engine (src/nano) or the FakeEngine.
 #pragma once
 
@@ -16,6 +16,8 @@
 #include "src/text/tokenizer.h"
 
 namespace fp4::server {
+
+class Vision;
 
 // The product version, as released: /props (build_info and nibbler.version) and the first line of nibbler --help.
 // tools/release/package.ps1 -Version writes the same number into package.json; keep the two equal.
@@ -47,8 +49,8 @@ struct ServerConfig {
 
 class ApiServer {
 public:
-    // `engine` and `tok` must outlive the server. Text only: images and video are refused (src/chat).
-    ApiServer(const ServerConfig& config, Engine& engine, const text::Tokenizer& tok);
+    // `engine`, `tok`, and the optional vision path must outlive the server.
+    ApiServer(const ServerConfig& config, Engine& engine, const text::Tokenizer& tok, Vision* vision = nullptr);
     ~ApiServer();
     ApiServer(const ApiServer&) = delete;
     ApiServer& operator=(const ApiServer&) = delete;

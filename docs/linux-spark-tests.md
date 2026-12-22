@@ -209,6 +209,19 @@ for t in kern_gdn_tests kern_qsa_tests vision_kernels; do
   bash tools/gpu.sh -t 300 $b/$t > $t.log 2>&1; echo "$t: exit $?"; done
 ```
 
+For Mistral 5 Nano's image tower, with its checkpoint available and NumPy installed for Python:
+
+```bash
+export MISTRAL_MODEL_DIR=/path/to/mistral-5-nano
+python3 tools/vision/mistral_ref.py --model-dir "$MISTRAL_MODEL_DIR"
+bash build.sh mistral-vision all mistral_vision_tower
+bash tools/gpu.sh "$HOME/nibbler-build/source/mistral-vision/bin/mistral_vision_tower" --model-dir "$MISTRAL_MODEL_DIR"
+```
+
+Use the binary path printed by `build.sh` if the source tree is not under `/mnt/c`. The test checks the 256x256 blue
+image's preprocessed patches and the projected BF16 embeddings against the NumPy golden; the maximum absolute
+embedding error must be below `1e-2`.
+
 Skip seven programs: they need the checkpoint their stored references were made with, RadixArk's 11-shard
 checkpoint, which Nibbler no longer installs. They find each tensor by the shard and offset that
 `docs/spec/tensors-main.tsv` lists for it, and NVIDIA's checkpoint (4 shards, the one the installer puts in place)

@@ -1,7 +1,5 @@
-# The server component: the HTTP API of S14 on fp4_net and fp4_chat for Mistral 5 Nano (text only), the engine
-# interface (engine_api.h), the FakeEngine, the dashboard page and nibbler.exe (Linux: nibbler). The Qwen server's
-# vision path (vision.cpp, fetch.cpp, fetch_linux.cpp, tool_images.cpp, gpu_tower.cpp and their headers) stays in the
-# folder and is not built.
+# The server component: the HTTP API of S14 on fp4_net and fp4_chat for Mistral 5 Nano, its image path, the engine
+# interface (engine_api.h), the FakeEngine, the dashboard page and nibbler.exe (Linux: nibbler).
 
 # The dashboard page (GET /, /dashboard) is compiled in: embed.cmake writes its bytes into a generated header.
 set(FP4_DASHBOARD_H "${CMAKE_CURRENT_BINARY_DIR}/generated/dashboard_html.h")
@@ -23,6 +21,9 @@ add_library(fp4_server STATIC
     dialects.cpp
     tool_order.cpp
     writers.cpp
+    vision.cpp
+    fetch.cpp
+    tool_images.cpp
     dialects.h
     tool_order.h
     writers.h
@@ -38,10 +39,13 @@ add_library(fp4_server STATIC
     "${FP4_DASHBOARD_H}"
 )
 target_include_directories(fp4_server PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_link_libraries(fp4_server PUBLIC fp4_media)
 if(WIN32)
-target_link_libraries(fp4_server PUBLIC fp4_net fp4_chat fp4_json fp4_text bcrypt synchronization)
+    target_link_libraries(fp4_server PUBLIC fp4_net fp4_chat fp4_json fp4_text bcrypt synchronization winhttp)
 else()
-    target_link_libraries(fp4_server PUBLIC fp4_net fp4_chat fp4_json fp4_text)
+    find_package(CURL REQUIRED)
+    target_sources(fp4_server PRIVATE fetch_linux.cpp)
+    target_link_libraries(fp4_server PUBLIC fp4_net fp4_chat fp4_json fp4_text CURL::libcurl)
 endif()
 
 # nibbler.exe: the Mistral 5 Nano engine when src/nano is part of the build (a generator expression: it is added after

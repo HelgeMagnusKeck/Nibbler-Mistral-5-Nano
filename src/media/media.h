@@ -1,6 +1,6 @@
 // media.h - pictures and videos in, the vision tower's input out: decoding (stb_image; ffmpeg.exe as a child process
-// for the rest), base64 and data: URLs, and the preprocessing of Qwen4's processor (smart_resize, torchvision's
-// antialiased bicubic, normalisation, patch rows grouped by 2x2 merge windows). Rules: docs/spec/17-media-input.md.
+// for the rest), base64 and data: URLs, and image preprocessing for Qwen4 and Mistral 5 Nano. Rules:
+// docs/spec/17-media-input.md.
 #pragma once
 
 #include <cstdint>
@@ -20,6 +20,11 @@ inline constexpr int kMerge = 2;           // vision_config.spatial_merge_size
 inline constexpr int kFactor = kPatch * kMerge;                               // sizes are multiples of 32
 inline constexpr int kRowValues = 3 * kTemporalPatch * kPatch * kPatch;       // 1536 floats per patch row
 inline constexpr int kRowsPerToken = kMerge * kMerge;                         // 4 patch rows per vision token
+
+inline constexpr int kMistralPatch = 14;
+inline constexpr int kMistralMerge = 2;
+inline constexpr int kMistralFactor = kMistralPatch * kMistralMerge;
+inline constexpr int kMistralRowValues = 3 * kMistralPatch * kMistralPatch;
 
 // ------------------------------------------------------------------------------------------------ decoding
 
@@ -104,6 +109,29 @@ Result<Patches> preprocess_image(const Image& image, const ImageOptions& options
 // for this picture's size.
 Result<void> write_image_patches(const Image& image, const ImagePlan& plan, std::span<float> out);
 
+struct MistralImageOptions {
+    int64_t max_pixels = 1540ll * 1540;
+};
+
+struct MistralImagePlan {
+    Grid grid;
+    int width = 0;
+    int height = 0;
+};
+
+struct MistralPatches {
+    std::unique_ptr<float[]> values;
+    int64_t rows = 0;
+    Grid grid;
+    int width = 0;
+    int height = 0;
+    std::span<const float> span() const { return {values.get(), size_t(rows) * kMistralRowValues}; }
+};
+
+Result<MistralImagePlan> plan_mistral_image(int width, int height, const MistralImageOptions& options = {});
+Result<MistralPatches> preprocess_mistral_image(const Image& image, const MistralImageOptions& options = {});
+Result<void> write_mistral_image_patches(const Image& image, const MistralImagePlan& plan, std::span<float> out);
+
 // ------------------------------------------------------------------------------------------------ videos
 
 struct VideoInfo {
@@ -139,6 +167,30 @@ struct VideoPlan {
     int64_t tokens_per_step() const { return int64_t(grid.h) * grid.w / kRowsPerToken; }   // per timestamp
 };
 
+struct VideoFrames {
+    VideoPlan plan;
+    VideoInfo info;
+    std::vector<uint8_t> rgb;   // sampled, resized RGB frames, contiguous in plan order
+    int missing_frames = 0;
+};
+
+struct MistralVideoPlan {
+    VideoPlan sampling;
+    MistralImagePlan image;
+    std::vector<double> timestamps;   // seconds, one per sampled frame
+    VideoInfo info;
+};
+
+struct MistralVideoPatches {
+    MistralImagePlan image;                  // one still-image grid, shared by every sampled frame
+    std::vector<int64_t> frame_indices;      // sampled source frames
+    std::vector<double> timestamps;          // seconds, one per frame
+    std::unique_ptr<float[]> values;         // frame-major [frame][rows_per_frame][588]
+    int64_t rows_per_frame = 0;
+    VideoInfo info;
+    int missing_frames = 0;
+};
+
 // Qwen3-VL's video smart_resize for `frames` sampled frames.
 Result<ImageSize> smart_resize_video(int frames, int height, int width, int64_t min_pixels, int64_t max_pixels);
 // The all-frames pixel budget smart_resize_video gets (applies cap_pixels_per_frame).
@@ -151,6 +203,14 @@ std::string timestamp_text(double seconds);
 Result<VideoInfo> probe_video(std::string_view path, uint32_t timeout_ms = 30'000);
 Result<VideoPlan> plan_video(const VideoInfo& info, const VideoOptions& options = {});
 
+// Decodes the planned frames once, resized to VideoPlan::width x VideoPlan::height.
+Result<VideoFrames> decode_video_frames(std::string_view path, const VideoOptions& options = {});
+Result<VideoFrames> decode_video_frames_bytes(std::span<const uint8_t> bytes, const VideoOptions& options = {});
+Result<MistralVideoPlan> plan_mistral_video(std::string_view path, const VideoOptions& video_options,
+                                            const MistralImageOptions& image_options);
+Result<MistralVideoPlan> plan_mistral_video_bytes(std::span<const uint8_t> bytes, const VideoOptions& video_options,
+                                                  const MistralImageOptions& image_options);
+
 struct VideoPatches {
     Patches patches;
     VideoPlan plan;
@@ -161,6 +221,12 @@ struct VideoPatches {
 Result<VideoPatches> preprocess_video(std::string_view path, const VideoOptions& options = {});
 // Bytes go through a temporary file.
 Result<VideoPatches> preprocess_video_bytes(std::span<const uint8_t> bytes, const VideoOptions& options = {});
+// The same sampled frames through Mistral's still-image processor; timestamps remain one per frame.
+Result<MistralVideoPatches> preprocess_mistral_video(std::string_view path, const VideoOptions& video_options,
+                                                     const MistralImageOptions& image_options);
+Result<MistralVideoPatches> preprocess_mistral_video_bytes(std::span<const uint8_t> bytes,
+                                                           const VideoOptions& video_options,
+                                                           const MistralImageOptions& image_options);
 
 // ffmpeg.exe and ffprobe.exe both found on PATH (looked up once).
 bool ffmpeg_available();

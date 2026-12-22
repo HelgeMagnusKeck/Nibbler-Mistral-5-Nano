@@ -77,16 +77,14 @@ struct ThinkControl {
                                           // (the model cannot think before a forced call)
 };
 
-// One image, or one frame group of a video, in the prompt (the Qwen form of docs/design/vision.md 5, kept for a
-// later vision path): the tower's rows that replace the pad tokens ids[cell .. cell + gh * gw - 1], row j at merged
-// grid cell (j / gw, j % gw). Mistral 5 Nano is served for text only (src/chat refuses images): the server never
-// sends media, and an engine may refuse a request that has some.
+// One image in the prompt: rows replace the [IMG] tokens at cell + y * (gw + 1) + x (the intervening [IMG_BREAK]
+// tokens make rows non-contiguous). Row j is merged grid cell (j / gw, j % gw).
 struct MediaRows {
-    int32_t cell = 0;                             // index of the first pad in RequestSpec::ids
+    int32_t cell = 0;                             // index of the first [IMG] token in RequestSpec::ids
     int32_t gh = 0, gw = 0;
     uint64_t key = 0;                             // a hash of the content and its preprocessing: equal keys = equal rows
                                                   // (the conversation cache's identity of these cells)
-    const uint16_t* rows = nullptr;               // device memory, [gh * gw][width] BF16, complete (no work pending)
+    const uint16_t* rows = nullptr;               // device memory, [gh * gw][3072] BF16, complete (no work pending)
     std::shared_ptr<const void> owner;            // keeps `rows` alive: the engine holds it until the request is done
 };
 
@@ -99,9 +97,8 @@ struct RequestSpec {
     std::span<const int32_t> stop_ids;            // besides </s> (2), which always stops
     int32_t top_logprobs = -1;                    // < 0: no TokenInfo; 0..20: logprob plus that many alternatives
     ThinkControl think;                           // M4 addition: read only when Engine::think_control() is true
-    // Images and video frame groups, ascending cell, not overlapping; empty: text only (always, for Mistral 5 Nano
-    // today). With media, every pad in ids must lie in one of them, and the prompt must end at least 4 tokens after
-    // the last; submit() refuses a list that breaks these rules.
+    // Images, ascending cell, not overlapping. Each span's [IMG] positions must match its merged grid; submit() checks
+    // the [IMG], [IMG_BREAK], and [IMG_END] layout before accepting it.
     std::span<const MediaRows> media;
     // The request's cache_salt (2026-12-17): the conversation cache only shares cells between requests with the same
     // salt. Empty: no salt (requests without one share with each other, never with salted ones).

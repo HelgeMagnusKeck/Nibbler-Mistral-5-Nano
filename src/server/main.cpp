@@ -1,7 +1,8 @@
 // main.cpp - nibbler.exe, the server program for Mistral 5 Nano: the Nano engine (src/nano, linked when that component
 // is built), or with --fake the FakeEngine, which serves every route with deterministic replies at a chosen speed.
-// Text only: images and video are refused (src/chat). The Qwen engine's options (the Nibbler app passes them) are
-// accepted and ignored with one note line. On Linux the program is `nibbler`; SIGINT (Ctrl+C), SIGTERM (systemd, kill)
+// Images use the Mistral vision tower; video frames use that same tower independently when FFmpeg is available.
+// The Qwen engine's unrelated options are accepted and ignored with one note line. On Linux the program is `nibbler`;
+// SIGINT (Ctrl+C), SIGTERM (systemd, kill)
 // and SIGHUP (the terminal went away) stop it as Ctrl+C and a closed console do on Windows.
 #ifdef _WIN32
 #include <windows.h>
@@ -16,6 +17,8 @@
 #endif
 
 #include <chrono>
+#include <charconv>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,11 +31,16 @@
 #include "src/json/writer.h"
 #include "src/server/fake_engine.h"
 #include "src/server/server.h"
+#include "src/server/vision.h"
 #include "src/text/tokenizer.h"
 #ifdef FP4_WITH_NANO
 #include "src/gpu/gpu.h"
 #include "src/nano/engine.h"
 #include "src/nano/weights.h"
+#endif
+#ifdef FP4_WITH_VISION
+#include "src/gpu/gpu.h"
+#include "src/server/gpu_tower.h"
 #endif
 
 namespace {
@@ -136,9 +144,8 @@ std::string checkpoint_in(const std::filesystem::path& dir, bool weights) {
     return {};
 }
 
-// Options of the Qwen engine and its vision tower that have no meaning for Mistral 5 Nano. `value`: takes an argument.
-// Accepted and ignored with one note line: the Nibbler app starts the server with its Performance switches and base
-// options, and the vision switches ask for what is already so (no images).
+// Options of the Qwen engine that have no meaning for Mistral 5 Nano. `value`: takes an argument.
+// Accepted and ignored with one note line: the Nibbler app starts the server with its Performance switches and base options.
 struct QwenOption {
     std::string_view name;
     bool value;
@@ -146,9 +153,9 @@ struct QwenOption {
 constexpr QwenOption kIgnored[] = {
     {"--prompt-r16", false},    {"--prompt-gdnc", false},    {"--prompt-k4x2", false},
     {"--no-prompt-k4x2", false}, {"--prompt-a16", false},  {"--prompt-k8-min", true},   {"--copy-wide", true},
-    {"--host-cache-gib", true}, {"--qsa-key16", false},    {"--image-max-pixels", true}, {"--image-cache-mib", true},
+    {"--host-cache-gib", true}, {"--qsa-key16", false},
     {"--late-system-as-user", false}, {"--kv-gib", true},  {"--w4-file", true},          {"--drafter-dir", true},
-    {"--no-vision", false},    {"--no-image-fetch", false}, {"--prompt-hc2", false},  {"--tables-gpu", false},
+    {"--prompt-hc2", false},  {"--tables-gpu", false},
     {"--prompt-slice-ms", true}, {"--no-prompt-r16", false}, {"--no-prompt-hc2", false}, {"--no-prompt-gdnc", false},
     {"--no-prompt-a16", false}, {"--no-qsa-key16", false}, {"--no-w4", false},   {"--ngram-ssd", false},
     {"--ngram-cache-mib", true},
@@ -220,14 +227,19 @@ void usage() {
         "  --thinking-loop N      this many equal tokens in a row end the thinking (256; 0 off)\n"
         "  --allowed-host NAME    without a key: a Host name to answer besides IPs and localhost (\"*\" any)\n"
         "  --trusted-origin URL   without a key: a web page origin allowed to POST (\"*\" any)\n"
+        "  --no-vision            do not load the Mistral image tower (text-only mode)\n"
+        "  --no-image-fetch       do not fetch remote image/video URLs (inline data URLs remain accepted)\n"
+        "  --image-max-pixels N   maximum resized image or video-frame pixels (default 524288)\n"
+        "  --image-cache-mib N    GPU cache for projected image/frame rows (default 32)\n"
+        "                         video needs ffmpeg and ffprobe on PATH; frames are encoded independently\n"
         "  --fake-think-control   fake: the engine ends the thinking itself (engine_api.h ThinkControl)\n"
         "  --fake-speed T         fake: tokens written per second per request (150)\n"
         "  --fake-read T          fake: prompt tokens read per second (6500)\n"
         "  --fake-round N         fake: tokens per round (4)\n"
         "  --fake-reply N         fake: tokens of the default answer (200)\n"
-        "Images and video are not served (text only). The Qwen engine's options (--prompt-*, --prompt-slice-ms,\n"
-        "--copy-wide, --host-cache-gib, --qsa-key16, --tables-gpu, --kv-gib, --w4-file, --drafter-dir, --image-*,\n"
-        "--no-vision, --no-image-fetch, --late-system-as-user, --no-w4, --ngram-ssd, --ngram-cache-mib, the --no-\n"
+        "Video is not served. The Qwen engine's options (--prompt-*, --prompt-slice-ms,\n"
+        "--copy-wide, --host-cache-gib, --qsa-key16, --tables-gpu, --kv-gib, --w4-file, --drafter-dir,\n"
+        "--late-system-as-user, --no-w4, --ngram-ssd, --ngram-cache-mib, the --no-\n"
         "forms of the Qwen defaults) are accepted and change nothing (one note line says which were given);\n"
         "--snapshots auto keeps Nano's default; --no-kv8 keeps Nano's caches 16-bit (its default).\n");
 }
@@ -265,6 +277,7 @@ int main(int argc, char** argv) {
     int mtp = 0, mtp_hot = 0;             // the Nano engine's MTP drafts (option, default off)
     int copy = 0;                         // the Nano engine's copy drafts per round (option, default off)
     int head_screen = 0;                  // the Nano engine's head screen: ids rescored per row (option, default off)
+    fp4::server::VisionConfig vision_cfg;
     bool cache = true;                    // the conversation cache
     int snapshots = 2, snap_stride = 0;
     std::string ignored;                  // Qwen options given (one note line)
@@ -313,6 +326,25 @@ int main(int argc, char** argv) {
         else if (a == "--thinking-loop" && has) cfg.thinking_loop_tokens = std::atoi(next().c_str());
         else if (a == "--allowed-host" && has) cfg.allowed_hosts.push_back(next());
         else if (a == "--trusted-origin" && has) cfg.trusted_origins.push_back(next());
+        else if (a == "--no-vision") vision_cfg.enabled = false;
+        else if (a == "--no-image-fetch") vision_cfg.image_fetch = false;
+        else if (a == "--image-max-pixels" && has) {
+            const std::string v = next();
+            const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), vision_cfg.image_max_pixels);
+            if (ec != std::errc{} || end != v.data() + v.size() || vision_cfg.image_max_pixels < 28 * 28) {
+                std::fprintf(stderr, "nibbler: --image-max-pixels must be an integer of at least %d\n", 28 * 28);
+                return 2;
+            }
+        } else if (a == "--image-cache-mib" && has) {
+            int64_t mib = 0;
+            const std::string v = next();
+            const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), mib);
+            if (ec != std::errc{} || end != v.data() + v.size() || mib < 1 || mib > 8192) {
+                std::fprintf(stderr, "nibbler: --image-cache-mib must be an integer from 1 to 8192\n");
+                return 2;
+            }
+            vision_cfg.cache_mib = mib;
+        }
         else if (a == "--fake-think-control") fo.think_control = true;
         else if (a == "--fake-speed" && has) fo.decode_tok_s = std::atof(next().c_str());
         else if (a == "--fake-read" && has) fo.prompt_tok_s = std::atof(next().c_str());
@@ -331,7 +363,7 @@ int main(int argc, char** argv) {
             return a == "--help" || a == "-h" ? 0 : 2;
         }
     }
-    if (!ignored.empty() && !plan) std::printf("nibbler: ignored (options of the Qwen server; Mistral 5 Nano, text only):%s\n", ignored.c_str());
+    if (!ignored.empty() && !plan) std::printf("nibbler: ignored (options of the Qwen server):%s\n", ignored.c_str());
 #ifndef FP4_WITH_NANO
     if (!fake) {
         std::fprintf(stderr, "nibbler: built without src/nano; start with --fake\n");
@@ -388,6 +420,38 @@ int main(int argc, char** argv) {
         return 1;
     }
     const double t_tok = since(t_main);
+    std::unique_ptr<fp4::server::TowerBackend> vision_tower;
+    if (vision_cfg.enabled) {
+        const int64_t cache_rows = vision_cfg.cache_mib * 1024 * 1024 / (fp4::server::kVisionWidth * sizeof(uint16_t));
+        const int64_t max_token_rows =
+            std::min<int64_t>(3025, vision_cfg.image_max_pixels / (fp4::media::kMistralFactor * fp4::media::kMistralFactor));
+        const int64_t max_patch_rows = std::max<int64_t>(4, max_token_rows * fp4::media::kRowsPerToken);
+        if (fake) {
+            vision_tower = fp4::server::make_fake_tower(cache_rows, max_patch_rows);
+        } else {
+#ifdef FP4_WITH_VISION
+            auto device = fp4::gpu::start();
+            if (!device) {
+                std::fprintf(stderr, "nibbler: GPU start failed: %s\n", device.error().message.c_str());
+                return 1;
+            }
+            fp4::server::GpuTowerOptions options;
+            options.model_dir = model_dir;
+            options.max_patch_rows = max_patch_rows;
+            options.cache_rows = cache_rows;
+            auto tower = fp4::server::open_gpu_tower(options);
+            if (!tower) {
+                std::fprintf(stderr, "nibbler: vision tower did not start: %s\n", tower.error().message.c_str());
+                return 1;
+            }
+            vision_tower = std::move(*tower);
+#else
+            std::fprintf(stderr, "nibbler: built without the Mistral vision component; use --no-vision or rebuild it\n");
+            return 1;
+#endif
+        }
+    }
+    auto vision = std::make_unique<fp4::server::Vision>(vision_cfg, vision_tower.get());
     std::unique_ptr<fp4::Engine> engine;
     bool k8_tma_off = false;   // the start line: the TMA tiles off in effect (--no-k8-tma or NIBBLER_K8_TMA=0)
     if (fake) {
@@ -463,7 +527,7 @@ int main(int argc, char** argv) {
     (void)cache;
     (void)snapshots;
     (void)snap_stride;
-    fp4::server::ApiServer server(cfg, *engine, tok);
+    fp4::server::ApiServer server(cfg, *engine, tok, vision.get());
     if (!server.start()) {
         std::fprintf(stderr, "nibbler: %s\n", server.error());
         return 1;
@@ -480,6 +544,7 @@ int main(int argc, char** argv) {
                     trunk8 ? ", trunk8" : "", trunk8 && prompt_a8 > 0 ? ", prompt_a8" : "", k8_tma_off ? ", no k8 tma" : "", prompt_moe4 ? ", prompt_moe4" : "", head8 ? ", head8" : "",
                     head8 && head_screen > 0 ? ", head screen" : "", trunk4.empty() ? "" : ", trunk4 ", trunk4.c_str(),
                     !trunk4.empty() && prompt_t4x2 ? ", prompt_t4x2" : "", kv8 ? ", kv8" : "");
+    if (vision->images()) std::printf("nibbler: %s\n", vision->stats().tower.c_str());
     std::fflush(stdout);
 #ifdef _WIN32
     g_quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);

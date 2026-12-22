@@ -16,6 +16,7 @@
 #include "src/server/monitor.h"
 #include "src/server/server.h"
 #include "src/server/tool_order.h"
+#include "src/server/vision.h"
 #include "src/text/tokenizer.h"
 
 namespace fp4::server {
@@ -33,11 +34,12 @@ struct ActiveRequest {
 };
 
 struct ApiServer::Impl {
-    Impl(const ServerConfig& c, Engine& e, const text::Tokenizer& t);
+    Impl(const ServerConfig& c, Engine& e, const text::Tokenizer& t, Vision* v);
 
     ServerConfig cfg;
     Engine& engine;
     const text::Tokenizer& tok;
+    Vision* vision = nullptr;
     chat::Encoder encoder;
     Monitor monitor;
     Metrics metrics;

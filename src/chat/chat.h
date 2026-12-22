@@ -62,8 +62,7 @@ struct Segment {
     bool special = false;
 };
 
-// Images and videos: not served by this format yet (the encoder refuses image parts), so Prompt::media stays empty.
-// Kept for the server's vision path (media.h).
+// Images are replaced by the server with Mistral's [IMG]/[IMG_BREAK]/[IMG_END] layout before inference.
 enum class MediaKind : uint8_t { image, video };
 struct Media {
     MediaKind kind = MediaKind::image;

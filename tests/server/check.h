@@ -124,10 +124,10 @@ struct Rig {
     std::unique_ptr<FakeEngine> engine;
     std::unique_ptr<ApiServer> server;
     uint16_t port = 0;
-    Rig(const text::Tokenizer& tok, const FakeOptions& fo, ServerConfig cfg = {}) {
+    Rig(const text::Tokenizer& tok, const FakeOptions& fo, ServerConfig cfg = {}, Vision* vision = nullptr) {
         cfg.port = 0;
         engine = std::make_unique<FakeEngine>(tok, fo);
-        server = std::make_unique<ApiServer>(cfg, *engine, tok);
+        server = std::make_unique<ApiServer>(cfg, *engine, tok, vision);
         if (!server->start()) std::printf("  cannot start the server: %s\n", server->error());
         port = server->port();
     }

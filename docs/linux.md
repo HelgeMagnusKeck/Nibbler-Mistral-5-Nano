@@ -216,6 +216,12 @@ Video, and pictures in other formats than JPEG, PNG, BMP and GIF, need FFmpeg (`
 server's `PATH`. It is optional and not part of Nibbler: the server runs it as a separate program when it finds it.
 The installer neither checks for it nor installs it.
 
+For Mistral 5 Nano, FFmpeg samples and decodes up to eight frames per video at the default image/cache settings.
+Each frame is encoded independently by the image tower, with its timestamp in the prompt; the model does not have
+native temporal video layers, so this is timestamped frame-sequence support rather than motion-aware video inference.
+The server advertises video only when both FFmpeg tools are available. `--image-max-pixels` and `--image-cache-mib`
+also bound video frame resolution and count.
+
 - Ubuntu's FFmpeg 6.1 (`sudo apt install ffmpeg`) works. Its conversion of video frames to RGB differs by up to 3
   levels from FFmpeg 8.1's, which the Windows server and the test references use.
 - For the same frames as on Windows, build FFmpeg 8.1.x from source

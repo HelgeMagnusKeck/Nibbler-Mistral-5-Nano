@@ -523,6 +523,48 @@ void test_patches() {
                 g_checks - c0, g_fails - f0, pil_note.c_str(), je.max, je.mean);
 }
 
+void test_mistral() {
+    const long long f0 = g_fails, c0 = g_checks;
+    Image blue;
+    blue.width = blue.height = 256;
+    blue.rgb.resize(size_t(blue.width) * blue.height * 3);
+    for (size_t i = 0; i < blue.rgb.size(); i += 3) blue.rgb[i + 2] = 255;
+
+    auto plan = plan_mistral_image(blue.width, blue.height);
+    if (expect(plan && plan->width == 280 && plan->height == 280 && plan->grid.t == 1 && plan->grid.h == 20 &&
+                   plan->grid.w == 20,
+               "256x256: round up to a 10x10 image-token grid")) {
+        auto patches = preprocess_mistral_image(blue);
+        if (expect(patches && patches->rows == 400, "blue square: 400 patch rows")) {
+            bool normalized = true;
+            constexpr float mean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
+            constexpr float std[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+            const float expected[3] = {-mean[0] / std[0], -mean[1] / std[1], (1.f - mean[2]) / std[2]};
+            for (int64_t row = 0; row < patches->rows; ++row) {
+                const float* p = patches->values.get() + static_cast<size_t>(row) * kMistralRowValues;
+                for (int i = 0; i < kMistralPatch * kMistralPatch; ++i)
+                   normalized = normalized && std::abs(p[i] - expected[0]) < 1e-6f &&
+                                std::abs(p[kMistralPatch * kMistralPatch + i] - expected[1]) < 1e-6f &&
+                                std::abs(p[2 * kMistralPatch * kMistralPatch + i] - expected[2]) < 1e-6f;
+            }
+            expect(normalized, "blue square: CHW patches use mistral-common's RGB normalization");
+
+            std::vector<float> copied(static_cast<size_t>(patches->rows) * kMistralRowValues);
+            expect(write_mistral_image_patches(blue, *plan, copied) &&
+                       std::memcmp(copied.data(), patches->values.get(), copied.size() * sizeof(float)) == 0,
+                   "blue square: write_mistral_image_patches matches preprocessing");
+            expect(!write_mistral_image_patches(blue, *plan, std::span(copied).first(copied.size() - 1)),
+                   "blue square: a short Mistral patch buffer is rejected");
+        }
+    }
+    expect(!plan_mistral_image(256, 256, {.max_pixels = 700}), "Mistral pixel limits must allow one merged patch");
+    const auto minimum = plan_mistral_image(100, 100, {.max_pixels = 28 * 28});
+    expect(minimum && minimum->width == 28 && minimum->height == 28 && minimum->grid.h == 2 && minimum->grid.w == 2,
+           "Mistral image limits retain one complete 2x2 merged patch");
+    std::printf("mistral: %lld checks, %lld failed (grid, normalization, patch layout, pixel limits)\n",
+                g_checks - c0, g_fails - f0);
+}
+
 // ------------------------------------------------------------------------------------------------ video
 
 // Frames back from patch rows (inverse of the normalisation), CHW per frame, to name the frame that differs.
@@ -611,6 +653,29 @@ void test_video() {
                        std::memcmp(vb->patches.values.get(), v->patches.values.get(),
                                    size_t(v->patches.rows) * kRowValues * 4) == 0,
                    "from bytes (a temporary file): the same rows");
+        }
+    }
+    {
+        VideoOptions video_options;
+        MistralImageOptions image_options;
+        auto plan = plan_mistral_video(clip, video_options, image_options);
+        auto frames = decode_video_frames(clip, video_options);
+        auto video = preprocess_mistral_video(clip, video_options, image_options);
+        expect(frames && frames->rgb.size() ==
+                             frames->plan.frame_indices.size() * size_t(frames->plan.width) * frames->plan.height * 3,
+               "shared decoder: sampled resized RGB frames are contiguous");
+        expect(plan && frames && video && plan->sampling.frame_indices == video->frame_indices &&
+                   plan->timestamps == video->timestamps && video->frame_indices.size() == video->timestamps.size() &&
+                   video->frame_indices.size() == frames->plan.frame_indices.size() && video->rows_per_frame > 0 &&
+                   video->image.grid.t == 1,
+               "Mistral video: one still-image patch grid and timestamp per sampled frame");
+        if (video) {
+            auto from_bytes = preprocess_mistral_video_bytes(read_file(clip), video_options, image_options);
+            const size_t values = video->frame_indices.size() * size_t(video->rows_per_frame) * kMistralRowValues;
+            expect(from_bytes && from_bytes->frame_indices == video->frame_indices &&
+                       from_bytes->timestamps == video->timestamps &&
+                       std::memcmp(from_bytes->values.get(), video->values.get(), values * sizeof(float)) == 0,
+                   "Mistral video from bytes: frame patches and timestamps match the path");
         }
     }
     // an odd count of frames: the last one repeated
@@ -1001,11 +1066,11 @@ void test_process() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const char* names[6] = {"base64", "decode", "rules", "patches", "video", "speed"};
-    bool sections[6] = {};
+    const char* names[7] = {"base64", "decode", "rules", "patches", "video", "speed", "mistral"};
+    bool sections[7] = {};
     bool any = false;
     for (int a = 1; a < argc; ++a)
-        for (int s = 0; s < 6; ++s)
+        for (int s = 0; s < 7; ++s)
             if (std::strcmp(argv[a], names[s]) == 0) sections[s] = any = true;
 #ifndef _WIN32
     bool process = false;
@@ -1026,6 +1091,7 @@ int main(int argc, char** argv) {
     if (sections[2]) test_rules();
     if (sections[3]) test_patches();
     if (sections[4]) test_video();
+    if (sections[6]) test_mistral();
 #ifndef _WIN32
     if (process) test_process();
 #endif

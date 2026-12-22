@@ -5,7 +5,11 @@ add_library(fp4_vision STATIC
     kernels.cu
     attention.cu
     gemm.cu
+    pixtral.cpp
+    pixtral_kernels.cu
+    pixtral.h
+    pixtral_kernels.h
     tower.h
     kernels.h
 )
-target_link_libraries(fp4_vision PUBLIC fp4_gpu fp4_model)
+target_link_libraries(fp4_vision PUBLIC fp4_gpu fp4_model fp4_json)

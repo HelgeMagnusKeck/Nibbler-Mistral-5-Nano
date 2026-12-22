@@ -50,6 +50,22 @@ __global__ void __launch_bounds__(kRowThreads) embed_kernel(const uint16_t* __re
     }
 }
 
+// Rows whose pointer is set take those 3072 BF16 values (a picture's encoder row) in all three streams in place of
+// the token's embedding (embed() wrote them first).
+__global__ void __launch_bounds__(kRowThreads) media_rows_kernel(const uint64_t* __restrict__ rows, uint16_t* __restrict__ R) {
+    pdl_begin();
+    const int r = blockIdx.x;
+    const uint16_t* e = reinterpret_cast<const uint16_t*>(rows[r]);
+    if (!e) return;
+    uint16_t* o = R + static_cast<size_t>(r) * kStreams * kDim;
+    for (int c = threadIdx.x; c < kDim; c += kRowThreads) {
+        const uint16_t v = e[c];
+        o[c] = v;
+        o[kDim + c] = v;
+        o[2 * kDim + c] = v;
+    }
+}
+
 // A write (kWrite) and then up to two reads of the streams as written, in one pass over R: a write's new bf16 values
 // go to the reads in registers (the values a read loads back after it), each read with its own map and sums (element
 // c = thread + 256 j, ss in j order, block_sum), so a fused write + read has the bits of the two kernels. Fusing the
@@ -388,6 +404,12 @@ bool fuse_rw() {
 cudaError_t embed(const uint16_t* table, const int32_t* ids, int n, uint16_t* R, cudaStream_t s) {
     if (n <= 0) return cudaSuccess;
     go(embed_kernel, n, kRowThreads, 0, s, table, ids, R);
+    return cudaGetLastError();
+}
+
+cudaError_t media_rows(const uint64_t* rows, int n, uint16_t* R, cudaStream_t s) {
+    if (n <= 0) return cudaSuccess;
+    go(media_rows_kernel, n, kRowThreads, 0, s, rows, R);
     return cudaGetLastError();
 }
 

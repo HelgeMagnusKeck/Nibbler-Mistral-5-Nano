@@ -136,12 +136,13 @@ private:
     size_t block_ = 0, used_ = 0;
 };
 
-enum class PartKind : uint8_t { text, think };
+enum class PartKind : uint8_t { text, think, image };
 
 struct Part {
     PartKind kind;
     bool closed;            // think: false leaves out [/THINK]
     std::string_view text;  // never empty for a text part
+    int32_t media = -1;     // image: index into Scratch::media
 };
 
 struct Call {
@@ -165,6 +166,7 @@ struct Seg {
     uint32_t n;
     TokenId control;   // a control token, or -1 for text
     int32_t turn;      // index into Prompt::turns
+    int32_t media = -1;   // an [IMG] placeholder: index into Prompt::media
 };
 
 bool truthy(const Value& v) {
@@ -289,6 +291,8 @@ struct Prompt::Scratch {
     json::Document args_doc;
     std::vector<Msg> raw_msgs, msgs;     // as sent, and normalized
     std::vector<Part> raw_parts, parts;
+    std::vector<Media> media;            // image parts as read (Prompt::media takes them in prompt order)
+    int32_t message = 0;                 // the message read_content reads
     std::vector<Call> calls;
     std::vector<Seg> segs;
     std::vector<std::string_view> pieces;       // text being joined
@@ -366,7 +370,9 @@ bool Encoder::Impl::read_content(const Value& content, Role role, Prompt::Scratc
     }
     std::span<const Value> items = content.items();
     if (content.is_object()) items = {&content, 1};
+    uint32_t part_index = 0;
     for (const Value& part : items) {
+        const uint32_t pi = part_index++;
         if (part.is_string()) {   // a bare string part is text
             text(part.as_string());
             continue;
@@ -394,9 +400,21 @@ bool Encoder::Impl::read_content(const Value& content, Role role, Prompt::Scratc
                 return false;
             }
             s.raw_parts.push_back({PartKind::think, closed.is_null() || closed.as_bool(), v.as_string()});
-        } else if (t == "image_url" || t == "input_image" || t == "image" || t == "video_url" || t == "input_video" ||
-                   t == "video") {
-            *error = "this model is served for text only: images and videos are not supported yet";
+        } else if (t == "image_url" || t == "input_image" || t == "image") {
+            if (role == Role::assistant || role == Role::system) {
+                *error = std::string("an image may stand in a user message or a tool result, not in ") +
+                         (role == Role::assistant ? "an assistant" : "a system") + " message";
+                return false;
+            }
+            Media m;
+            m.kind = MediaKind::image;
+            m.message = static_cast<uint32_t>(s.message);
+            m.part = pi;
+            m.value = part;
+            s.raw_parts.push_back({PartKind::image, true, {}, static_cast<int32_t>(s.media.size())});
+            s.media.push_back(m);
+        } else if (t == "video_url" || t == "input_video" || t == "video") {
+            *error = "this model reads images, not videos";
             return false;
         }
     }
@@ -468,6 +486,7 @@ bool Encoder::Impl::read_message(const Value& m, int32_t index, Prompt::Scratch&
         return false;
     }
     msg.parts_begin = static_cast<uint32_t>(s.raw_parts.size());
+    s.message = index;
     msg.calls_begin = msg.calls_end = static_cast<uint32_t>(s.calls.size());
     if (msg.role == Role::assistant) {
         // Past thinking as reasoning_content (SGLang) or reasoning (vLLM): a closed thinking part before the content.
@@ -748,6 +767,15 @@ void Encoder::Impl::join(Prompt::Scratch& s, size_t first, size_t last) const {
     flush();
 }
 
+// mistral_common's _maybe_put_image_first, which v15 runs on a user turn's and a tool result's parts: texts and then
+// one picture put the picture first. Parts [begin, end) of s.parts.
+static void image_first(std::vector<Part>& parts, uint32_t begin, uint32_t end) {
+    if (end - begin < 2 || parts[end - 1].kind != PartKind::image) return;
+    for (uint32_t p = begin; p + 1 < end; ++p)
+        if (parts[p].kind != PartKind::text) return;
+    std::rotate(parts.begin() + begin, parts.begin() + end - 1, parts.begin() + end);
+}
+
 // InstructRequestNormalizerV15: runs of one role become one message (system and tool messages stay one each); a run
 // of tool results is sorted into the order of the calls since the previous run (ids not found last, stable).
 void Encoder::Impl::normalize(Prompt::Scratch& s) const {
@@ -764,6 +792,7 @@ void Encoder::Impl::normalize(Prompt::Scratch& s) const {
                 m.parts_begin = static_cast<uint32_t>(s.parts.size());
                 join(s, k, k + 1);
                 m.parts_end = static_cast<uint32_t>(s.parts.size());
+                if (role == Role::tool) image_first(s.parts, m.parts_begin, m.parts_end);
                 s.msgs.push_back(m);
             }
             if (role == Role::tool) {
@@ -784,6 +813,7 @@ void Encoder::Impl::normalize(Prompt::Scratch& s) const {
             m.parts_begin = static_cast<uint32_t>(s.parts.size());
             join(s, i, j);
             m.parts_end = static_cast<uint32_t>(s.parts.size());
+            if (role == Role::user) image_first(s.parts, m.parts_begin, m.parts_end);
             if (role == Role::assistant) {
                 m.calls_begin = raw[i].calls_begin;   // the run's calls are consecutive in s.calls
                 m.calls_end = raw[j - 1].calls_end;
@@ -815,7 +845,17 @@ void Encoder::Impl::render(Prompt& out) const {
         turn = static_cast<int32_t>(out.turns.size()) - 1;
     };
     const auto texts = [&](const Msg& m) {
-        for (uint32_t p = m.parts_begin; p < m.parts_end; ++p) data(s.parts[p].text);
+        for (uint32_t p = m.parts_begin; p < m.parts_end; ++p) {
+            const Part& part = s.parts[p];
+            if (part.kind == PartKind::image) {   // one [IMG] for now; the server widens it (media.h)
+                const std::string_view name = tok.token_bytes(tk::kImg);
+                segs.push_back({name.data(), static_cast<uint32_t>(name.size()), tk::kImg, turn,
+                                static_cast<int32_t>(out.media.size())});
+                out.media.push_back(s.media[static_cast<size_t>(part.media)]);
+            } else {
+                data(part.text);
+            }
+        }
     };
 
     begin_turn(kServerTurn, Role::system);
@@ -892,6 +932,7 @@ void Encoder::Impl::tokenize(Prompt& out, const EncodeOptions& eo) const {
         const std::string_view t(g.p, g.n);
         const uint32_t begin = static_cast<uint32_t>(out.ids.size());
         if (g.control >= 0) {
+            if (g.media >= 0) out.media[static_cast<size_t>(g.media)].token = begin;
             out.ids.push_back(g.control);
         } else if (t.size() < opt.cache_min_bytes) {
             tok.encode(t, out.ids);
@@ -928,6 +969,7 @@ bool Encoder::encode(const json::Value& request, Prompt& out, std::string* error
     s.msgs.clear();
     s.raw_parts.clear();
     s.parts.clear();
+    s.media.clear();
     s.calls.clear();
     s.segs.clear();
     s.tools_json = s.settings_json = {};

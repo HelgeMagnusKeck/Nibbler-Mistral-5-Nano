@@ -272,10 +272,19 @@ public:
     // Weights of a slice that starts after block 0 (tests): the streams entering its first block, host BF16
     // [rows][3][3072] for the rows of the next run() (one chunk) or step(), in place of the embedding.
     const uint16_t* input_streams = nullptr;
+    // Pictures: for the ids of the next run(), a device row of 3072 BF16 per id that replaces its embedding (null
+    // entries: the token's own). Ids at or above kVocab stand for picture rows (the engine's keys, so the conversation
+    // cache tells pictures apart); they are read as [IMG] wherever a token is needed (the MTP head). Set before run(),
+    // cleared after it by the caller.
+    const uint16_t* const* media_rows = nullptr;
 
 private:
     Forward() = default;
-    Result<void> chunk(int slot, const int32_t* ids, int n, int logit_rows);
+    Result<void> chunk(int slot, const int32_t* ids, int n, int logit_rows, const uint16_t* const* media = nullptr);
+    uint64_t* mrows_ = nullptr;        // device [max_chunk]: this chunk's picture rows (media_rows), allocated on first use
+    bool media_chunk_ = false;         // pass(): the chunk has picture rows
+    std::vector<int32_t> clean_ids_;   // the chunk's ids with picture keys read as [IMG]
+    std::vector<uint64_t> mrows_host_;
     // The GPU work of n rows: a prompt chunk of `slot` (decode false), or a decode step whose rows' slots and positions
     // are in drow_ / dpos_ (no host sync unless a probe is set); window > 1: nseq slots of `window` rows each,
     // their GDP tables in wseq_ / wout_.

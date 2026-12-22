@@ -27,6 +27,7 @@
 #include <map>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/media/internal.h"
@@ -550,6 +551,32 @@ std::vector<std::vector<uint8_t>> unpatchify(const Patches& p) {
     return frames;
 }
 
+// Mistral 5's planner (media.h, section Pixtral): mistral_common's grid of a 300 x 200 picture, and the encoder's
+// workspace (pixtral_max_patch_rows) never below the planner's largest grid, also for sizes that are not whole cells.
+void test_pixtral() {
+    const long long f0 = g_fails, c0 = g_checks;
+    auto p = plan_pixtral(300, 200);
+    expect(p && p->grid.t == 1 && p->grid.h == 16 && p->grid.w == 22 && p->width == 308 && p->height == 224,
+           "pixtral: 300 x 200 -> 16 x 22 patches, 308 x 224 pixels (mistral_common)");
+    for (const int size : {28, 100, 999, 1000, 1024, 1300, 1539, 1540}) {
+        const int64_t cap = pixtral_max_patch_rows(size);
+        int64_t largest = 0;
+        bool fits = true;
+        const std::pair<int, int> shapes[] = {{size, size}, {size + 500, size + 1}, {size, size / 3 + 1}, {size / 3 + 1, size},
+                                              {4 * size, 4 * size - 7}, {1, size}, {size, 1}, {size - 1, size - 1}};
+        for (const auto& [w, h] : shapes) {
+            auto q = plan_pixtral(w, h, size);
+            fits = fits && q && q->rows() <= cap;
+            if (q) largest = std::max(largest, q->rows());
+        }
+        expect(fits && largest == cap, "pixtral: --image-size %d: largest grid %lld rows, workspace %lld", size,
+               static_cast<long long>(largest), static_cast<long long>(cap));
+    }
+    expect(pixtral_max_patch_rows(1540) == 12100 && pixtral_max_patch_rows(1024) == 74 * 74,
+           "pixtral: workspace 110 x 110 at 1540, 74 x 74 at 1024");
+    std::printf("pixtral planner: %lld checks, %lld failed\n", g_checks - c0, g_fails - f0);
+}
+
 void test_video() {
     const long long f0 = g_fails, c0 = g_checks;
     if (!ffmpeg_available()) {
@@ -1025,6 +1052,7 @@ int main(int argc, char** argv) {
     if (sections[1]) test_decode();
     if (sections[2]) test_rules();
     if (sections[3]) test_patches();
+    if (sections[3]) test_pixtral();
     if (sections[4]) test_video();
 #ifndef _WIN32
     if (process) test_process();

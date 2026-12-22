@@ -14,9 +14,9 @@
 namespace fp4::server {
 
 struct GpuTowerOptions {
-    std::string model_dir;              // the checkpoint: its model.visual.* tensors
-    int64_t max_patch_rows = 16384;     // the tower's workspace: patch rows of one call (the largest picture)
-    int64_t cache_rows = 131072;        // the embedding cache: rows of 2048 BF16 (4 KiB each)
+    std::string model_dir;              // the checkpoint: its vision_encoder.* and adapter tensors
+    int64_t max_patch_rows = 12100;     // the encoder's workspace: patch rows of one call (the largest picture)
+    int64_t cache_rows = 43690;         // the embedding cache: rows of 3072 BF16 (6 KiB each)
 };
 
 // Loads the tower and allocates the cache, on a GPU started before (main calls gpu::start first, so a driver or

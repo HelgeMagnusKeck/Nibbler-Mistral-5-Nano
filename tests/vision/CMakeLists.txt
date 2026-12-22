@@ -10,3 +10,7 @@ target_compile_definitions(vision_tower PRIVATE FP4_REPO_DIR="${CMAKE_SOURCE_DIR
 
 add_executable(vision_bench bench.cpp)
 target_link_libraries(vision_bench PRIVATE fp4_vision)
+
+# pixtral_check: Mistral 5's image encoder on one picture, its patches and rows written for tools/vision/pixtral_ref.py.
+add_executable(pixtral_check pixtral_check.cpp)
+target_link_libraries(pixtral_check PRIVATE fp4_vision fp4_media)

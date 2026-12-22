@@ -37,9 +37,13 @@ if [ ! -x "$b/bin/nibbler" ]; then
     exit 1
 fi
 # The Mistral 5 Nano engine made it in (src/nano, linked only when it is in the build): its messages say so.
-# Text only: the vision tower is not linked by this server.
 if ! grep -q -a -F 'nano engine' "$b/bin/nibbler"; then
     echo 'The release build has no Mistral 5 Nano engine (src/nano): is it in the build?' >&2
+    exit 1
+fi
+# And the image encoder (src/vision, linked only when it is in the build): without it the server reads text only.
+if ! grep -q -a -F 'Pixtral on the GPU' "$b/bin/nibbler"; then
+    echo 'The release build has no image encoder (src/vision): is it in the build?' >&2
     exit 1
 fi
 echo "Release build: $b/bin/nibbler"

@@ -162,9 +162,22 @@ double window_tokens(double p, int d) {
     return t;
 }
 
+// A picture's row j as an id: at or above the vocabulary, from the span's key (the server's hash of the picture's
+// bytes and grid) and j, so the conversation cache matches a prompt's pictures as it matches its text.
+int32_t picture_key(uint64_t key, int64_t j) {
+    uint64_t h = key ^ (static_cast<uint64_t>(j) + 1) * 0x9E3779B97F4A7C15ull;
+    h ^= h >> 31;
+    h *= 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 29;
+    return static_cast<int32_t>(0x40000000u | static_cast<uint32_t>(h & 0x3FFFFFFFu));
+}
+inline int32_t as_token(int32_t id) { return id >= kVocab || id < 0 ? text::tekken::kImg : id; }
+
 struct Job {
     SlotId id = 0;
-    std::vector<int32_t> ids;
+    std::vector<int32_t> ids;     // picture rows as picture_key()s
+    std::vector<MediaRows> media;                 // the server's rows (their owners keep them alive)
+    std::vector<const uint16_t*> rows;            // per prompt position: its picture row, or null (empty: no pictures)
     SampleParams sp;
     int32_t max_tokens = 0;
     std::vector<int32_t> stop_ids;
@@ -276,12 +289,30 @@ public:
     Result<SlotId> submit(const RequestSpec& spec, Sink* sink) override {
         if (!sink) return fail("submit without a sink");
         if (spec.ids.empty()) return fail("the prompt is empty");
-        if (!spec.media.empty()) return fail("this engine reads text only (no images or video)");
         if (static_cast<int>(spec.ids.size()) >= o_.max_context)
             return fail("the prompt has {} tokens; this engine holds {} in all", spec.ids.size(), o_.max_context);
         auto j = std::make_shared<Job>();
         j->id = next_id_.fetch_add(1);
         j->ids.assign(spec.ids.begin(), spec.ids.end());
+        // Pictures (src/chat/media.h): row r * gw + c of a span is the [IMG] at cell + r * (gw + 1) + c.
+        if (!spec.media.empty()) {
+            const size_t T = j->ids.size();
+            j->rows.assign(T, nullptr);
+            for (const MediaRows& m : spec.media) {
+                if (!m.rows || m.gh < 1 || m.gw < 1 || m.cell < 0 ||
+                    static_cast<int64_t>(m.cell) + int64_t{m.gh} * (m.gw + 1) > static_cast<int64_t>(T))
+                    return fail("a picture of {} x {} rows at token {} does not fit the prompt of {}", m.gh, m.gw, m.cell, T);
+                for (int32_t r = 0; r < m.gh; ++r)
+                    for (int32_t c = 0; c < m.gw; ++c) {
+                        const size_t at = static_cast<size_t>(m.cell) + static_cast<size_t>(r) * (m.gw + 1) + c;
+                        const int64_t row = int64_t{r} * m.gw + c;
+                        if (j->ids[at] != text::tekken::kImg) return fail("a picture's row {} is not an [IMG] token", row);
+                        j->ids[at] = picture_key(m.key, row);
+                        j->rows[at] = m.rows + row * kDim;
+                    }
+            }
+            j->media.assign(spec.media.begin(), spec.media.end());
+        }
         const Sampling& s = spec.sampling;
         j->sp.temperature = s.temperature, j->sp.top_p = s.top_p, j->sp.min_p = s.min_p, j->sp.top_k = s.top_k;
         j->sp.seed = s.seed, j->sp.presence = s.pen.presence, j->sp.frequency = s.pen.frequency;
@@ -839,7 +870,7 @@ private:
         l.state = SlotState::prefill;
         l.history = l.job->ids;
         if (o_.copy > 0) {
-            for (int32_t t : l.job->ids) l.copy.push(t);
+            for (int32_t t : l.job->ids) l.copy.push(as_token(t));
             // the prediction after the prompt: newer than it, so the lookup (newest places first, kTries of them)
             // reaches it before the prompt's many repeats of common 3-grams, and the written text right after it goes
             // on from it. The 3-grams across its two ends are junk the window policy pays for once or twice.
@@ -1098,7 +1129,11 @@ private:
                     break;
                 }
                 // the head only for the prompt's last row (about 6 ms a chunk)
-                if (!F_->run(i, std::span<const int32_t>(j.ids.data() + l.prefill_done, static_cast<size_t>(n)), l.prefill_done + n == T ? 1 : 0)) {
+                F_->media_rows = j.rows.empty() ? nullptr : j.rows.data() + l.prefill_done;
+                const bool ran = static_cast<bool>(
+                    F_->run(i, std::span<const int32_t>(j.ids.data() + l.prefill_done, static_cast<size_t>(n)), l.prefill_done + n == T ? 1 : 0));
+                F_->media_rows = nullptr;
+                if (!ran) {
                     finish(i, FinishReason::error, "the forward pass failed while reading the prompt");
                     break;
                 }

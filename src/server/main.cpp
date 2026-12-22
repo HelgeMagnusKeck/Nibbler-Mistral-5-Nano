@@ -1,6 +1,7 @@
 // main.cpp - nibbler.exe, the server program for Mistral 5 Nano: the Nano engine (src/nano, linked when that component
 // is built), or with --fake the FakeEngine, which serves every route with deterministic replies at a chosen speed.
-// Text only: images and video are refused (src/chat). The Qwen engine's options (the Nibbler app passes them) are
+// Images: the image encoder (src/vision's Pixtral) before the engine, or the CPU fake with --fake; --no-vision leaves
+// it out. Video is refused. The Qwen engine's options (the Nibbler app passes them) are
 // accepted and ignored with one note line. On Linux the program is `nibbler`; SIGINT (Ctrl+C), SIGTERM (systemd, kill)
 // and SIGHUP (the terminal went away) stop it as Ctrl+C and a closed console do on Windows.
 #ifdef _WIN32
@@ -15,6 +16,7 @@
 #include "src/sys/linux.h"
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +30,10 @@
 #include "src/json/writer.h"
 #include "src/server/fake_engine.h"
 #include "src/server/server.h"
+#include "src/server/vision.h"
+#ifdef FP4_WITH_VISION
+#include "src/server/gpu_tower.h"
+#endif
 #include "src/text/tokenizer.h"
 #ifdef FP4_WITH_NANO
 #include "src/gpu/gpu.h"
@@ -146,9 +152,9 @@ struct QwenOption {
 constexpr QwenOption kIgnored[] = {
     {"--prompt-r16", false},    {"--prompt-gdnc", false},    {"--prompt-k4x2", false},
     {"--no-prompt-k4x2", false}, {"--prompt-a16", false},  {"--prompt-k8-min", true},   {"--copy-wide", true},
-    {"--host-cache-gib", true}, {"--qsa-key16", false},    {"--image-max-pixels", true}, {"--image-cache-mib", true},
+    {"--host-cache-gib", true}, {"--qsa-key16", false},    {"--image-max-pixels", true}, 
     {"--late-system-as-user", false}, {"--kv-gib", true},  {"--w4-file", true},          {"--drafter-dir", true},
-    {"--no-vision", false},    {"--no-image-fetch", false}, {"--prompt-hc2", false},  {"--tables-gpu", false},
+    {"--prompt-hc2", false},  {"--tables-gpu", false},
     {"--prompt-slice-ms", true}, {"--no-prompt-r16", false}, {"--no-prompt-hc2", false}, {"--no-prompt-gdnc", false},
     {"--no-prompt-a16", false}, {"--no-qsa-key16", false}, {"--no-w4", false},   {"--ngram-ssd", false},
     {"--ngram-cache-mib", true},
@@ -225,9 +231,14 @@ void usage() {
         "  --fake-read T          fake: prompt tokens read per second (6500)\n"
         "  --fake-round N         fake: tokens per round (4)\n"
         "  --fake-reply N         fake: tokens of the default answer (200)\n"
-        "Images and video are not served (text only). The Qwen engine's options (--prompt-*, --prompt-slice-ms,\n"
-        "--copy-wide, --host-cache-gib, --qsa-key16, --tables-gpu, --kv-gib, --w4-file, --drafter-dir, --image-*,\n"
-        "--no-vision, --no-image-fetch, --late-system-as-user, --no-w4, --ngram-ssd, --ngram-cache-mib, the --no-\n"
+        "  --no-vision            no images: no image encoder (3.3 GiB of weights in pinned host memory, 0.8 GiB of\n"
+        "                         GPU memory, the embedding cache in host memory)\n"
+        "  --image-size N         the longer side pictures are scaled down to (1540, the most; 55 x 55 rows)\n"
+        "  --image-cache-mib N    the embedding cache of encoder rows (256; 6 KiB per row)\n"
+        "  --no-image-fetch       no downloads: http(s) image URLs are refused\n"
+        "Video is not served. The Qwen engine's options (--prompt-*, --prompt-slice-ms,\n"
+        "--copy-wide, --host-cache-gib, --qsa-key16, --tables-gpu, --kv-gib, --w4-file, --drafter-dir,\n"
+        "--image-max-pixels, --late-system-as-user, --no-w4, --ngram-ssd, --ngram-cache-mib, the --no-\n"
         "forms of the Qwen defaults) are accepted and change nothing (one note line says which were given);\n"
         "--snapshots auto keeps Nano's default; --no-kv8 keeps Nano's caches 16-bit (its default).\n");
 }
@@ -313,6 +324,10 @@ int main(int argc, char** argv) {
         else if (a == "--thinking-loop" && has) cfg.thinking_loop_tokens = std::atoi(next().c_str());
         else if (a == "--allowed-host" && has) cfg.allowed_hosts.push_back(next());
         else if (a == "--trusted-origin" && has) cfg.trusted_origins.push_back(next());
+        else if (a == "--no-vision") cfg.vision.enabled = false;
+        else if (a == "--image-size" && has) cfg.vision.image_size = std::atoi(next().c_str());
+        else if (a == "--image-cache-mib" && has) cfg.vision.cache_mib = std::atoll(next().c_str());
+        else if (a == "--no-image-fetch") cfg.vision.image_fetch = false;
         else if (a == "--fake-think-control") fo.think_control = true;
         else if (a == "--fake-speed" && has) fo.decode_tok_s = std::atof(next().c_str());
         else if (a == "--fake-read" && has) fo.prompt_tok_s = std::atof(next().c_str());
@@ -331,7 +346,12 @@ int main(int argc, char** argv) {
             return a == "--help" || a == "-h" ? 0 : 2;
         }
     }
-    if (!ignored.empty() && !plan) std::printf("nibbler: ignored (options of the Qwen server; Mistral 5 Nano, text only):%s\n", ignored.c_str());
+    if (!ignored.empty() && !plan) std::printf("nibbler: ignored (options of the Qwen server, no meaning for Mistral 5 Nano):%s\n", ignored.c_str());
+    if (cfg.vision.image_size < 28 || cfg.vision.image_size > fp4::media::kPixtralImageSize || cfg.vision.cache_mib < 16 ||
+        cfg.vision.cache_mib > 65536) {
+        std::fprintf(stderr, "nibbler: --image-size must be 28..%d and --image-cache-mib 16..65536\n", fp4::media::kPixtralImageSize);
+        return 2;
+    }
 #ifndef FP4_WITH_NANO
     if (!fake) {
         std::fprintf(stderr, "nibbler: built without src/nano; start with --fake\n");
@@ -388,6 +408,45 @@ int main(int argc, char** argv) {
         return 1;
     }
     const double t_tok = since(t_main);
+#ifdef FP4_WITH_NANO
+    // The GPU before the encoder and the engine (the process's first CUDA call; the engine calls it again)
+    if (!fake && cfg.vision.enabled) {
+        if (auto d = fp4::gpu::start(); !d) {
+            std::fprintf(stderr, "nibbler: %s\n", d.error().message.c_str());
+            return 1;
+        }
+    }
+#endif
+    // The encoder first: it must outlive the engine (a running request holds rows of its cache), and it is allocated
+    // before the engine fits its context to the free GPU memory.
+    const int64_t max_patch_rows = std::max<int64_t>(fp4::media::pixtral_max_patch_rows(cfg.vision.image_size), 4);
+    const int64_t cache_rows = cfg.vision.cache_mib * (1 << 20) / (fp4::server::kVisionWidth * 2);
+    std::unique_ptr<fp4::server::TowerBackend> tower;
+    if (cfg.vision.enabled) {
+        if (fake) {
+            tower = fp4::server::make_fake_tower(cache_rows, max_patch_rows);
+        } else {
+#ifdef FP4_WITH_VISION
+            auto t = fp4::server::open_gpu_tower({model_dir, max_patch_rows, cache_rows});
+            if (!t) {
+                std::fprintf(stderr, "nibbler: the image encoder did not start: %s (start with --no-vision to serve text only)\n",
+                             t.error().message.c_str());
+                return 1;
+            }
+            tower = std::move(*t);
+#else
+            std::printf("nibbler: built without src/vision: images are off\n");
+#endif
+        }
+        if (tower) std::printf("nibbler: vision: %s; pictures scaled to at most %d pixels a side; http(s) URLs %s\n",
+                               tower->describe().c_str(), cfg.vision.image_size,
+                               cfg.vision.image_fetch ? "fetched" : "refused (--no-image-fetch)");
+    } else {
+        std::printf("nibbler: vision off (--no-vision)\n");
+    }
+    std::fflush(stdout);
+    const double t_tower = since(t_main);
+    (void)t_tower;
     std::unique_ptr<fp4::Engine> engine;
     bool k8_tma_off = false;   // the start line: the TMA tiles off in effect (--no-k8-tma or NIBBLER_K8_TMA=0)
     if (fake) {
@@ -463,7 +522,7 @@ int main(int argc, char** argv) {
     (void)cache;
     (void)snapshots;
     (void)snap_stride;
-    fp4::server::ApiServer server(cfg, *engine, tok);
+    fp4::server::ApiServer server(cfg, *engine, tok, tower.get());
     if (!server.start()) {
         std::fprintf(stderr, "nibbler: %s\n", server.error());
         return 1;

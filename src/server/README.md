@@ -1,9 +1,9 @@
 # src/server - the OpenAI-compatible API server (nibbler)
 
-Library target `fp4_server` (links `fp4_net`, `fp4_chat`, `fp4_json`, `fp4_text`, `bcrypt`, `synchronization`) and the executable `nibbler.exe` (also `fp4_nano` when src/nano is in the build). It turns HTTP
+Library target `fp4_server` (links `fp4_net`, `fp4_chat`, `fp4_json`, `fp4_text`, `fp4_media`, libcurl on Linux; WinHTTP, `bcrypt`, `synchronization` on Windows) and the executable `nibbler.exe` (also `fp4_nano` when src/nano is in the build). It turns HTTP
 requests (OpenAI chat and text completions, Anthropic Messages, OpenAI Responses) into `RequestSpec`s for an `Engine`
 and the engine's token ids back into Basalt-shaped JSON and SSE (docs/spec/14-api-compat.md). This fork serves
-Mistral 5 Nano, text only: prompts in tekken ids from src/chat's v15 encoder (docs/nano/11-chat.md), replies read by
+Mistral 5 Nano with pictures (section Images): prompts in tekken ids from src/chat's v15 encoder (docs/nano/11-chat.md), replies read by
 `chat::Parser`. The engines: the Nano engine (src/nano, `nano::open_engine`) and the `FakeEngine` (`nibbler --fake`),
 both behind `engine_api.h`. Tests: `tests/server` (target `server_tests`).
 
@@ -57,12 +57,12 @@ FakeEngine checks it again.
 | `GET /health`, `/api/health` | `{"status": "ok", "max_context", "model", "images": false, "image_fetch": false}`, and with the Nano engine `"memory": {"device", "pinned"}` (bytes the server holds by its own count, `gpu::held`: the engine's arena and its pinned mapped memory; a Qwen server's `--plan` beside it on Linux counts them as free); no API key needed. |
 | `GET /props`, `/v1/models`, `/models`, `/v1/models/<id>` | Model id `mistral-5-nano` (`--alias`), n_ctx, slots, `build_info`, `chat_template` "mistral tekken v15 encoder (src/chat)", `eos_ids` `[2]`. `/props`: `default_generation_settings.params` Mistral's recommended sampling (below), `modalities: {"vision": false, "video": false}`; `/v1/models`: `architecture.input_modalities` `["text"]`. Same shape as the Qwen server's. |
 | `GET /slots` | Basalt's field names, one row per slot, from the snapshot. |
-| `GET /metrics` | Basalt's JSON: the 12 newest finished requests and the totals (llmtop reads it because `build_info` starts with "basalt"); `engine.cache` the conversation cache's counters (below); `engine.vision` is `{"images": false, "video": false, "image_fetch": false}` (text only; the Qwen server's counters had that name). |
+| `GET /metrics` | Basalt's JSON: the 12 newest finished requests and the totals (llmtop reads it because `build_info` starts with "basalt"); `engine.cache` the conversation cache's counters (below); `engine.vision` the image path's counters (vision.h `stats_json`: pictures seen, encoder calls and ms, the embedding cache). |
 | `GET /api/monitor`, `?id=`; `POST /api/monitor/clear` | Last 100 requests; detail with input (indented as Basalt, so llmtop splits the messages), reasoning, answer, tool calls, usage, as they stream. |
 | `GET /api/agents?window=S` | The monitor's requests as agents (agents.h, for the dashboard page), conversations active in the last S seconds (default 10800): `{"now", "agents": [{key, title, state, kind, requests, tools, ctx_tokens, slot, started_at, last_at, active}]}`, working ones first. 400 for a window that is not a number >= 0. |
 | `GET /api/agents/detail?key=K` | One agent's task, latest instruction, error, and its latest request's thinking, answer and tool calls (main argument), unwrapped: `{"key", "lines": [{"kind": "text\|thinking\|answer\|call\|info", "s"}]}`; `info` lines head the sections. 404 for an unknown key, 400 without one. |
 | `GET /api/routes?since=N` | The model view (below): the routed experts of the tokens the engine ran after record N, `{"layers": 28, "experts": 512, "next", "dropped", "tokens": [{"seq", "request", "slot", "id", "text", "experts": [280 ints]}]}`. since 0 or absent: the newest 64. At most 512 tokens per answer. 400 for a since that is not a number. |
-| `POST /v1/chat/completions` | Plain and streamed; `image_url` / `video_url` parts refused (400, text only); reasoning_effort (low / high / max, below), tools/tool_choice (forced call), stop strings, logprobs/top_logprobs, return_progress, stream_options.include_usage, seed, sampling ranges as Basalt; keep-alive comments while the prompt is read. |
+| `POST /v1/chat/completions` | Plain and streamed; `image_url` parts (data: URLs, base64, http(s) URLs), `video_url` refused (400); reasoning_effort (low / high / max, below), tools/tool_choice (forced call), stop strings, logprobs/top_logprobs, return_progress, stream_options.include_usage, seed, sampling ranges as Basalt; keep-alive comments while the prompt is read. |
 | `POST /v1/completions` | Raw prompt (control-token names such as `[INST]` parsed), plain and streamed; `<s>` is put in front unless the text starts with it. `logprobs: true` / `top_logprobs` (master's lever 46) in the chat form, `"logprobs": {"content": [...]}` in the choice and the stream chunks (not OpenAI's legacy `logprobs: <n>` form, which stays a 400). |
 | `POST /v1/messages` (also `/v1/v1/...`) | Anthropic Messages as Basalt 0.7.1 (dialects.cpp rewrites it as a chat request, writers.cpp answers): system blocks, text/image (base64 source)/thinking/tool_use/tool_result blocks, tools with `input_schema`, `tool_choice` auto/any/tool/none, `thinking` disabled/enabled with `budget_tokens`, `output_config.effort`, `stop_sequences` (no limit; `stop_reason` `stop_sequence` with the string), typed SSE events (`message_start`, `content_block_*`, `message_delta` with usage and timings, `message_stop`, `error`). Unknown model 404 `not_found_error`. |
 | `POST /v1/messages/count_tokens` | `{"input_tokens": N}`: the prompt the same request would get (tool order included), without the engine. |
@@ -144,16 +144,36 @@ Refusals as Basalt: JSON errors with line/column, unknown model 404 `model_not_f
 the context 400 `context_length_exceeded`, `logit_bias` 400, a malformed `response_format` 400; pictures and video
 400 (next section). All refusals happen before `submit`.
 
-## Images and video: refused (text only)
+## Images (video refused)
 
-Mistral 5 Nano is served for text only. The encoder refuses every picture or video part ("this model is served for
-text only: images and videos are not supported yet"); the Anthropic `file` source and Responses `file_id` keep their
-own refusals; all 400 before the engine. `ApiServer` takes no tower, tool results with pictures read as text go to
-the model as the client sent them, and nothing is fetched. The Qwen server's vision path (vision.cpp, fetch.cpp,
-tool_images.cpp, gpu_tower.cpp and their headers; tests/server/fetch_tests.cpp) stays in the folder and is not built,
-so fp4_server no longer links fp4_media or WinHTTP (the `--fake` nibbler.exe: 1.52 -> 1.12 MB). The monitor still
-shortens long data: URLs and base64 data in a request's input (`elide_media`, monitor.h), since refused picture
-requests are recorded too.
+Pictures in user messages and tool results, in all three families (chat `image_url`, Anthropic `image` with a base64
+or url source, Responses `input_image`), as the Qwen server took them (vision.h): bytes from data: URLs, base64 and
+http(s) URLs (`--no-image-fetch` refuses URLs), decoded by src/media, the encoder's rows from the embedding cache
+(`--image-cache-mib`, 256; 6 KiB a row) or from the encoder. The encoder is Mistral 5's own (src/vision/pixtral.h:
+the Pixtral encoder of params.json's vision_encoder, its 2 x 2 patch merger and the adapter into the LM's 3072),
+loaded before the engine; `--no-vision` leaves it out.
+
+- Memory: the 3.1 GiB of weights and the embedding cache sit in pinned host memory (the same LPDDR5X on this chip),
+  out of the GPU share the engine fits its context to; each layer is copied into one of two GPU buffers on a stream
+  of its own while the layer before it runs, so the products read GPU memory as before. On the GPU: the workspace
+  (0.63 GiB for the largest picture) and the two buffers (0.2 GiB). Windows, 64 GiB share, 8 slots, the App's
+  options: 114,688 tokens of context a slot with pictures, 135,168 with `--no-vision` (45,056 with the weights in the
+  share). A picture of 2,035 rows encodes in 1.14 s either way; a small one (88 rows) in 97 ms against 66 ms, the
+  layer copies being the longer part.
+
+- Preprocessing (media.h, section Pixtral): mistral_common's ImageEncoder: the longer side scaled down to
+  `--image-size` (1540, the most), resized (cv2's bicubic) to whole cells of 28 pixels, CLIP mean and std; the
+  encoder's workspace is sized for the largest grid of that size (`pixtral_max_patch_rows`: whole cells, so 1024
+  gives 74 x 74 patches). Checked
+  against mistral_common itself (tools/vision/pixtral_ref.py): the same grids and patches to 3e-6.
+- Prompt (src/chat): one `[IMG]` per picture where it stands (a user turn or a tool result of text and then one
+  picture puts the picture first, as mistral-common orders both; pictures in assistant or system messages are refused); the server
+  widens it to gw `[IMG]` and an `[IMG_BREAK]` per row of cells, `[IMG_END]` after the last row (chat/media.h).
+- Engine: `MediaRows` per picture (cell of its first `[IMG]`, gh x gw rows); the Nano engine replaces the `[IMG]`
+  embeddings with the rows (k::media_rows after the embedding) and holds each row as an id at or above the vocabulary,
+  derived from the picture's key, so the conversation cache tells pictures apart and resumes past them.
+- Video, file ids and the Anthropic `file` source are refused (400) before the engine. The monitor shortens long
+  data: URLs and base64 data in a request's input (`elide_media`, monitor.h).
 
 ## Agents (`agents.h`)
 
@@ -363,9 +383,9 @@ else "Fake reply to a prompt of N tokens. " and a repeating paragraph, then `</s
 opening gets the rest of that call. Directives in the prompt text: `fake:tokens=N`, `fake:nocall`, `fake:fail=N`,
 `fake:think=N`, `fake:thinkend` (the thinking ends with `</s>`), `fake:loop` (one token forever inside the thinking).
 With `FakeOptions::think_control` (`--fake-think-control`) it honours `RequestSpec::think` as described above.
-`script(prompt, reply, info)` replays exact ids and logprobs (the golden tests). It refuses media ("this engine serves
-text only"), and `seen()` gives the last 64 submissions (prompt length, ids, ThinkControl, `cache_salt`,
-`cache_prompt`, `prediction`). Its prefix cache honours `cache_salt` as the real one does (only conversations with
+`script(prompt, reply, info)` replays exact ids and logprobs (the golden tests). It checks media against Mistral's
+image layout, and `seen()` gives the last 64 submissions (prompt length, ids, ThinkControl, `cache_salt`,
+`cache_prompt`, `prediction`, the pictures' spans). Its prefix cache honours `cache_salt` as the real one does (only conversations with
 the same salt), and `cache_prompt` false (no match, nothing kept); it fills `engine.cache`'s lookups, hits,
 tokens_reused, evictions and conversations, and reports cache divergences (`Finish::divergence` and the
 `divergences` counters) from the conversation with the longest common prefix, as Qwen's `ConvCache::find` does. Its
@@ -413,11 +433,11 @@ else `D:/Models/Mistral-5-Nano-95B-A7B-Preview`). 2026-12-18: 3,622 checks, 0 fa
   without a body), the routes it reads answer, it knows every agent state (error in red), it names no other site, a
   foreign Host gets 403 without a key; with a key the page loads without it while its data routes answer 401 without
   and 200 with it.
-- vision (text only; 17 checks): /health, /props and /v1/models say text only; 12 kinds of picture and video request
-  (chat data and https URLs, a video, a picture in an earlier turn, Anthropic base64 / url / file sources, Responses
-  `input_image` and `file_id`, count_tokens, apply-template) are 400 without reaching the engine; the monitor keeps
-  them with the base64 shortened; a Cline tool result with a picture read as text goes to the model as sent (no note,
-  apply-template's count equal); a text request still answers.
+- vision (19 checks, the CPU fake encoder): /health, /props and /v1/models say images; 6 picture requests (chat data
+  URL and string forms, two pictures, a picture in an earlier turn, Anthropic base64, Responses `input_image`) reach
+  the engine in Mistral's image layout; text then a picture renders the picture first; the same picture keeps its
+  key, another gets another; count_tokens counts the widened prompt; video, an https URL without fetching, file ids,
+  a picture in an assistant message, broken bytes and `--no-vision` are 400 without reaching the engine.
 - modelview (`routes_view_tests.cpp`): `/api/routes` with the FakeEngine: the form (28 x 10 distinct ids < 512 per
   record), one request's records against its written text (the prompt's last token first, then every written token
   but the end token), seq continuity while polling during a 600-token request, since 0 (newest 64), the 512 cap, a
@@ -465,7 +485,7 @@ The GPU scripts below were written for the Qwen server and are not ported to Mis
 ## Known limits
 
 - Not implemented: grammar (`response_format` / `text.format` JSON reach the model only as `[MODEL_SETTINGS]`, custom
-  tools with a grammar get it only as description text), `logit_bias`, images and video (text only), logprobs on Messages and Responses, `OPTIONS` (CORS preflight), Anthropic
+  tools with a grammar get it only as description text), `logit_bias`, video, logprobs on Messages and Responses, `OPTIONS` (CORS preflight), Anthropic
   `signature` checks (we send ""), Responses `store` (always false) and stored responses.
 - Without `Engine::think_control()` the thinking's ends cost a second pass, i.e. a new prompt read of the kept ids
   unless the engine reuses its cache. The Nano engine has no think control yet, so with it every budget, loop or

@@ -1,7 +1,7 @@
 // server.h - the HTTP API of the engine (docs/spec/14-api-compat.md): OpenAI chat and text completions, Anthropic
 // Messages and OpenAI Responses, streamed or not, with tools, reasoning effort, the answer room, logprobs, stop
 // strings and cancellation, and the status routes llmtop, the speed test and the controller read (/health, /props,
-// /slots, /metrics, /api/monitor), for Mistral 5 Nano (text only: images and video are refused). Built on fp4_net,
+// /slots, /metrics, /api/monitor), for Mistral 5 Nano (images through vision.h; video is refused). Built on fp4_net,
 // fp4_chat and an Engine (engine_api.h): the Nano engine (src/nano) or the FakeEngine.
 #pragma once
 
@@ -13,6 +13,7 @@
 
 #include "src/gpu/held.h"
 #include "src/server/engine_api.h"
+#include "src/server/vision.h"
 #include "src/text/tokenizer.h"
 
 namespace fp4::server {
@@ -39,6 +40,8 @@ struct ServerConfig {
     // ("*" any; ".example.com" it and below), and web origins allowed to POST ("*" any page).
     std::vector<std::string> allowed_hosts;
     std::vector<std::string> trusted_origins;
+    // Images (vision.h): on when the server is given an encoder and this is enabled.
+    VisionConfig vision;
     // GET /health's "memory" (nibbler with the Nano engine: gpu::held, the engine's arena and pinned memory): a
     // --plan of the Qwen server beside this one on Linux counts it as free (gpu.h server_on_port). Empty: no
     // "memory" (the FakeEngine).
@@ -47,8 +50,8 @@ struct ServerConfig {
 
 class ApiServer {
 public:
-    // `engine` and `tok` must outlive the server. Text only: images and video are refused (src/chat).
-    ApiServer(const ServerConfig& config, Engine& engine, const text::Tokenizer& tok);
+    // `engine`, `tok` and `tower` must outlive the server. `tower` null: images are refused (vision off).
+    ApiServer(const ServerConfig& config, Engine& engine, const text::Tokenizer& tok, TowerBackend* tower = nullptr);
     ~ApiServer();
     ApiServer(const ApiServer&) = delete;
     ApiServer& operator=(const ApiServer&) = delete;

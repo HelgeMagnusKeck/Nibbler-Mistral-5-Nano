@@ -104,6 +104,24 @@ Result<Patches> preprocess_image(const Image& image, const ImageOptions& options
 // for this picture's size.
 Result<void> write_image_patches(const Image& image, const ImagePlan& plan, std::span<float> out);
 
+// ------------------------------------------------------------------------------------------------ Pixtral
+
+// Mistral 5's image input (mistral_common's ImageEncoder, the vision_encoder of params.json): the picture scaled
+// down so its longer side is at most `image_size` (Python's round, half to even), then resized (cv2's bicubic,
+// a = -0.75, in float) to whole 28-pixel cells; 14-pixel patches, CLIP mean and std, no temporal axis.
+inline constexpr int kPixtralPatch = 14;
+inline constexpr int kPixtralCell = 28;                                    // 2 x 2 patches: one LM row
+inline constexpr int kPixtralRow = 3 * kPixtralPatch * kPixtralPatch;      // 588 floats per patch row
+inline constexpr int kPixtralImageSize = 1540;                             // vision_encoder.image_size
+
+// grid = {1, patch rows, patch columns} (both even); width, height: the resized picture (cells x 28).
+Result<ImagePlan> plan_pixtral(int width, int height, int image_size = kPixtralImageSize);
+// Rows of 588 float32 values [channel 3][y 14][x 14], one per patch in reading order (raster, not merge windows):
+// at least plan.rows() x 588 floats.
+Result<void> write_pixtral_patches(const Image& image, const ImagePlan& plan, std::span<float> out);
+// plan_pixtral and write_pixtral_patches into a buffer of its own (Patches::span() does not apply: 588 per row).
+Result<Patches> preprocess_pixtral(const Image& image, int image_size = kPixtralImageSize);
+
 // ------------------------------------------------------------------------------------------------ videos
 
 struct VideoInfo {

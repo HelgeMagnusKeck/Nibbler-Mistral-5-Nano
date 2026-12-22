@@ -16,6 +16,7 @@
 #include "src/server/monitor.h"
 #include "src/server/server.h"
 #include "src/server/tool_order.h"
+#include "src/server/vision.h"
 #include "src/text/tokenizer.h"
 
 namespace fp4::server {
@@ -33,7 +34,7 @@ struct ActiveRequest {
 };
 
 struct ApiServer::Impl {
-    Impl(const ServerConfig& c, Engine& e, const text::Tokenizer& t);
+    Impl(const ServerConfig& c, Engine& e, const text::Tokenizer& t, TowerBackend* tower);
 
     ServerConfig cfg;
     Engine& engine;
@@ -41,6 +42,7 @@ struct ApiServer::Impl {
     chat::Encoder encoder;
     Monitor monitor;
     Metrics metrics;
+    Vision vision;                                   // images; vision.images() false when off
     ToolOrder tool_order;
     double since;
     int32_t n_ctx = 0;

@@ -146,10 +146,10 @@ void send_error(net::Response& res, int status, std::string_view type, std::stri
     send_json(res, status, error_body(type, message, code, {}, !code.empty()));
 }
 
-// Mistral 5 Nano is served for text only (src/chat refuses image and video parts): /health, /props and /v1/models
-// say so, and tool results' pictures stay as the client sent them.
-ApiServer::Impl::Impl(const ServerConfig& c, Engine& e, const text::Tokenizer& t)
-    : cfg(c), engine(e), tok(t), encoder(t), metrics(unix_now()), since(unix_now()), http(net_config(c)) {
+// Images through vision.h (video is refused: Mistral 5 reads pictures only).
+ApiServer::Impl::Impl(const ServerConfig& c, Engine& e, const text::Tokenizer& t, TowerBackend* tower)
+    : cfg(c), engine(e), tok(t), encoder(t), metrics(unix_now()), vision(c.vision, tower), since(unix_now()),
+      http(net_config(c)) {
     n_ctx = engine.status().n_ctx;
     // The server's own names for the Host check: the listen address, the loopback names, this PC's name (and its
     // mDNS name); host.docker.internal when containers can reach it (bound beyond loopback).
@@ -309,8 +309,8 @@ void ApiServer::Impl::dispatch(net::Request& req, net::Response& res) {
 void ApiServer::Impl::health(net::Response& res) {
     std::string s;
     JsonOut j(s);
-    j.obj().kv("status", "ok").kv_int("max_context", n_ctx).kv("model", cfg.model_id).kv_bool("images", false);
-    j.kv_bool("image_fetch", false);
+    j.obj().kv("status", "ok").kv_int("max_context", n_ctx).kv("model", cfg.model_id).kv_bool("images", vision.images());
+    j.kv_bool("image_fetch", vision.image_fetch());
     j.kv_bool("api_key", !cfg.api_key.empty()).kv_bool("loaded", true).kv_bool("loading", false).kv("service", "nibbler");
     j.kv_null("percent").kv_null("swap");
     if (cfg.held_memory) {
@@ -332,13 +332,15 @@ void ApiServer::Impl::props(net::Response& res) {
     j.end_obj().end_obj();
     j.kv_int("total_slots", st.total_slots).kv("model_alias", cfg.model_id);
     j.kv("chat_template", "mistral tekken v15 encoder (src/chat)");
-    j.key("modalities").obj().kv_bool("vision", false).kv_bool("video", false).end_obj();
+    j.key("modalities").obj().kv_bool("vision", vision.images()).kv_bool("video", false).end_obj();
     j.kv_bool("models_autoload", false).kv_bool("is_sleeping", false);
     j.key("chat_template_caps").obj().kv_bool("supports_tool_calls", true).kv_bool("supports_parallel_tool_calls", true);
     j.kv_bool("supports_reasoning_effort", true).kv_bool("supports_system_role", true);
     j.kv_bool("supports_preserve_reasoning", true).end_obj();
     j.kv("model_path", cfg.model_path).kv("build_info", cfg.build_info);
-    j.key("nibbler").obj().kv("version", kVersion).key("capabilities").arr().str("logprobs").end_arr().end_obj();
+    j.key("nibbler").obj().kv("version", kVersion).key("capabilities").arr().str("logprobs");
+    if (vision.images()) j.str("vision");
+    j.end_arr().end_obj();
     j.end_obj();
     send_json(res, 200, s);
 }
@@ -392,7 +394,9 @@ void ApiServer::Impl::models(net::Response& res, std::string_view id) {
     r.obj().kv("id", cfg.model_id).kv("object", "model").kv_int("created", static_cast<int64_t>(since)).kv("owned_by", "nibbler");
     r.key("status").obj().kv("value", "loaded").end_obj().kv_bool("asleep", false);
     r.key("meta").obj().kv_int("n_ctx", n_ctx).end_obj();
-    r.key("architecture").obj().key("input_modalities").arr().str("text").end_arr();
+    r.key("architecture").obj().key("input_modalities").arr().str("text");
+    if (vision.images()) r.str("image");
+    r.end_arr();
     r.key("output_modalities").arr().str("text").end_arr().end_obj().end_obj();
     if (!id.empty()) {
         if (id != cfg.model_id)
@@ -424,9 +428,7 @@ void ApiServer::Impl::metrics_route(net::Response& res) {
     j.kv_int("snapshots_thinned", c.snapshots_thinned).kv_int("snapshots_dropped", c.snapshots_dropped);
     j.kv_int("divergences", c.divergences).kv_int("divergence_tokens_lost", c.divergence_tokens_lost);
     j.kv_int("divergence_last_at", c.divergence_last_at).kv_int("divergence_last_ideal", c.divergence_last_ideal).end_obj();
-    // the Qwen server's image counters, as a stub of the same name: text only
-    j.key("vision").obj().kv_bool("images", false).kv_bool("video", false).kv_bool("image_fetch", false).end_obj();
-    j.end_obj();
+    j.key("vision").raw(vision.stats_json()).end_obj();
     send_json(res, 200, metrics.json(engine_json));
 }
 
@@ -548,8 +550,9 @@ void ApiServer::Impl::apply_template(net::Request& req, net::Response& res) {
     std::string err;
     std::vector<json::Member> members;
     std::vector<json::Value> items;
-    // the order of the tools as the generating routes render it
-    const json::Value arranged = arrange_tools(*root, members, items);
+    JsonStore pictures;
+    // the order of the tools and the tool results' pictures as the generating routes render them
+    const json::Value arranged = vision.attach_tool_images(arrange_tools(*root, members, items), pictures);
     if (!encoder.encode(arranged, prompt, &err, {.want_text = true})) return send_error(res, 400, "invalid_request_error", err);
     std::string s;
     JsonOut(s).obj().kv("prompt", prompt.text).kv_int("token_count", static_cast<int64_t>(prompt.ids.size())).end_obj();
@@ -594,8 +597,8 @@ void ApiServer::Impl::detokenize(net::Request& req, net::Response& res) {
     send_json(res, 200, s);
 }
 
-ApiServer::ApiServer(const ServerConfig& config, Engine& engine, const text::Tokenizer& tok)
-    : impl_(std::make_unique<Impl>(config, engine, tok)) {}
+ApiServer::ApiServer(const ServerConfig& config, Engine& engine, const text::Tokenizer& tok, TowerBackend* tower)
+    : impl_(std::make_unique<Impl>(config, engine, tok, tower)) {}
 
 ApiServer::~ApiServer() { stop(0); }
 

@@ -1,5 +1,5 @@
-// gpu_tower.cpp - open_gpu_tower (gpu_tower.h): src/vision's Tower on a stream of its own, and its output rows
-// converted to BF16 straight into the embedding cache's blocks. Every call runs on the server's vision worker thread.
+// gpu_tower.cpp - open_gpu_tower (gpu_tower.h): src/vision's Pixtral (Mistral 5's image encoder) on a stream of its
+// own, its output rows written straight into the embedding cache's blocks. Every call runs on the server's vision worker thread.
 #include "src/server/gpu_tower.h"
 
 #include <cuda_runtime.h>
@@ -9,8 +9,7 @@
 
 #include "src/gpu/gpu.h"
 #include "src/gpu/stream.h"
-#include "src/vision/kernels.h"
-#include "src/vision/tower.h"
+#include "src/vision/pixtral.h"
 
 namespace fp4::server {
 
@@ -26,38 +25,33 @@ public:
 
     Result<void> encode(const float* patches, std::span<const media::Grid> grids, std::span<uint16_t* const> out) override {
         if (grids.size() != out.size()) return fail("gpu tower: {} grids, {} outputs", grids.size(), out.size());
-        grids_.clear();
-        for (const media::Grid& g : grids) grids_.push_back({g.t, g.h, g.w});
-        auto tokens = tower_->encode(patches, false, grids_, stream_.get());
-        if (!tokens) return std::unexpected(tokens.error());
-        // The tower's rows are BF16 [tokens][2048] in the order of the grids, valid until the next encode: each grid's
-        // rows are copied into its own cache block (device to device, about 4 KiB a row).
-        static_assert(sizeof(vision::kern::bf16_t) == sizeof(uint16_t));
-        const vision::kern::bf16_t* y = tower_->output();
-        int64_t at = 0;
+        // one picture at a time, its rows written by the adapter's last product straight into its cache block
+        const float* p = patches;
         for (size_t i = 0; i < grids.size(); ++i) {
-            const int64_t n = vision::tokens_of(grids_[i]);
-            FP4_CUDA(cudaMemcpyAsync(out[i], y + at * vision::kOut, static_cast<size_t>(n) * vision::kOut * sizeof(uint16_t),
-                                     cudaMemcpyDeviceToDevice, stream_.get()));
-            at += n;
+            const media::Grid& g = grids[i];
+            if (g.t != 1) return fail("gpu tower: a grid of {} frames", g.t);
+            FP4_TRY(tower_->encode(p, g.h, g.w, out[i], stream_.get()));
+            p += int64_t{g.h} * g.w * kPatchValues;
         }
-        if (at != *tokens) return fail("gpu tower: {} rows for grids of {} rows", *tokens, at);
         return stream_.sync();   // the rows are complete before the engine is handed them (engine_api.h MediaRows)
     }
 
     static Result<std::unique_ptr<TowerBackend>> open(const GpuTowerOptions& o) {
-        static_assert(vision::kOut == kVisionWidth);
         std::unique_ptr<GpuTower> t(new GpuTower);
         auto st = gpu::Stream::create(0);   // normal priority; the engine's stream has the highest
         if (!st) return std::unexpected(st.error());
         t->stream_ = std::move(*st);
-        vision::TowerOptions to;
+        vision::PixtralOptions to;
         to.model_dir = o.model_dir;
         to.max_rows = static_cast<int>(o.max_patch_rows);
-        auto tower = vision::Tower::load(to, t->stream_.get());
-        if (!tower) return fail_with("loading the vision tower", tower.error());
+        auto tower = vision::Pixtral::load(to, t->stream_.get());
+        if (!tower) return fail_with("loading the image encoder", tower.error());
         t->tower_ = std::move(*tower);
-        const vision::MemoryUse mem = t->tower_->memory();
+        if (t->tower_->config().lm_width != kVisionWidth)
+            return fail("the image encoder writes rows of {}, the server expects {}", t->tower_->config().lm_width, kVisionWidth);
+        struct {
+            uint64_t weights, workspace;
+        } mem{t->tower_->weight_bytes(), t->tower_->workspace_bytes()};
         // The tower's device memory and the cache's in the process's own count (gpu::held, GET /health); the cache
         // may outlive this backend (shared), so its deleter takes its bytes off.
         t->tower_bytes_ = static_cast<int64_t>(mem.weights + mem.workspace);
@@ -72,7 +66,7 @@ public:
         });
         t->rows_ = o.cache_rows;
         constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-        t->text_ = std::format("src/vision on the GPU: weights {:.2f} GiB, workspace {:.2f} GiB for {} patch rows, "
+        t->text_ = std::format("Pixtral on the GPU: weights {:.2f} GiB, workspace {:.2f} GiB for {} patch rows, "
                                "embedding cache {} MiB, loaded in {:.1f} s",
                                static_cast<double>(mem.weights) / kGiB, static_cast<double>(mem.workspace) / kGiB,
                                t->tower_->max_rows(), bytes >> 20, t->tower_->load_seconds());
@@ -82,12 +76,11 @@ public:
 private:
     GpuTower() = default;
     gpu::Stream stream_;
-    std::unique_ptr<vision::Tower> tower_;
+    std::unique_ptr<vision::Pixtral> tower_;
     std::shared_ptr<uint16_t> arena_;
     int64_t rows_ = 0;
     int64_t tower_bytes_ = 0;   // noted in gpu::held
     std::string text_;
-    std::vector<vision::Grid> grids_;
 };
 
 }  // namespace

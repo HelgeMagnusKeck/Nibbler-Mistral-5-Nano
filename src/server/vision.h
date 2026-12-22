@@ -25,14 +25,14 @@
 
 namespace fp4::server {
 
-inline constexpr int kVisionWidth = 2048;   // BF16 values in one tower row (the LM's hidden size)
+inline constexpr int kVisionWidth = 3072;   // BF16 values in one encoder row (Mistral 5 Nano's dim)
+inline constexpr int kPatchValues = media::kPixtralRow;   // float32 values in one patch row (588)
 
 struct VisionConfig {
     bool enabled = true;                    // --no-vision: no tower, today's memory and behaviour
-    int64_t image_max_pixels = 4'194'304;   // --image-max-pixels: larger pictures are resized down (2048 x 2048,
-                                            // 4,096 rows; the tower's workspace is sized for it)
-    int64_t image_min_pixels = 65'536;      // the checkpoint's preprocessor_config.json (64 rows)
-    int64_t cache_mib = 512;                // --image-cache-mib: the embedding cache, 4 KiB per row
+    int image_size = media::kPixtralImageSize;   // --image-size: the longer side pictures are scaled down to (at most
+                                                 // vision_encoder.max_image_size, 1540: 55 x 55 rows)
+    int64_t cache_mib = 256;                // --image-cache-mib: the embedding cache, 6 KiB per row
     // --no-image-fetch turns it off: http(s) URLs in image and video parts are refused, and tool results that carry
     // a picture read as text stay as sent. On: both are fetched within `fetch`'s limits (the tests shorten them).
     bool image_fetch = true;
@@ -49,8 +49,7 @@ public:
     virtual int64_t arena_rows() const = 0;
     // Patch rows one encode() takes, all grids together.
     virtual int64_t max_patch_rows() const = 0;
-    // Runs the tower over `grids` (each t = 1: an image or one frame group of a video) of `patches` (float32
-    // [rows][1536] in host memory, the grids' rows one after the other) and writes the (h/2)*(w/2) output rows of
+    // Runs the encoder over `grids` (each t = 1: one picture) of `patches` (float32 [rows][kPatchValues] in host memory, the grids' rows one after the other) and writes the (h/2)*(w/2) output rows of
     // grid i, BF16, to out[i] (rows of arena()). Returns when they are written.
     virtual Result<void> encode(const float* patches, std::span<const media::Grid> grids,
                                 std::span<uint16_t* const> out) = 0;

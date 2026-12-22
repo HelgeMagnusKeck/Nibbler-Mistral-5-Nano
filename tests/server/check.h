@@ -122,12 +122,14 @@ inline std::string compact_json(std::string_view text) {
 // A FakeEngine and an ApiServer on a free loopback port.
 struct Rig {
     std::unique_ptr<FakeEngine> engine;
+    std::unique_ptr<TowerBackend> tower;   // vision: the CPU fake encoder
     std::unique_ptr<ApiServer> server;
     uint16_t port = 0;
-    Rig(const text::Tokenizer& tok, const FakeOptions& fo, ServerConfig cfg = {}) {
+    Rig(const text::Tokenizer& tok, const FakeOptions& fo, ServerConfig cfg = {}, bool vision = false) {
         cfg.port = 0;
         engine = std::make_unique<FakeEngine>(tok, fo);
-        server = std::make_unique<ApiServer>(cfg, *engine, tok);
+        if (vision) tower = make_fake_tower(4096, 12100);
+        server = std::make_unique<ApiServer>(cfg, *engine, tok, tower.get());
         if (!server->start()) std::printf("  cannot start the server: %s\n", server->error());
         port = server->port();
     }

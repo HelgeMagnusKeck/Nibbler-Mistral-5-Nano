@@ -26,6 +26,7 @@
 #include "src/nano/moe_decode.h"
 #include "src/nano/moe_mk.h"
 #include "src/nano/moe_sparse.h"
+#include "src/text/tokenizer.h"
 
 namespace fp4::nano {
 
@@ -498,6 +499,7 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
 }
 
 Forward::~Forward() {
+    if (mrows_) cudaFree(mrows_);
     for (auto& [key, g] : graphs_)
         if (g) cudaGraphExecDestroy(g);
     for (cudaGraphExec_t g : mgraphs_)
@@ -627,7 +629,7 @@ Result<void> Forward::run(int slot, std::span<const int32_t> ids, int logit_rows
     const int n = static_cast<int>(ids.size());
     if (n == 0) return {};
     if (slot < 0 || slot >= o_.slots) return fail("slot {} of {}", slot, o_.slots);
-    if (n == 1) return step(std::span<const int>(&slot, 1), ids);
+    if (n == 1 && !(media_rows && media_rows[0]) && ids[0] < kVocab) return step(std::span<const int>(&slot, 1), ids);
     if (wrow_[static_cast<size_t>(slot)] >= 0) return fail("slot {}: accept() the windowed step first", slot);
     const int p = pos_[static_cast<size_t>(slot)];
     if (p + n > o_.max_context) return fail("context of {} tokens is more than the {} this Forward holds", p + n, o_.max_context);
@@ -637,7 +639,7 @@ Result<void> Forward::run(int slot, std::span<const int32_t> ids, int logit_rows
         const int c = std::min(o_.max_chunk, n - done);
         const int left = n - done - c;   // rows after this chunk
         const int lr = std::max(0, logit_rows - left);   // kept rows inside this chunk
-        FP4_TRY(chunk(slot, ids.data() + done, c, std::min(lr, c)));
+        FP4_TRY(chunk(slot, ids.data() + done, c, std::min(lr, c), media_rows ? media_rows + done : nullptr));
         done += c;
     }
     logit_rows_ = logit_rows;
@@ -752,7 +754,29 @@ void Forward::prof_flush(int n) {
 
 // Rows of this chunk: positions pos_ .. pos_ + n - 1. Logits for its last `logit_rows` rows go to the first rows of
 // logits_ that the chunks of one run() have not filled yet (a run longer than one chunk keeps rows of the last ones).
-Result<void> Forward::chunk(int slot, const int32_t* ids, int n, int logit_rows) {
+Result<void> Forward::chunk(int slot, const int32_t* ids, int n, int logit_rows, const uint16_t* const* media) {
+    // Picture keys (ids >= kVocab) are [IMG] for every reader of ids; their rows replace the embedding (pass()).
+    media_chunk_ = false;
+    bool keys = false;
+    for (int r = 0; r < n && !keys; ++r) keys = ids[r] >= kVocab || ids[r] < 0;
+    if (keys || media) {
+        clean_ids_.assign(ids, ids + n);
+        for (int32_t& t : clean_ids_)
+            if (t >= kVocab || t < 0) t = text::tekken::kImg;
+        if (media) {
+            mrows_host_.assign(static_cast<size_t>(n), 0);
+            for (int r = 0; r < n; ++r) {
+                mrows_host_[static_cast<size_t>(r)] = reinterpret_cast<uint64_t>(media[r]);
+                media_chunk_ = media_chunk_ || media[r] != nullptr;
+            }
+            if (media_chunk_) {
+                if (!mrows_) FP4_TRY(cu(cudaMalloc(&mrows_, static_cast<size_t>(o_.max_chunk) * 8), "picture row table"));
+                FP4_TRY(cu(cudaMemcpyAsync(mrows_, mrows_host_.data(), static_cast<size_t>(n) * 8, cudaMemcpyHostToDevice, s_),
+                           "picture row table"));
+            }
+        }
+        ids = clean_ids_.data();
+    }
     // ids_ is read by the embedding kernel; the stream is idle here (the previous chunk ended with a sync)
     std::memcpy(ids_, ids, static_cast<size_t>(n) * 4);
     if (w_->first_block() > 0) {
@@ -1089,6 +1113,7 @@ Result<void> Forward::pass(int n, int logit_rows, bool decode, int slot, int win
     };
     if (W.first_block() == 0) {
         FP4_TRY(cu(k::embed(W.embed, ids_, n, R_, s), "embed"));
+        if (!decode && media_chunk_) FP4_TRY(cu(k::media_rows(mrows_, n, R_, s), "picture rows"));
         mark("embed");
         FP4_TRY(probe_streams(-1));
     }

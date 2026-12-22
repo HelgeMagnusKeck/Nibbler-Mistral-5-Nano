@@ -777,9 +777,21 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
     if (spec.max_tokens <= 0) return std::unexpected(Error{"max_tokens must be positive"});
     if (static_cast<int64_t>(spec.ids.size()) + spec.max_tokens > impl_->opt.n_ctx)
         return std::unexpected(Error{"the request does not fit into the context"});
-    // Mistral 5 Nano is served for text only: a request with media is refused, as the Nano engine refuses it.
-    if (!spec.media.empty()) return std::unexpected(Error{"media: this engine serves text only"});
+    // Pictures: each span's rows must lie on [IMG] tokens in Mistral's layout (row r ends with a break or the end).
     Seen seen;
+    for (const MediaRows& m : spec.media) {
+        if (!m.rows || m.gh < 1 || m.gw < 1 || m.cell < 0 ||
+            static_cast<int64_t>(m.cell) + int64_t{m.gh} * (m.gw + 1) > static_cast<int64_t>(spec.ids.size()))
+            return std::unexpected(Error{"media: a span outside the prompt"});
+        for (int32_t r = 0; r < m.gh; ++r) {
+            const size_t row = static_cast<size_t>(m.cell) + static_cast<size_t>(r) * (m.gw + 1);
+            for (int32_t c = 0; c < m.gw; ++c)
+                if (spec.ids[row + c] != text::tekken::kImg) return std::unexpected(Error{"media: a row not on [IMG]"});
+            if (spec.ids[row + m.gw] != (r + 1 < m.gh ? text::tekken::kImgBreak : text::tekken::kImgEnd))
+                return std::unexpected(Error{"media: a row without its break"});
+        }
+        seen.media.push_back({m.cell, m.gh, m.gw, m.key});
+    }
     seen.prompt_tokens = spec.ids.size();
     seen.ids.assign(spec.ids.begin(), spec.ids.end());
     seen.think = spec.think.thinking;

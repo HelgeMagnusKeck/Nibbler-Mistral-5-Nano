@@ -134,8 +134,18 @@ void test_encoder(const text::Tokenizer& tok) {
     refused("{" + u + R"(, "response_format": {"type": "yaml"}})", "unknown type", "unknown response format");
 
     // ---- refused content ----
-    refused(R"({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]})",
-            "text only", "an image");
+    // ---- pictures: one [IMG] each (the server widens it); text and then one picture: the picture first
+    same(R"({"messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}, {"type": "image_url", "image_url": {"url": "x"}}]}]})",
+         "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG]Hi[/INST]", "text and a picture");
+    expect(r.p.media.size() == 1 && r.p.ids[r.p.media[0].token] == text::tekken::kImg, "encoder: the picture's token");
+    same(R"({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}, {"type": "text", "text": "Hi"}, {"type": "image_url", "image_url": {"url": "y"}}]}]})",
+         "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST][IMG]Hi[IMG][/INST]", "pictures keep their places");
+    same(R"({"messages": [{"role": "user", "content": "Hi"}, {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}, {"type": "text", "text": "there"}]}]})",
+         "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[IMG]there[/INST]", "a picture between messages: no blank line");
+    refused(R"({"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}, {"role": "user", "content": "y"}]})",
+            "not in an assistant", "a picture in an assistant message");
+    refused(R"({"messages": [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": "x"}}]}]})",
+            "not videos", "a video");
     refused(R"({"messages": [{"role": "system", "content": [{"type": "thinking", "thinking": "x"}]}, {"role": "user", "content": "Hi"}]})",
             "assistant message", "thinking in a system message");
     refused(R"({"messages": [{"role": "user", "content": "Hi"}, {"role": "assistant", "reasoning_content": "a", "reasoning": "b", "content": "x"}, {"role": "user", "content": "y"}]})",

@@ -339,15 +339,15 @@ public:
         for (size_t i = 0; i < grids.size(); ++i) {
             const int64_t n = int64_t{grids[i].h} * grids[i].w / 4;
             for (int64_t r = 0; r < n; ++r) {
-                const float* q = p + r * 4 * media::kRowValues;
+                const float* q = p + r * 4 * kPatchValues;
                 uint16_t* y = out[i] + r * kVisionWidth;
                 for (int c = 0; c < kVisionWidth; ++c) {
-                    const int a = c % media::kRowValues, b = (c * 7 + 3) % media::kRowValues;
-                    y[c] = to_bf16(0.5f * q[a] - 0.25f * q[media::kRowValues + b] + 0.125f * q[3 * media::kRowValues + a] +
+                    const int a = c % kPatchValues, b = (c * 7 + 3) % kPatchValues;
+                    y[c] = to_bf16(0.5f * q[a] - 0.25f * q[kPatchValues + b] + 0.125f * q[3 * kPatchValues + a] +
                                    0.001f * static_cast<float>(r % 97));
                 }
             }
-            p += int64_t{grids[i].h} * grids[i].w * media::kRowValues;
+            p += int64_t{grids[i].h} * grids[i].w * kPatchValues;
         }
         return {};
     }
@@ -404,12 +404,7 @@ struct Vision::Impl {
     mutable std::mutex stats_mu;
     VisionStats st;
 
-    media::ImageOptions image_options() const {
-        media::ImageOptions o;
-        o.min_pixels = cfg.image_min_pixels;
-        o.max_pixels = cfg.image_max_pixels;
-        return o;
-    }
+    Result<media::ImagePlan> plan_of(int width, int height) const { return media::plan_pixtral(width, height, cfg.image_size); }
 
     bool memo_find(uint64_t key, Plan& out) {
         std::lock_guard lock(memo_mu);
@@ -459,7 +454,7 @@ struct Vision::Impl {
         if (memo_find(content, plan)) return {};
         auto size = media::probe_image(std::span<const uint8_t>(b.data(), b.size()));
         if (!size) return "the answer is not a picture this server reads (" + size.error().message + ")";
-        auto ip = media::plan_image(size->width, size->height, image_options());
+        auto ip = plan_of(size->width, size->height);
         if (!ip) return ip.error().message;
         plan.grid = ip->grid;
         memo_put(content, plan);
@@ -521,7 +516,7 @@ Vision::Vision(const VisionConfig& cfg, TowerBackend* tower) : impl_(std::make_u
     m.cfg = cfg;
     m.tower = cfg.enabled ? tower : nullptr;
     m.images = m.tower != nullptr;
-    m.video = m.images && media::ffmpeg_available();
+    m.video = false;   // Mistral 5 reads pictures only
     m.st.images = m.images;
     m.st.video = m.video;
     if (!m.images) return;
@@ -593,7 +588,7 @@ bool Vision::prepare(chat::Prompt& prompt, const text::Tokenizer& tok, MediaBatc
                     err = {400, name + ": the picture could not be read: " + size.error().message, "invalid_image"};
                     return false;
                 }
-                auto ip = media::plan_image(size->width, size->height, m.image_options());
+                auto ip = m.plan_of(size->width, size->height);
                 if (!ip) {
                     err = {400, name + ": " + ip.error().message, "invalid_image"};
                     return false;
@@ -700,7 +695,7 @@ bool Vision::rows(MediaBatch& batch, std::vector<MediaRows>& out, VisionError& e
                 account();
                 return false;
             }
-            auto p = media::preprocess_image(*img, m.image_options());
+            auto p = media::preprocess_pixtral(*img, m.cfg.image_size);
             if (!p) {
                 err = {400, name + ": " + p.error().message, "invalid_image"};
                 account();
@@ -762,7 +757,7 @@ bool Vision::rows(MediaBatch& batch, std::vector<MediaRows>& out, VisionError& e
                 ++j;
             }
             const auto tt = Clock::now();
-            Result<void> r = m.worker->run(patches->values.get() + int64_t{g0} * per_group * media::kRowValues, grids, outs);
+            Result<void> r = m.worker->run(patches->values.get() + int64_t{g0} * per_group * kPatchValues, grids, outs);
             tower_ms += ms_since(tt);
             ++calls;
             if (!r) {

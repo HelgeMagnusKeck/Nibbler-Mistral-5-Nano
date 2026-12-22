@@ -68,7 +68,7 @@ public:
     };
     Counters counters() const;
 
-    // What the latest 64 submits handed over. submit() refuses RequestSpec::media (text only).
+    // What the latest 64 submits handed over. submit() checks RequestSpec::media against Mistral's image layout.
     struct Seen {
         size_t prompt_tokens = 0;
         std::vector<int32_t> ids;   // the prompt
@@ -77,6 +77,11 @@ public:
         bool cache_prompt = true;   // RequestSpec::cache_prompt
         std::vector<int32_t> prediction;   // RequestSpec::prediction
         Sampling sampling;          // RequestSpec::sampling
+        struct Span {
+            int32_t cell, gh, gw;
+            uint64_t key;
+        };
+        std::vector<Span> media;    // RequestSpec::media
     };
     std::vector<Seen> seen() const;
 

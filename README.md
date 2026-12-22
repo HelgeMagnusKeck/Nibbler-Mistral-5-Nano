@@ -10,7 +10,7 @@ memory, the **NVIDIA RTX / DGX Spark** (the N1X in RTX Spark laptops, the GB10 i
 GPUs, such as the RTX 5090, are not supported yet. This branch keeps everything around the model as it is: the OpenAI
 and Anthropic APIs, the conversation cache, copy and MTP drafts, several requests at once, the dashboard and the
 [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App). It adds the core for Mistral 5 Nano 95B-A7B
-(`src/nano`): 95.2B weights, 6.7B active per token, routed experts in MXFP4, text in and text out.
+(`src/nano`): 95.2B weights, 6.7B active per token, routed experts in MXFP4, text and pictures in (the Pixtral encoder, `src/vision/pixtral.h`), text out.
 
 <p align="center"><img src="docs/readme/stats.svg" width="100%" alt="Nibbler for Mistral 5 Nano, work in progress, the best of server 0.4.8 with start-nano.ps1 -Best and server 0.4.11 with the Nibbler App's options, on an RTX Spark laptop with a 64 GB GPU share: rewriting a C++ file 318 tok/s, editing a file 180, new code with one request 107, 8 requests at once 332 in total, prefill 5,587 tok/s at 8K tokens (4,501 at 128K), mean of 15 writing tests 138 (prose 119). KL against the BF16 reference 0.0098 nats, same top token 96.5 %. Context 143,360 tokens for each of 8 slots."></p>
 

@@ -41,6 +41,9 @@ struct A4To {
 
 // R [n][3][3072] BF16. ids device or mapped int32 [n]; table device-visible [vocab][3072].
 cudaError_t embed(const uint16_t* table, const int32_t* ids, int n, uint16_t* R, cudaStream_t s);
+// After embed(): row r of R takes the 3072 BF16 values at device address rows[r] in all three streams (0: unchanged).
+// rows device memory [n].
+cudaError_t media_rows(const uint64_t* rows, int n, uint16_t* R, cudaStream_t s);
 cudaError_t read(const uint16_t* R, int n, Read3 r, uint16_t* out, cudaStream_t s);
 // q[0 .. nr) (nr <= 2) in one pass over R: the bits of nr read()s. a4 (optional): q[0]'s rows also as A4 rows.
 cudaError_t reads(const uint16_t* R, int n, const ReadTo* q, int nr, cudaStream_t s, const A4To* a4 = nullptr);

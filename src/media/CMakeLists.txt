@@ -9,6 +9,7 @@ add_library(fp4_media STATIC
     preprocess.cpp
     process.cpp
     video.cpp
+    pixtral.cpp
     media.h
     internal.h
     stb.h

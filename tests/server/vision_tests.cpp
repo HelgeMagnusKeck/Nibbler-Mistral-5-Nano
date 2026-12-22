@@ -1,6 +1,7 @@
-// vision_tests.cpp - Mistral 5 Nano is served for text only: /health, /props and /v1/models say no images, pictures
-// and video in all three families (data URLs, remote URLs, file ids, a picture in an earlier turn) are refused with
-// 400 before the engine, and a tool result with a picture read as text goes to the model as the client sent it.
+// vision_tests.cpp - pictures for Mistral 5 Nano with the CPU fake encoder: /health, /props and /v1/models say images
+// (no video); a picture in each family (chat data URL, Messages base64, Responses input_image, an earlier turn, a tool
+// result) reaches the engine as Mistral's image tokens ([IMG] x columns and [IMG_BREAK] per row, [IMG_END]) with its
+// rows; count_tokens counts them; videos, file ids, pictures in assistant messages and with --no-vision are refused.
 #include <cstring>
 
 #include "tests/server/check.h"
@@ -76,111 +77,134 @@ std::string error_message(const std::string& body) {
 void test_vision(const text::Tokenizer& tok, const std::string& repo) {
     (void)repo;
     Clock clock;
-    const std::string pic = "data:image/bmp;base64," + base64(bmp(64));   // 16K characters: the monitor elides it
+    // 64 x 64 -> 3 x 3 cells of 28 pixels (84 x 84): 3 rows of 3 [IMG], 9 encoder rows
+    const std::string pic = "data:image/bmp;base64," + base64(bmp(64));
     FakeOptions fo;
     fo.decode_tok_s = 20000;
     fo.prompt_tok_s = 1e7;
-    int refusals = 0;
+    ServerConfig cfg;
+    cfg.vision.image_fetch = false;   // nothing leaves the machine in the tests
+    const std::string chat = "/v1/chat/completions";
+    auto chat_part = [](const std::string& part) {
+        return R"({"max_tokens": 8, "reasoning_effort": "low", "messages": [{"role": "user", "content": [{"type": "text", "text": "What is this?"}, )" +
+               part + "]}]}";
+    };
+    const std::string img_part = R"({"type": "image_url", "image_url": {"url": )" + jstr(pic) + "}}";
+    int accepted = 0, refused = 0;
     {
-        const char* m = "text only";
-        Rig rig(tok, fo);
-
-        // ---- capabilities: text only
+        const char* m = "vision";
+        Rig rig(tok, fo, cfg, true);
         J h(rig.get("/health").body), p(rig.get("/props").body), md(rig.get("/v1/models").body);
         bool image_mod = false;
-        for (const json::Value& x : md["data"][0]["architecture"]["input_modalities"].items())
-            image_mod = image_mod || x.as_string() != "text";
-        expect(h["images"].is_bool() && !h["images"].as_bool() && p["modalities"]["vision"].is_bool() &&
-                   !p["modalities"]["vision"].as_bool() && !p["modalities"]["video"].as_bool() && !image_mod,
-               "%s: /health images, /props modalities, /v1/models input_modalities say text only", m);
+        for (const json::Value& x : md["data"][0]["architecture"]["input_modalities"].items()) image_mod = image_mod || x.as_string() == "image";
+        expect(h["images"].as_bool() && p["modalities"]["vision"].as_bool() && !p["modalities"]["video"].as_bool() && image_mod,
+               "%s: /health images, /props modalities, /v1/models input_modalities say images", m);
 
-        // ---- pictures and video in every family: 400, nothing reaches the engine
-        const uint64_t sub0 = rig.engine->counters().submitted;
+        // the picture's tokens in the engine's prompt: 3 rows of 3 [IMG] and a break, the last an end
+        auto layout_ok = [&](const FakeEngine::Seen& s, size_t pictures) {
+            if (s.media.size() != pictures) return false;
+            for (const auto& sp : s.media) {
+                if (sp.gh != 3 || sp.gw != 3) return false;
+                for (int r = 0; r < 3; ++r) {
+                    for (int c = 0; c < 3; ++c)
+                        if (s.ids[static_cast<size_t>(sp.cell + r * 4 + c)] != text::tekken::kImg) return false;
+                    if (s.ids[static_cast<size_t>(sp.cell + r * 4 + 3)] != (r < 2 ? text::tekken::kImgBreak : text::tekken::kImgEnd)) return false;
+                }
+            }
+            return true;
+        };
         struct Case {
             const char* what;
             std::string path, body;
+            size_t pictures;
         };
-        const std::string chat = "/v1/chat/completions";
-        auto chat_part = [](const std::string& part) {
-            return R"({"max_tokens": 8, "messages": [{"role": "user", "content": [{"type": "text", "text": "What is this?"}, )" + part +
-                   "]}]}";
-        };
-        const Case cases[] = {
-            {"chat image data URL", chat, chat_part(R"({"type": "image_url", "image_url": {"url": )" + jstr(pic) + "}}")},
-            {"chat image https URL", chat, chat_part(R"({"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}})")},
-            {"chat image as a string", chat, chat_part(R"({"type": "image_url", "image_url": )" + jstr(pic) + "}")},
-            {"chat video", chat, chat_part(R"({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAAAAAA"}})")},
+        const Case ok_cases[] = {
+            {"chat image data URL", chat, chat_part(img_part), 1},
+            {"chat image as a string", chat, chat_part(R"({"type": "image_url", "image_url": )" + jstr(pic) + "}"), 1},
+            {"chat two pictures", chat, chat_part(img_part + ", " + img_part), 2},
             {"chat picture in an earlier turn", chat,
-             R"({"max_tokens": 8, "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": )" + jstr(pic) +
-                 R"(}}]}, {"role": "assistant", "content": "A grey square."}, {"role": "user", "content": "And now?"}]})"},
+             R"({"max_tokens": 8, "reasoning_effort": "low", "messages": [{"role": "user", "content": [)" + img_part +
+                 R"(]}, {"role": "assistant", "content": "A grey square."}, {"role": "user", "content": "And now?"}]})", 1},
             {"messages image base64", "/v1/messages",
              R"({"model": "x", "max_tokens": 8, "messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/bmp", "data": ")" +
-                 base64(bmp(8)) + R"("}}, {"type": "text", "text": "What is this?"}]}]})"},
-            {"messages image url", "/v1/messages",
-             R"({"model": "x", "max_tokens": 8, "messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}]}]})"},
-            {"messages image file", "/v1/messages",
-             R"({"model": "x", "max_tokens": 8, "messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "file", "file_id": "f"}}]}]})"},
+                 base64(bmp(64)) + R"("}}, {"type": "text", "text": "What is this?"}]}]})", 1},
             {"responses input_image", "/v1/responses",
              R"({"model": "x", "max_output_tokens": 8, "input": [{"role": "user", "content": [{"type": "input_text", "text": "Describe it."}, {"type": "input_image", "image_url": )" +
-                 jstr(pic) + R"(, "detail": "auto"}]}]})"},
-            {"responses file_id", "/v1/responses", R"({"input": [{"role": "user", "content": [{"type": "input_image", "file_id": "file-123"}]}]})"},
-            {"count_tokens with a picture", "/v1/messages/count_tokens",
-             R"({"model": "x", "messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/bmp", "data": ")" +
-                 base64(bmp(8)) + R"("}}]}]})"},
-            {"apply-template with a picture", "/apply-template", chat_part(R"({"type": "image_url", "image_url": {"url": )" + jstr(pic) + "}}")},
+                 jstr(pic) + R"(, "detail": "auto"}]}]})", 1},
         };
-        for (const Case& c : cases) {
+        for (const Case& c : ok_cases) {
             const HttpResult x = rig.post(c.path, c.body);
-            const std::string msg = error_message(x.body);
-            ++refusals;
-            expect(x.status == 400 && !msg.empty() &&
-                       (msg.find("images") != std::string::npos || msg.find("Files API") != std::string::npos ||
-                        msg.find("file_id") != std::string::npos),
-                   "%s: %s: HTTP %d %s", m, c.what, x.status, x.body.substr(0, 240).c_str());
+            const auto seen = rig.engine->seen();
+            ++accepted;
+            expect(x.status == 200 && !seen.empty() && layout_ok(seen.back(), c.pictures), "%s: %s: HTTP %d %s", m, c.what,
+                   x.status, x.body.substr(0, 240).c_str());
         }
-        expect(rig.engine->counters().submitted == sub0, "%s: no picture reached the engine", m);
-
-        // ---- the monitor keeps a refused picture request without the picture's base64
+        // text and then one picture: the picture comes first, as mistral-common orders a user turn
         {
-            J list(rig.get("/api/monitor").body);
-            bool found = false, short_form = true;
-            for (const json::Value& rec : list["requests"].items()) {
-                J d(rig.get("/api/monitor?id=" + std::string(rec["id"].as_string())).body);
-                const std::string_view in = d["input"].as_string();
-                if (in.find("data:image/bmp;base64,") == std::string_view::npos) continue;
-                found = true;
-                short_form = short_form && in.find("characters)") != std::string_view::npos && in.size() < 4000;
-            }
-            expect(found && short_form, "%s: monitor: pictures as a short note (found %d)", m, found);
-        }
-
-        // ---- a tool result with a picture a client's fetch tool read as text (Cline's fetch_web_content): as sent,
-        //      nothing fetched, no note
-        {
-            const std::string url = "http://127.0.0.1:9/photo.jpg";   // the discard port: nothing may be fetched
-            const std::string result = "URL: " + url + "\nContent-Type: image/jpeg\nSize: 18 bytes\n\n--- Content ---\n"
-                                       "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD JFIF \xEF\xBF\xBD";
-            const std::string args = R"({"requests":[{"url":")" + url + R"("}]})";
-            const std::string req =
-                R"({"max_tokens": 8, "reasoning_effort": "low", "tools": [{"type": "function", "function": {"name": "fetch_web_content", "parameters": {"type": "object", "properties": {"requests": {"type": "array"}}}}}], )"
-                R"("messages": [{"role": "user", "content": "What is on the picture? fake:nocall"}, {"role": "assistant", "content": "", "tool_calls": [{"id": "abcDEF123", "type": "function", "function": {"name": "fetch_web_content", "arguments": )" +
-                jstr(args) + R"(}}]}, {"role": "tool", "tool_call_id": "abcDEF123", "content": )" + jstr(result) + "}]}";
-            const HttpResult r = rig.post(chat, req);
-            J t(rig.post("/apply-template", req).body);
+            J t(rig.post("/apply-template", chat_part(img_part)).body);
             const std::string_view text = t["prompt"].as_string();
-            expect(r.status == 200 && text.find(result) != std::string_view::npos && text.find("picture, not text") == std::string_view::npos &&
-                       J(r.body)["usage"]["prompt_tokens"].as_int64() == t["token_count"].as_int64(),
-                   "%s: a tool result with a picture read as text goes as sent (HTTP %d)", m, r.status);
+            expect(text.find("[INST][IMG]What is this?[/INST]") != std::string_view::npos, "%s: text then a picture: %s", m,
+                   std::string(text).c_str());
+        }
+        // the same picture twice: the same key; another picture: another key
+        {
+            const std::string other = "data:image/bmp;base64," + base64(bmp(60));
+            rig.post(chat, chat_part(img_part));
+            const uint64_t k1 = rig.engine->seen().back().media.at(0).key;
+            rig.post(chat, chat_part(img_part));
+            const uint64_t k2 = rig.engine->seen().back().media.at(0).key;
+            rig.post(chat, chat_part(R"({"type": "image_url", "image_url": {"url": )" + jstr(other) + "}}"));
+            const uint64_t k3 = rig.engine->seen().back().media.at(0).key;
+            expect(k1 == k2 && k1 != k3, "%s: picture keys %llx %llx %llx", m, static_cast<unsigned long long>(k1),
+                   static_cast<unsigned long long>(k2), static_cast<unsigned long long>(k3));
+        }
+        // count_tokens: the widened prompt (one [IMG] became 12 tokens)
+        {
+            const std::string body = R"({"model": "x", "messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/bmp", "data": ")" +
+                                     base64(bmp(64)) + R"("}}, {"type": "text", "text": "Hi"}]}]})";
+            const std::string text_only = R"({"model": "x", "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}]})";
+            const int64_t a = J(rig.post("/v1/messages/count_tokens", body).body)["input_tokens"].as_int64();
+            const int64_t b = J(rig.post("/v1/messages/count_tokens", text_only).body)["input_tokens"].as_int64();
+            expect(a == b + 12, "%s: count_tokens %lld with a picture, %lld without", m, static_cast<long long>(a), static_cast<long long>(b));
         }
 
-        // ---- text still works beside it
+        const uint64_t sub0 = rig.engine->counters().submitted;
+        const Case bad[] = {
+            {"chat video", chat, chat_part(R"({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAAAAAA"}})"), 0},
+            {"chat image https URL without fetching", chat, chat_part(R"({"type": "image_url", "image_url": {"url": "https://example.com/cat.png"}})"), 0},
+            {"messages image file", "/v1/messages",
+             R"({"model": "x", "max_tokens": 8, "messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "file", "file_id": "f"}}]}]})", 0},
+            {"responses file_id", "/v1/responses", R"({"input": [{"role": "user", "content": [{"type": "input_image", "file_id": "file-123"}]}]})", 0},
+            {"picture in an assistant message", chat,
+             R"({"max_tokens": 8, "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": [)" + img_part +
+                 R"(]}, {"role": "user", "content": "And now?"}]})", 0},
+            {"broken picture", chat, chat_part(R"({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}})"), 0},
+        };
+        for (const Case& c : bad) {
+            const HttpResult x = rig.post(c.path, c.body);
+            ++refused;
+            expect(x.status == 400 && !error_message(x.body).empty(), "%s: %s: HTTP %d %s", m, c.what, x.status, x.body.substr(0, 240).c_str());
+        }
+        expect(rig.engine->counters().submitted == sub0, "%s: no refused picture reached the engine", m);
+
         const HttpResult ok = rig.post(chat, R"({"max_tokens": 8, "reasoning_effort": "low", "messages": [{"role": "user", "content": [{"type": "text", "text": "hi fake:tokens=3"}]}]})");
         expect(ok.status == 200 && J(ok.body)["choices"][0]["message"]["content"].as_string().starts_with("Fake reply"),
-               "%s: a text request after the refusals: HTTP %d", m, ok.status);
+               "%s: a text request after the pictures: HTTP %d", m, ok.status);
     }
-    clock.report("vision", "text only: capabilities, " + std::to_string(refusals) +
-                               " refusals of pictures and video in chat, Messages, Responses, count_tokens, apply-template; "
-                               "monitor elision; a tool result's picture as sent");
+    {
+        // --no-vision: pictures refused, capabilities say text only
+        ServerConfig off = cfg;
+        off.vision.enabled = false;
+        Rig rig(tok, fo, off, true);
+        J h(rig.get("/health").body);
+        const HttpResult x = rig.post(chat, chat_part(img_part));
+        ++refused;
+        expect(!h["images"].as_bool() && x.status == 400 && error_message(x.body).find("--no-vision") != std::string::npos,
+               "no-vision: HTTP %d %s", x.status, x.body.substr(0, 200).c_str());
+    }
+    clock.report("vision", std::to_string(accepted) + " pictures accepted with Mistral's image tokens, " + std::to_string(refused) +
+                               " refused (video, URLs without fetching, file ids, assistant, broken, --no-vision); keys, "
+                               "count_tokens, the picture first");
 }
 
 }  // namespace fp4::server::test

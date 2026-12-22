@@ -3,8 +3,8 @@
 // HTTP error), the Mistral 5 Nano prompt from fp4_chat (the other two families are first rewritten as chat requests,
 // dialects.h), the request handed to the engine, the ends of the thinking the model opens with [THINK] (answer room,
 // budget, loop, S14 2.8, docs/nano/11-chat.md 6.5) either by the engine (ThinkControl) or by further passes, and the
-// reply turned into each family's answer: one JSON body, or an event stream. Text only: src/chat refuses images and
-// video. The connection thread does all of this; the launch thread only fills the Job.
+// reply turned into each family's answer: one JSON body, or an event stream. Pictures go through vision.h first (bytes, widened prompt, the encoder's rows);
+// video is refused. The connection thread does all of this; the launch thread only fills the Job.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -34,7 +34,6 @@ constexpr int32_t kToolCalls = text::tekken::kToolCalls;  // [TOOL_CALLS]: a cal
 constexpr int kMaxStops = 4;
 constexpr int64_t kAnswerRoomMinCap = 32;
 constexpr int64_t kAnswerReserveMin = 512;
-constexpr const char* kTextOnly = "this model is served for text only: images and videos are not supported yet";
 
 struct Fail {
     int status = 400;
@@ -404,6 +403,7 @@ struct PassBase {
     std::string cache_salt;                    // Params::cache_salt, for every pass
     bool cache_prompt = true;                  // Params::cache_prompt, for every pass
     std::vector<int32_t> prediction;           // Params::prediction tokenized, for every pass (empty: none)
+    std::vector<MediaRows> media;              // the encoder's rows of the pictures; their owners keep them alive
 };
 
 // One request from its submission to its last byte.
@@ -452,6 +452,7 @@ public:
         spec.cache_salt = base_.cache_salt;
         spec.cache_prompt = base_.cache_prompt;
         spec.prediction = base_.prediction;
+        spec.media = base_.media;
         if (engine_ctl_ && think_.active) {
             spec.think.thinking = true;
             spec.think.budget = static_cast<int32_t>(think_.budget);
@@ -520,6 +521,7 @@ public:
             spec.cache_salt = base_.cache_salt;
             spec.cache_prompt = base_.cache_prompt;
             spec.prediction = base_.prediction;
+            spec.media = base_.media;   // the spans lie in the old prompt: their cells stay
             ++passes_;
             job = std::make_unique<Job>();
             Result<SlotId> next = s_.engine.submit(spec, job.get());
@@ -1398,6 +1400,8 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     bool forced = false;
     std::vector<json::Member> members;
     std::vector<json::Value> items;
+    JsonStore pictures;   // the request with tool results' pictures attached; the prompt's views point into it
+    MediaBatch media;
     if (chat) {
         if (api == Api::chat || api == Api::messages) {
             const json::Value& msgs = (*root)["messages"];
@@ -1409,15 +1413,18 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
             refuse(400, "invalid_request_error", "input: send at least one input item", {}, "input");
             return;
         }
-        const json::Value arranged = arrange_tools(*root, members, items);
+        const json::Value arranged = vision.attach_tool_images(arrange_tools(*root, members, items), pictures);
         std::string err;
         if (!encoder.encode(arranged, prompt, &err)) {
             refuse(400, "invalid_request_error", err, {}, api == Api::responses && err.starts_with("tool_choice") ? "tool_choice" : "");
             return;
         }
-        if (!prompt.media.empty()) {   // src/chat refuses pictures already; text only, whatever the encoder does
-            refuse(400, "invalid_request_error", kTextOnly, "invalid_image");
-            return;
+        if (!prompt.media.empty()) {   // fetch, plan and widen each [IMG] to its rows
+            VisionError ve;
+            if (!vision.prepare(prompt, tok, media, ve)) {
+                refuse(ve.status, ve.status >= 500 ? "server_error" : "invalid_request_error", ve.message, ve.code);
+                return;
+            }
         }
         ids = prompt.ids;
         segments = prompt.segments;
@@ -1514,6 +1521,22 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
         rec->has_seed = true;
     }
 
+    // The encoder's rows: the embedding cache, the encoder for what it misses. After the context check, so a request
+    // that cannot fit never runs the encoder.
+    std::vector<MediaRows> media_rows;
+    if (!media.spans.empty()) {
+        const chat::MediaSpan& last = media.spans.back();
+        if (static_cast<int64_t>(last.cell) + int64_t{last.gh} * (last.gw + 1) + 1 > static_cast<int64_t>(ids.size())) {
+            refuse(400, "invalid_request_error", "the prompt ends right after an image");
+            return;
+        }
+        VisionError ve;
+        if (!vision.rows(media, media_rows, ve, p.cache_prompt)) {
+            refuse(ve.status, ve.status >= 500 ? "server_error" : "invalid_request_error", ve.message, ve.code);
+            return;
+        }
+    }
+
     PassBase base;
     base.ids = std::move(ids);
     base.segments.assign(segments.begin(), segments.end());
@@ -1521,6 +1544,7 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     base.top_logprobs = (api == Api::chat || api == Api::completions) && p.logprobs ? p.top_logprobs : -1;
     base.cache_salt = std::move(p.cache_salt);
     base.cache_prompt = p.cache_prompt;
+    base.media = std::move(media_rows);
     if (!p.prediction.empty()) tok.encode(p.prediction, base.prediction);   // plain text: control-token names stay text
     const int64_t prompt_n = static_cast<int64_t>(base.ids.size());
     std::unique_ptr<Writer> writer;
@@ -1556,11 +1580,17 @@ void ApiServer::Impl::count_tokens(net::Request& req, net::Response& res) {
     if (!translated.parse(text, po)) return send_error(res, 500, "server_error", "the request could not be rewritten");
     std::vector<json::Member> members;
     std::vector<json::Value> items;
-    const json::Value arranged = arrange_tools(translated.root(), members, items);
+    JsonStore pictures;   // the count is of the prompt the generating route renders, tool results' pictures too
+    const json::Value arranged = vision.attach_tool_images(arrange_tools(translated.root(), members, items), pictures);
     chat::Prompt prompt;
     std::string err;
     if (!encoder.encode(arranged, prompt, &err)) return send_error(res, 400, "invalid_request_error", err);
-    if (!prompt.media.empty()) return send_error(res, 400, "invalid_request_error", kTextOnly);
+    if (!prompt.media.empty()) {   // the image tokens as the model reads them (no encoder run)
+        MediaBatch media;
+        VisionError ve;
+        if (!vision.prepare(prompt, tok, media, ve))
+            return send_error(res, ve.status, ve.status >= 500 ? "server_error" : "invalid_request_error", ve.message);
+    }
     std::string s;
     JsonOut(s).obj().kv_int("input_tokens", static_cast<int64_t>(prompt.ids.size())).end_obj();
     send_json(res, 200, s);

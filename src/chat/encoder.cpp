@@ -767,6 +767,15 @@ void Encoder::Impl::join(Prompt::Scratch& s, size_t first, size_t last) const {
     flush();
 }
 
+// mistral_common's _maybe_put_image_first, which v15 runs on a user turn's and a tool result's parts: texts and then
+// one picture put the picture first. Parts [begin, end) of s.parts.
+static void image_first(std::vector<Part>& parts, uint32_t begin, uint32_t end) {
+    if (end - begin < 2 || parts[end - 1].kind != PartKind::image) return;
+    for (uint32_t p = begin; p + 1 < end; ++p)
+        if (parts[p].kind != PartKind::text) return;
+    std::rotate(parts.begin() + begin, parts.begin() + end - 1, parts.begin() + end);
+}
+
 // InstructRequestNormalizerV15: runs of one role become one message (system and tool messages stay one each); a run
 // of tool results is sorted into the order of the calls since the previous run (ids not found last, stable).
 void Encoder::Impl::normalize(Prompt::Scratch& s) const {
@@ -783,6 +792,7 @@ void Encoder::Impl::normalize(Prompt::Scratch& s) const {
                 m.parts_begin = static_cast<uint32_t>(s.parts.size());
                 join(s, k, k + 1);
                 m.parts_end = static_cast<uint32_t>(s.parts.size());
+                if (role == Role::tool) image_first(s.parts, m.parts_begin, m.parts_end);
                 s.msgs.push_back(m);
             }
             if (role == Role::tool) {
@@ -803,13 +813,7 @@ void Encoder::Impl::normalize(Prompt::Scratch& s) const {
             m.parts_begin = static_cast<uint32_t>(s.parts.size());
             join(s, i, j);
             m.parts_end = static_cast<uint32_t>(s.parts.size());
-            if (role == Role::user && m.parts_end - m.parts_begin > 1 && s.parts[m.parts_end - 1].kind == PartKind::image) {
-                // text and then its one picture: the picture leads, as mistral-common's user content orders them
-                bool texts = true;
-                for (uint32_t p = m.parts_begin; p + 1 < m.parts_end; ++p) texts = texts && s.parts[p].kind == PartKind::text;
-                if (texts)
-                    std::rotate(s.parts.begin() + m.parts_begin, s.parts.end() - 1, s.parts.begin() + m.parts_end);
-            }
+            if (role == Role::user) image_first(s.parts, m.parts_begin, m.parts_end);
             if (role == Role::assistant) {
                 m.calls_begin = raw[i].calls_begin;   // the run's calls are consecutive in s.calls
                 m.calls_end = raw[j - 1].calls_end;

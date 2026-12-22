@@ -231,7 +231,8 @@ void usage() {
         "  --fake-read T          fake: prompt tokens read per second (6500)\n"
         "  --fake-round N         fake: tokens per round (4)\n"
         "  --fake-reply N         fake: tokens of the default answer (200)\n"
-        "  --no-vision            no images: no image encoder in memory (3.3 GiB of weights)\n"
+        "  --no-vision            no images: no image encoder (3.3 GiB of weights in pinned host memory, 0.8 GiB of\n"
+        "                         GPU memory, the embedding cache in host memory)\n"
         "  --image-size N         the longer side pictures are scaled down to (1540, the most; 55 x 55 rows)\n"
         "  --image-cache-mib N    the embedding cache of encoder rows (256; 6 KiB per row)\n"
         "  --no-image-fetch       no downloads: http(s) image URLs are refused\n"
@@ -418,8 +419,7 @@ int main(int argc, char** argv) {
 #endif
     // The encoder first: it must outlive the engine (a running request holds rows of its cache), and it is allocated
     // before the engine fits its context to the free GPU memory.
-    const int64_t side = cfg.vision.image_size / fp4::media::kPixtralPatch;
-    const int64_t max_patch_rows = std::max<int64_t>(side * side, 4);
+    const int64_t max_patch_rows = std::max<int64_t>(fp4::media::pixtral_max_patch_rows(cfg.vision.image_size), 4);
     const int64_t cache_rows = cfg.vision.cache_mib * (1 << 20) / (fp4::server::kVisionWidth * 2);
     std::unique_ptr<fp4::server::TowerBackend> tower;
     if (cfg.vision.enabled) {

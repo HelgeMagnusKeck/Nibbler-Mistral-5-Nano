@@ -108,6 +108,11 @@ Result<void> write_pixtral_patches(const Image& src, const ImagePlan& p, std::sp
     return {};
 }
 
+int64_t pixtral_max_patch_rows(int image_size) {
+    const int64_t side = 2 * ((static_cast<int64_t>(std::max(image_size, 1)) + kPixtralCell - 1) / kPixtralCell);
+    return side * side;
+}
+
 Result<Patches> preprocess_pixtral(const Image& image, int image_size) {
     auto plan = plan_pixtral(image.width, image.height, image_size);
     if (!plan) return std::unexpected(plan.error());

@@ -1,8 +1,9 @@
 // pixtral.h - Mistral 5's image encoder on the GPU (params.json vision_encoder; the release's Pixtral encoder with
 // its 2 x 2 patch merger and the vision-language adapter): patch rows of 14 x 14 pixels in (media.h, section
 // Pixtral), one LM-wide row (3072) per 2 x 2 patches out, BF16. The BF16 weights are read once from the consolidated
-// checkpoint into one device allocation; every step runs on our own kernels: the products on kern::gemm (BF16
-// tensor cores, FP32 sums), attention in one pass with an online softmax (head dim 128).
+// checkpoint into one allocation in pinned host memory, a layer at a time copied into a GPU buffer (PixtralOptions::
+// host_weights); every step runs on our own kernels: the products on kern::gemm (BF16 tensor cores, FP32 sums),
+// attention in one pass with an online softmax (head dim 128).
 //
 // One layer:  x += wo . attn(rope2d(wq|wk|wv . rms(x)));  x += w2 . (silu(w1 . rms(x)) * (w3 . rms(x)))
 // Then:       rms(x) with pre_mm_projector_norm -> 2 x 2 unfold (channel-major) -> merging_layer -> w_in -> GELU
@@ -16,6 +17,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "src/gpu/result.h"
 
@@ -35,6 +37,12 @@ Result<PixtralConfig> read_pixtral_config(const std::filesystem::path& model_dir
 struct PixtralOptions {
     std::filesystem::path model_dir;
     int max_rows = 12100;   // patch rows of one encode(): 110 x 110 for image_size 1540
+    // The weights in pinned host memory (the same LPDDR5X on this chip), each layer copied into one of two GPU
+    // buffers on a stream of its own while the layer before it runs: the 3.1 GiB stay out of the GPU share, where the
+    // engine fits its context (Windows, 8 slots: 45,056 tokens a slot with the weights in the share, 135,168 without),
+    // for two buffers of one layer each (0.2 GiB). The products read the GPU's own memory as before: read in place,
+    // the weights were 25-40 % slower on a picture of 2,035 rows (each 128-row tile reads them again).
+    bool host_weights = true;
 };
 
 class Pixtral {
@@ -52,6 +60,7 @@ public:
     const PixtralConfig& config() const noexcept { return c_; }
     int max_rows() const noexcept { return max_rows_; }
     uint64_t weight_bytes() const noexcept { return weight_bytes_; }
+    bool weights_on_host() const noexcept { return host_ != nullptr; }
     uint64_t workspace_bytes() const noexcept { return work_bytes_; }
     double load_seconds() const noexcept { return load_s_; }
 
@@ -63,7 +72,21 @@ private:
     };
     PixtralConfig c_;
     int max_rows_ = 0;
-    void* weights_ = nullptr;   // one device allocation
+    void* weights_ = nullptr;   // one allocation, as the GPU addresses it
+    void* host_ = nullptr;      // host_weights: the same allocation as the host writes it (cudaHostAlloc)
+    // host_weights: piece k (layer k, or k == layers: the merge and the adapter) is bytes [from_[k], to_[k]) of the
+    // allocation; encode() copies it into buf_[k & 1] on copy_ and points the products there (staged()).
+    std::vector<uint64_t> from_, to_;
+    void* buf_[2] = {nullptr, nullptr};
+    uint64_t buf_bytes_ = 0;
+    cudaStream_t copy_ = nullptr;
+    cudaEvent_t copied_[2] = {nullptr, nullptr}, used_[2] = {nullptr, nullptr};
+    template <class T>
+    const T* staged(const T* p, int k) const {   // p (in piece k) as its copy in buf_[k & 1]; p itself without host_
+        if (!host_) return p;
+        const uint64_t off = static_cast<uint64_t>(reinterpret_cast<const uint8_t*>(p) - static_cast<const uint8_t*>(weights_));
+        return reinterpret_cast<const T*>(static_cast<const uint8_t*>(buf_[k & 1]) + (off - from_[static_cast<size_t>(k)]));
+    }
     void* work_ = nullptr;
     uint64_t weight_bytes_ = 0, work_bytes_ = 0;
     double load_s_ = 0;

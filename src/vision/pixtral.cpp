@@ -167,7 +167,12 @@ Result<PixtralConfig> read_pixtral_config(const std::filesystem::path& model_dir
 Pixtral::~Pixtral() {
     if (stage_) cudaFreeHost(stage_);
     if (work_) cudaFree(work_);
-    if (weights_) cudaFree(weights_);
+    if (host_) cudaFreeHost(host_);
+    else if (weights_) cudaFree(weights_);
+    if (buf_[0]) cudaFree(buf_[0]);
+    for (cudaEvent_t e : {copied_[0], copied_[1], used_[0], used_[1]})
+        if (e) cudaEventDestroy(e);
+    if (copy_) cudaStreamDestroy(copy_);
 }
 
 Result<std::unique_ptr<Pixtral>> Pixtral::load(const PixtralOptions& o, cudaStream_t stream) {
@@ -178,7 +183,7 @@ Result<std::unique_ptr<Pixtral>> Pixtral::load(const PixtralOptions& o, cudaStre
     P->c_ = *cfg;
     const PixtralConfig& c = P->c_;
     const int W = c.hidden, F = c.inter, E = c.lm_width, L = c.layers;
-    const int side = c.image_size / c.patch;
+    const int side = 2 * ((c.image_size + 2 * c.patch - 1) / (2 * c.patch));   // whole cells, as media's planner rounds
     P->max_rows_ = std::max(4, std::min(o.max_rows, side * side));
     auto index = model::TensorIndex::open(o.model_dir);
     if (!index) return fail_with("pixtral: reading the checkpoint's tensor index", index.error());
@@ -247,9 +252,17 @@ Result<std::unique_ptr<Pixtral>> Pixtral::load(const PixtralOptions& o, cudaStre
         largest = std::max(largest, p.info->bytes);
     }
 
-    FP4_TRY(cu(cudaMalloc(&P->weights_, P->weight_bytes_), "the weights"));
+    if (o.host_weights) {
+        FP4_TRY(cu(cudaHostAlloc(&P->host_, P->weight_bytes_, cudaHostAllocMapped | cudaHostAllocPortable),
+                   "the weights in pinned host memory"));
+        FP4_TRY(cu(cudaHostGetDevicePointer(&P->weights_, P->host_, 0), "the weights' device address"));
+    } else {
+        FP4_TRY(cu(cudaMalloc(&P->weights_, P->weight_bytes_), "the weights"));
+    }
     auto* base = static_cast<uint8_t*>(P->weights_);
-    FP4_TRY(cu(cudaMemsetAsync(base + off_zero, 0, zero_bytes, stream), "zero biases"));
+    auto* hbase = static_cast<uint8_t*>(P->host_);   // host_weights: tensors go straight to their place
+    if (hbase) std::memset(hbase + off_zero, 0, zero_bytes);
+    else FP4_TRY(cu(cudaMemsetAsync(base + off_zero, 0, zero_bytes, stream), "zero biases"));
     // reads: one tensor at a time through a pinned buffer (the largest is 25 MB)
     void* pin = nullptr;
     FP4_TRY(cu(cudaMallocHost(&pin, std::max<uint64_t>(largest, uint64_t(W) * pix::kPatchK * 2) * 2 + 4096), "a pinned buffer"));
@@ -266,7 +279,7 @@ Result<std::unique_ptr<Pixtral>> Pixtral::load(const PixtralOptions& o, cudaStre
             done();
             return fail("cannot open {}", path.string());
         }
-        auto* raw = static_cast<uint8_t*>(pin);
+        auto* raw = hbase && p.kind == 0 ? hbase + p.dst : static_cast<uint8_t*>(pin);
         if (auto r = file->read_at(p.info->offset, raw, p.info->bytes, path); !r) {
             done();
             return std::unexpected(r.error());
@@ -285,8 +298,10 @@ Result<std::unique_ptr<Pixtral>> Pixtral::load(const PixtralOptions& o, cudaStre
                 for (int i = 0; i < pix::kPatchK; ++i) d[size_t(r) * pix::kPatchK + i] = i < 588 ? src[size_t(r) * 588 + i] : 0;
             up = d, up_bytes = size_t(W) * pix::kPatchK * 2;
         }
-        if (auto r = cu(cudaMemcpyAsync(base + p.dst, up, up_bytes, cudaMemcpyHostToDevice, stream), "uploading a weight");
-            !r || !(r = cu(cudaStreamSynchronize(stream), "uploading a weight"))) {
+        if (hbase) {
+            if (p.kind != 0) std::memcpy(hbase + p.dst, up, up_bytes);
+        } else if (auto r = cu(cudaMemcpyAsync(base + p.dst, up, up_bytes, cudaMemcpyHostToDevice, stream), "uploading a weight");
+                   !r || !(r = cu(cudaStreamSynchronize(stream), "uploading a weight"))) {
             done();
             return std::unexpected(r.error());
         }
@@ -307,6 +322,21 @@ Result<std::unique_ptr<Pixtral>> Pixtral::load(const PixtralOptions& o, cudaStre
     P->ad_in_ = reinterpret_cast<const uint16_t*>(base + off_in);
     P->ad_out_ = reinterpret_cast<const uint16_t*>(base + off_out);
     P->zero_ = base + off_zero;
+    if (hbase) {
+        // piece l: layer l's tensors, laid out one after the other above; piece L: the norm, the merge and the adapter
+        for (int l = 0; l < L; ++l) {
+            P->from_.push_back(lo[static_cast<size_t>(l)].qkv);
+            P->to_.push_back(lo[static_cast<size_t>(l)].fn + align256(uint64_t(W) * 4));
+        }
+        P->from_.push_back(off_pre);
+        P->to_.push_back(off_zero);
+        for (size_t k = 0; k < P->from_.size(); ++k) P->buf_bytes_ = std::max(P->buf_bytes_, P->to_[k] - P->from_[k]);
+        FP4_TRY(cu(cudaMalloc(&P->buf_[0], 2 * P->buf_bytes_), "the layer buffers"));
+        P->buf_[1] = static_cast<uint8_t*>(P->buf_[0]) + P->buf_bytes_;
+        FP4_TRY(cu(cudaStreamCreateWithFlags(&P->copy_, cudaStreamNonBlocking), "the copy stream"));
+        for (cudaEvent_t* e : {&P->copied_[0], &P->copied_[1], &P->used_[0], &P->used_[1]})
+            FP4_TRY(cu(cudaEventCreateWithFlags(e, cudaEventDisableTiming), "an event"));
+    }
 
     // The workspace for max_rows patch rows (n) and n / 4 merged rows:
     //   x float32 [n][W]; h BF16 [n][W]; qkv BF16 [n][3W] (also the SwiGLU output [n][F], F <= 3W, and the merged
@@ -317,9 +347,16 @@ Result<std::unique_ptr<Pixtral>> Pixtral::load(const PixtralOptions& o, cudaStre
     const uint64_t sx = align256(n * W * 4), sh = align256(n * W * 2), sq = align256(n * 3 * W * 2), sa = sh;
     const uint64_t sg = align256(std::max({n * 2 * F * 2, n * pix::kPatchK * 2, n / 4 * E * 2})),
                    sp = align256(n * 588 * 4);
-    P->work_bytes_ = sx + sh + sq + sa + sg + sp;
+    // host_weights: the zero biases in GPU memory too (every product's CTAs read them), and the layer buffers counted
+    const uint64_t sz = hbase ? align256(zero_bytes) : 0;
+    P->work_bytes_ = sx + sh + sq + sa + sg + sp + sz;
     FP4_TRY(cu(cudaMalloc(&P->work_, P->work_bytes_), "the workspace"));
     auto* w = static_cast<uint8_t*>(P->work_);
+    if (hbase) {
+        P->zero_ = w + sx + sh + sq + sa + sg + sp;
+        FP4_TRY(cu(cudaMemset(w + sx + sh + sq + sa + sg + sp, 0, zero_bytes), "zero biases"));
+        P->work_bytes_ += 2 * P->buf_bytes_;
+    }
     P->x_ = reinterpret_cast<float*>(w);
     P->h_ = reinterpret_cast<uint16_t*>(w + sx);
     P->qkv_ = reinterpret_cast<uint16_t*>(w + sx + sh);
@@ -350,28 +387,53 @@ Result<void> Pixtral::encode(const float* patches, int gy, int gx, uint16_t* out
     // patch embedding (no bias) in float32, then ln_pre in place: the residual stream
     FP4_TRY(gemm(pb_, n, pix::kPatchK, patch_w_, W, x_, GemmOut::f32, "the patch embedding"));
     FP4_TRY(cu(pix::rms_rows_f32(x_, ln_pre_, n, W, c.eps, s), "ln_pre"));
+    // host_weights: piece k copied into buf_[k & 1] once that buffer's last reader (piece k - 2) is done
+    const auto issue = [&](int k) -> Result<void> {
+        const int b = k & 1;
+        FP4_TRY(cu(cudaStreamWaitEvent(copy_, used_[b], 0), "the copy waits for its buffer"));
+        FP4_TRY(cu(cudaMemcpyAsync(buf_[b], static_cast<const uint8_t*>(host_) + from_[static_cast<size_t>(k)],
+                                   to_[static_cast<size_t>(k)] - from_[static_cast<size_t>(k)], cudaMemcpyHostToDevice, copy_),
+                   "copying a layer's weights"));
+        return cu(cudaEventRecord(copied_[b], copy_), "the copy's event");
+    };
+    if (host_) {
+        FP4_TRY(cu(cudaEventRecord(used_[0], s), "an event"));   // both buffers free: the stream was synchronized
+        FP4_TRY(cu(cudaEventRecord(used_[1], s), "an event"));
+        FP4_TRY(issue(0));
+        FP4_TRY(issue(1));   // pieces 0 .. layers: at least two (a layer and the tail)
+    }
+    const auto ready = [&](int k) { return host_ ? cu(cudaStreamWaitEvent(s, copied_[k & 1], 0), "waiting for a layer's copy") : Result<void>{}; };
+    const auto done = [&](int k) -> Result<void> {   // piece k's buffer is free again; the piece two ahead goes in
+        if (!host_) return {};
+        FP4_TRY(cu(cudaEventRecord(used_[k & 1], s), "an event"));
+        return k + 2 <= c.layers ? issue(k + 2) : Result<void>{};
+    };
     pix::RopeFreqs freqs;
     for (int m = 0; m < pix::kHeadDim / 2; ++m)
         freqs.f[m] = static_cast<float>(std::pow(static_cast<double>(c.theta), -2.0 * m / pix::kHeadDim));
     for (int l = 0; l < c.layers; ++l) {
         const Layer& L = layers_[l];
-        FP4_TRY(cu(pix::rms_rows(x_, L.attn_norm, n, W, c.eps, h_, s), "attention_norm"));
-        FP4_TRY(gemm(h_, n, W, L.qkv, 3 * W, qkv_, GemmOut::bf16, "wq|wk|wv"));
+        FP4_TRY(ready(l));
+        FP4_TRY(cu(pix::rms_rows(x_, staged(L.attn_norm, l), n, W, c.eps, h_, s), "attention_norm"));
+        FP4_TRY(gemm(h_, n, W, staged(L.qkv, l), 3 * W, qkv_, GemmOut::bf16, "wq|wk|wv"));
         FP4_TRY(cu(pix::rope2d(qkv_, n, gx, H, freqs, s), "rope"));
         FP4_TRY(cu(pix::attention(qkv_, n, H, att_, s), "attention"));
-        FP4_TRY(gemm(att_, n, W, L.wo, W, x_, GemmOut::f32_add, "wo"));
-        FP4_TRY(cu(pix::rms_rows(x_, L.ffn_norm, n, W, c.eps, h_, s), "ffn_norm"));
-        FP4_TRY(gemm(h_, n, W, L.w13, 2 * F, gu_, GemmOut::bf16, "w1|w3"));
+        FP4_TRY(gemm(att_, n, W, staged(L.wo, l), W, x_, GemmOut::f32_add, "wo"));
+        FP4_TRY(cu(pix::rms_rows(x_, staged(L.ffn_norm, l), n, W, c.eps, h_, s), "ffn_norm"));
+        FP4_TRY(gemm(h_, n, W, staged(L.w13, l), 2 * F, gu_, GemmOut::bf16, "w1|w3"));
         FP4_TRY(cu(pix::swiglu(gu_, n, F, qkv_, s), "swiglu"));
-        FP4_TRY(gemm(qkv_, n, F, L.w2, W, x_, GemmOut::f32_add, "w2"));
+        FP4_TRY(gemm(qkv_, n, F, staged(L.w2, l), W, x_, GemmOut::f32_add, "w2"));
+        FP4_TRY(done(l));
     }
     // the merge and the adapter
-    FP4_TRY(cu(pix::rms_rows(x_, pre_mm_, n, W, c.text_eps, h_, s), "pre_mm_projector_norm"));
+    const int T = c.layers;   // the tail's piece
+    FP4_TRY(ready(T));
+    FP4_TRY(cu(pix::rms_rows(x_, staged(pre_mm_, T), n, W, c.text_eps, h_, s), "pre_mm_projector_norm"));
     FP4_TRY(cu(pix::unfold2(h_, gy, gx, W, att_, s), "unfold"));   // [nm][4W] = n * W values: att_ holds them
-    FP4_TRY(gemm(att_, nm, 4 * W, merge_w_, W, qkv_, GemmOut::bf16, "merging_layer"));
-    FP4_TRY(gemm(qkv_, nm, W, ad_in_, E, gu_, GemmOut::bf16_gelu, "adapter w_in"));
-    FP4_TRY(gemm(gu_, nm, E, ad_out_, E, out, GemmOut::bf16, "adapter w_out"));
-    return {};
+    FP4_TRY(gemm(att_, nm, 4 * W, staged(merge_w_, T), W, qkv_, GemmOut::bf16, "merging_layer"));
+    FP4_TRY(gemm(qkv_, nm, W, staged(ad_in_, T), E, gu_, GemmOut::bf16_gelu, "adapter w_in"));
+    FP4_TRY(gemm(gu_, nm, E, staged(ad_out_, T), E, out, GemmOut::bf16, "adapter w_out"));
+    return done(T);
 }
 
 }  // namespace fp4::vision

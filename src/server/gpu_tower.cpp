@@ -17,7 +17,7 @@ namespace {
 
 class GpuTower final : public TowerBackend {
 public:
-    ~GpuTower() override { gpu::note_held(-tower_bytes_, 0); }
+    ~GpuTower() override { gpu::note_held(-tower_device_, -tower_pinned_); }
     std::shared_ptr<uint16_t> arena() const override { return arena_; }
     int64_t arena_rows() const override { return rows_; }
     int64_t max_patch_rows() const override { return tower_->max_rows(); }
@@ -49,27 +49,37 @@ public:
         t->tower_ = std::move(*tower);
         if (t->tower_->config().lm_width != kVisionWidth)
             return fail("the image encoder writes rows of {}, the server expects {}", t->tower_->config().lm_width, kVisionWidth);
-        struct {
-            uint64_t weights, workspace;
-        } mem{t->tower_->weight_bytes(), t->tower_->workspace_bytes()};
-        // The tower's device memory and the cache's in the process's own count (gpu::held, GET /health); the cache
-        // may outlive this backend (shared), so its deleter takes its bytes off.
-        t->tower_bytes_ = static_cast<int64_t>(mem.weights + mem.workspace);
-        gpu::note_held(t->tower_bytes_, 0);
-        void* p = nullptr;
+        const bool host = t->tower_->weights_on_host();
+        const uint64_t weights = t->tower_->weight_bytes(), workspace = t->tower_->workspace_bytes();
+        // The tower's memory and the cache's in the process's own count (gpu::held, GET /health): the workspace (and the
+        // layer buffers) in GPU memory, the weights pinned; the cache may outlive this backend (shared), so its deleter
+        // takes its bytes off.
+        t->tower_device_ = static_cast<int64_t>(workspace + (host ? 0 : weights));
+        t->tower_pinned_ = static_cast<int64_t>(host ? weights : 0);
+        gpu::note_held(t->tower_device_, t->tower_pinned_);
+        // The embedding cache in pinned mapped host memory too, out of the GPU share the engine fits its context to:
+        // the encoder writes a picture's rows once, the engine's media_rows kernel reads each row once per prompt read.
+        void* host_rows = nullptr;
+        void* rows = nullptr;
         const size_t bytes = static_cast<size_t>(o.cache_rows) * kVisionWidth * sizeof(uint16_t);
-        FP4_CUDA(cudaMalloc(&p, bytes));
-        gpu::note_held(static_cast<int64_t>(bytes), 0);
-        t->arena_ = std::shared_ptr<uint16_t>(static_cast<uint16_t*>(p), [bytes](uint16_t* q) {
-            cudaFree(q);
-            gpu::note_held(-static_cast<int64_t>(bytes), 0);
+        FP4_CUDA(cudaHostAlloc(&host_rows, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+        if (const cudaError_t e = cudaHostGetDevicePointer(&rows, host_rows, 0); e != cudaSuccess) {
+            cudaFreeHost(host_rows);
+            return fail("the embedding cache's device address: {}", cudaGetErrorString(e));
+        }
+        gpu::note_held(0, static_cast<int64_t>(bytes));
+        t->arena_ = std::shared_ptr<uint16_t>(static_cast<uint16_t*>(rows), [bytes, host_rows](uint16_t*) {
+            cudaFreeHost(host_rows);
+            gpu::note_held(0, -static_cast<int64_t>(bytes));
         });
         t->rows_ = o.cache_rows;
         constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-        t->text_ = std::format("Pixtral on the GPU: weights {:.2f} GiB, workspace {:.2f} GiB for {} patch rows, "
-                               "embedding cache {} MiB, loaded in {:.1f} s",
-                               static_cast<double>(mem.weights) / kGiB, static_cast<double>(mem.workspace) / kGiB,
-                               t->tower_->max_rows(), bytes >> 20, t->tower_->load_seconds());
+        t->text_ = std::format("Pixtral on the GPU: weights {:.2f} GiB {}, GPU memory {:.2f} GiB (workspace for {} patch "
+                               "rows{}), embedding cache {} MiB in pinned host memory, loaded in {:.1f} s",
+                               static_cast<double>(weights) / kGiB,
+                               host ? "in pinned host memory (a layer at a time copied to the GPU)" : "in GPU memory",
+                               static_cast<double>(workspace) / kGiB, t->tower_->max_rows(), host ? ", two layer buffers" : "",
+                               bytes >> 20, t->tower_->load_seconds());
         return std::unique_ptr<TowerBackend>(std::move(t));
     }
 
@@ -79,7 +89,7 @@ private:
     std::unique_ptr<vision::Pixtral> tower_;
     std::shared_ptr<uint16_t> arena_;
     int64_t rows_ = 0;
-    int64_t tower_bytes_ = 0;   // noted in gpu::held
+    int64_t tower_device_ = 0, tower_pinned_ = 0;   // noted in gpu::held
     std::string text_;
 };
 

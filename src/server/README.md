@@ -151,13 +151,23 @@ or url source, Responses `input_image`), as the Qwen server took them (vision.h)
 http(s) URLs (`--no-image-fetch` refuses URLs), decoded by src/media, the encoder's rows from the embedding cache
 (`--image-cache-mib`, 256; 6 KiB a row) or from the encoder. The encoder is Mistral 5's own (src/vision/pixtral.h:
 the Pixtral encoder of params.json's vision_encoder, its 2 x 2 patch merger and the adapter into the LM's 3072),
-loaded before the engine (3.1 GiB of weights, 0.6 GiB of workspace); `--no-vision` leaves it out.
+loaded before the engine; `--no-vision` leaves it out.
+
+- Memory: the 3.1 GiB of weights and the embedding cache sit in pinned host memory (the same LPDDR5X on this chip),
+  out of the GPU share the engine fits its context to; each layer is copied into one of two GPU buffers on a stream
+  of its own while the layer before it runs, so the products read GPU memory as before. On the GPU: the workspace
+  (0.63 GiB for the largest picture) and the two buffers (0.2 GiB). Windows, 64 GiB share, 8 slots, the App's
+  options: 114,688 tokens of context a slot with pictures, 135,168 with `--no-vision` (45,056 with the weights in the
+  share). A picture of 2,035 rows encodes in 1.14 s either way; a small one (88 rows) in 97 ms against 66 ms, the
+  layer copies being the longer part.
 
 - Preprocessing (media.h, section Pixtral): mistral_common's ImageEncoder: the longer side scaled down to
-  `--image-size` (1540, the most), resized (cv2's bicubic) to whole cells of 28 pixels, CLIP mean and std. Checked
+  `--image-size` (1540, the most), resized (cv2's bicubic) to whole cells of 28 pixels, CLIP mean and std; the
+  encoder's workspace is sized for the largest grid of that size (`pixtral_max_patch_rows`: whole cells, so 1024
+  gives 74 x 74 patches). Checked
   against mistral_common itself (tools/vision/pixtral_ref.py): the same grids and patches to 3e-6.
-- Prompt (src/chat): one `[IMG]` per picture where it stands (a user turn of text and then one picture puts the
-  picture first, as mistral-common orders it; pictures in assistant or system messages are refused); the server
+- Prompt (src/chat): one `[IMG]` per picture where it stands (a user turn or a tool result of text and then one
+  picture puts the picture first, as mistral-common orders both; pictures in assistant or system messages are refused); the server
   widens it to gw `[IMG]` and an `[IMG_BREAK]` per row of cells, `[IMG_END]` after the last row (chat/media.h).
 - Engine: `MediaRows` per picture (cell of its first `[IMG]`, gh x gw rows); the Nano engine replaces the `[IMG]`
   embeddings with the rows (k::media_rows after the embedding) and holds each row as an id at or above the vocabulary,

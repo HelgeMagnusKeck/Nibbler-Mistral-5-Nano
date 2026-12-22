@@ -121,6 +121,9 @@ Result<ImagePlan> plan_pixtral(int width, int height, int image_size = kPixtralI
 Result<void> write_pixtral_patches(const Image& image, const ImagePlan& plan, std::span<float> out);
 // plan_pixtral and write_pixtral_patches into a buffer of its own (Patches::span() does not apply: 588 per row).
 Result<Patches> preprocess_pixtral(const Image& image, int image_size = kPixtralImageSize);
+// The patch rows of the largest grid plan_pixtral makes for `image_size` (the encoder's workspace): the longer side
+// rounds up to whole cells, so 1024 plans 37 cells (74 x 74 patches), not 1024 / 14 = 73 patches a side.
+int64_t pixtral_max_patch_rows(int image_size = kPixtralImageSize);
 
 // ------------------------------------------------------------------------------------------------ videos
 

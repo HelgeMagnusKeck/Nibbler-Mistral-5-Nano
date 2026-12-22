@@ -4,6 +4,7 @@
 // writes <out>.patches.f32 (float32 [rows][588], raster order), <out>.rows.bf16 (BF16 [rows / 4][3072]) and
 // <out>.json (grid, sizes, time of each encode).
 //   pixtral_check <checkpoint dir> --compare [data dir]
+// --gpu-weights (anywhere): the weights in the GPU share instead of pinned host memory, to compare the two.
 // the test: tests/vision/data/pixtral_shapes.png against the float32 reference's rows kept beside it (BF16,
 // pixtral_ref.py with REF_SAVE): every row's cosine and the relative error; exits 0 when they pass, else 1.
 // The encoder runs BF16 products with a float32 residual stream: on this picture cosine 0.9994 mean, 0.9935 the
@@ -28,6 +29,8 @@
 using namespace fp4;
 
 namespace {
+
+bool g_gpu_weights = false;   // --gpu-weights: the weights in the GPU's own memory (cudaMalloc) instead of pinned host memory
 
 float bf16(uint16_t u) {
     const uint32_t w = uint32_t(u) << 16;
@@ -54,7 +57,7 @@ int compare(const char* ckpt, const std::string& dir) {
     if (auto d = gpu::start(); !d) return std::fprintf(stderr, "FAIL gpu: %s\n", d.error().message.c_str()), 1;
     cudaStream_t s;
     cudaStreamCreate(&s);
-    auto enc = vision::Pixtral::load({ckpt, 12100}, s);
+    auto enc = vision::Pixtral::load({ckpt, 12100, !g_gpu_weights}, s);
     if (!enc) return std::fprintf(stderr, "FAIL load: %s\n", enc.error().message.c_str()), 1;
     const int gy = p->grid.h, gx = p->grid.w, nm = gy * gx / 4, E = (*enc)->config().lm_width;
     // mistral_common's grid of this 300 x 200 picture: 16 x 22 patches (224 x 308 pixels)
@@ -85,16 +88,25 @@ int compare(const char* ckpt, const std::string& dir) {
     const double cmean = csum / nm, rel = std::sqrt(err / norm);
     const bool ok = cmean >= 0.998 && cmin >= 0.98 && rel <= 0.06;
     std::printf("pixtral: %d rows against the float32 reference: cosine mean %.5f (>= 0.998), least %.5f (>= 0.98), "
-                "relative error %.2f %% (<= 6 %%); encode %.1f ms, load %.1f s: %s\n",
-                nm, cmean, cmin, rel * 100, ms, (*enc)->load_seconds(), ok ? "PASS" : "FAIL");
+                "relative error %.2f %% (<= 6 %%); encode %.1f ms, load %.1f s, weights in %s: %s\n",
+                nm, cmean, cmin, rel * 100, ms, (*enc)->load_seconds(), (*enc)->weights_on_host() ? "pinned host memory" : "the GPU share",
+                ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
 
 int main(int argc, char** argv) {
+    // --gpu-weights anywhere: the weights in the GPU share, for a comparison of the two placements
+    for (int i = 1; i < argc; ++i)
+        if (std::string_view(argv[i]) == "--gpu-weights") {
+            g_gpu_weights = true;
+            for (int j = i; j + 1 < argc; ++j) argv[j] = argv[j + 1];
+            --argc;
+            break;
+        }
     if (argc >= 3 && std::string_view(argv[2]) == "--compare") return compare(argv[1], argc > 3 ? argv[3] : "tests/vision/data");
     if (argc < 4) {
-        std::fprintf(stderr, "usage: pixtral_check <checkpoint dir> <picture> <out prefix> [image size]\n"
-                             "       pixtral_check <checkpoint dir> --compare [tests/vision/data]\n");
+        std::fprintf(stderr, "usage: pixtral_check [--gpu-weights] <checkpoint dir> <picture> <out prefix> [image size]\n"
+                             "       pixtral_check [--gpu-weights] <checkpoint dir> --compare [tests/vision/data]\n");
         return 2;
     }
     const int image_size = argc > 4 ? std::atoi(argv[4]) : media::kPixtralImageSize;
@@ -107,7 +119,7 @@ int main(int argc, char** argv) {
     if (auto d = gpu::start(); !d) return std::fprintf(stderr, "gpu: %s\n", d.error().message.c_str()), 1;
     cudaStream_t s;
     cudaStreamCreate(&s);
-    auto enc = vision::Pixtral::load({argv[1], 12100}, s);
+    auto enc = vision::Pixtral::load({argv[1], 12100, !g_gpu_weights}, s);
     if (!enc) return std::fprintf(stderr, "load: %s\n", enc.error().message.c_str()), 1;
     const int gy = p->grid.h, gx = p->grid.w, nm = gy * gx / 4, E = (*enc)->config().lm_width;
     uint16_t* out = nullptr;
@@ -132,7 +144,8 @@ int main(int argc, char** argv) {
                     "\"load_s\": %.2f, \"ms\": [%.2f, %.2f, %.2f]}\n",
                  gy, gx, p->width, p->height, img->width, img->height, E, (*enc)->load_seconds(), ms[0], ms[1], ms[2]);
     std::fclose(f);
-    std::printf("grid %d x %d patches (%d rows), picture %d x %d -> %d x %d, encode %.1f / %.1f / %.1f ms, load %.1f s\n", gy,
-                gx, nm, img->width, img->height, p->width, p->height, ms[0], ms[1], ms[2], (*enc)->load_seconds());
+    std::printf("grid %d x %d patches (%d rows), picture %d x %d -> %d x %d, encode %.1f / %.1f / %.1f ms, load %.1f s, weights in %s\n", gy,
+                gx, nm, img->width, img->height, p->width, p->height, ms[0], ms[1], ms[2], (*enc)->load_seconds(),
+                (*enc)->weights_on_host() ? "pinned host memory" : "the GPU share");
     return 0;
 }

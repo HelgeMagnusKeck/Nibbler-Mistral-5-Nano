@@ -22,6 +22,11 @@ and Anthropic APIs, the conversation cache, copy and MTP drafts, several request
   `Nibbler-Mistral-<version>-win-arm64.zip` (and an untested Linux build for the DGX Spark). The
   [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) (0.3.8 or newer) installs the server and the model:
   choose Mistral 5 Nano, or both models, in its setup. By hand, the package's `INSTALL.txt` says how.
+- **Pictures** (since 0.4.12, contributed by [@WhiteWh](https://github.com/WhiteWh)): Mistral 5's own image encoder
+  (Pixtral, 30 layers, with its patch merger and adapter) on Nibbler's kernels, in user messages and tool results of
+  all three APIs. Its weights sit in host memory and are copied to the GPU a layer at a time, so pictures cost the
+  context little: 114,688 tokens a slot at 8 slots in a 64 GiB share, 135,168 with `--no-vision` (the App's Images
+  switch off).
 - The numbers above are the best of the Nibbler App's speed test of server 0.4.8 with every option that measured
   faster (`tools/nano/start-nano.ps1 -Best`) and of the 0.4.11 release package with the App's options (rewriting a
   file 318, 8 requests at once 332). With the App's options, which need no side file: new code 79-81 tok/s, rewriting

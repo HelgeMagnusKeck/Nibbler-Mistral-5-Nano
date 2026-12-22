@@ -84,6 +84,13 @@ std::vector<double> frame_timestamps(std::span<const int64_t> indices, double vi
     return out;
 }
 
+double frame_timestamp(const VideoInfo& info, int64_t index) {
+    if (index >= 0 && static_cast<uint64_t>(index) < info.frame_times.size())
+        return info.frame_times[static_cast<size_t>(index)];
+    const double fps = info.fps > 0 && std::isfinite(info.fps) ? info.fps : 24.0;
+    return double(index) / fps;
+}
+
 std::string timestamp_text(double seconds) { return std::format("<{:.1f} seconds>", seconds); }
 
 Result<VideoPlan> plan_video(const VideoInfo& info, const VideoOptions& o) {
@@ -95,7 +102,16 @@ Result<VideoPlan> plan_video(const VideoInfo& info, const VideoOptions& o) {
     plan.width = size->width;
     plan.height = size->height;
     plan.grid = Grid{(n + kTemporalPatch - 1) / kTemporalPatch, size->height / kPatch, size->width / kPatch};
-    plan.timestamps = frame_timestamps(plan.frame_indices, info.fps);
+    std::vector<int64_t> padded(plan.frame_indices.begin(), plan.frame_indices.end());
+    if (!padded.empty()) {
+        while (padded.size() % kTemporalPatch) padded.push_back(padded.back());
+        plan.timestamps.reserve(padded.size() / kTemporalPatch);
+        for (size_t i = 0; i < padded.size(); i += kTemporalPatch) {
+            const double a = frame_timestamp(info, padded[i]);
+            const double b = frame_timestamp(info, padded[i + kTemporalPatch - 1]);
+            plan.timestamps.push_back((a + b) / 2);
+        }
+    }
     return plan;
 }
 
@@ -110,13 +126,19 @@ bool parse_i64(std::string_view s, int64_t& v) {
     return r.ec == std::errc() && r.ptr == s.data() + s.size();
 }
 
-bool parse_ratio(std::string_view s, double& v) {
+bool parse_ratio(std::string_view s, double& v, int64_t* numerator = nullptr, int64_t* denominator = nullptr) {
     const size_t slash = s.find('/');
     int64_t num = 0, den = 1;
-    if (slash == std::string_view::npos) return parse_i64(s, num) && (v = double(num), true);
-    if (!parse_i64(s.substr(0, slash), num) || !parse_i64(s.substr(slash + 1), den) || den == 0 || num == 0)
-        return false;
-    v = double(num) / double(den);
+    if (slash == std::string_view::npos) {
+        if (!parse_i64(s, num)) return false;
+        v = double(num);
+    } else {
+        if (!parse_i64(s.substr(0, slash), num) || !parse_i64(s.substr(slash + 1), den) || den == 0 || num == 0)
+            return false;
+        v = double(num) / double(den);
+    }
+    if (numerator) *numerator = num;
+    if (denominator) *denominator = den;
     return true;
 }
 
@@ -137,8 +159,9 @@ Result<VideoInfo> probe_video(std::string_view path, uint32_t timeout_ms) {
     std::string text;
     const std::vector<std::wstring> args = {
         L"-hide_banner", L"-v", L"error", L"-protocol_whitelist", L"file", L"-select_streams", L"v:0",
-        L"-show_entries",
-        L"stream=width,height,time_base,avg_frame_rate,duration:stream_side_data=rotation:packet=pts,duration,flags",
+        L"-show_packets", L"-show_frames", L"-show_entries",
+        L"stream=width,height,time_base,avg_frame_rate,duration:stream_side_data=rotation:packet=pts,duration,flags:"
+        L"frame=best_effort_timestamp",
         L"-of", L"compact", L"-i", input_arg(path)};
     auto run = detail::run_program(detail::ffprobe_exe(), args, [&](std::span<const uint8_t> c) {
         text.append(reinterpret_cast<const char*>(c.data()), c.size());
@@ -149,15 +172,19 @@ Result<VideoInfo> probe_video(std::string_view path, uint32_t timeout_ms) {
 
     VideoInfo info;
     int64_t packets = 0, min_pts = INT64_MAX, max_end = INT64_MIN;
+    std::vector<int64_t> packet_pts;
+    std::vector<int64_t> frame_pts;
     double time_base = 0, header_fps = 0, header_duration = 0;
+    int64_t time_base_num = 0, time_base_den = 1;
     for (size_t pos = 0; pos < text.size();) {
         size_t nl = text.find('\n', pos);
         if (nl == std::string::npos) nl = text.size();
         std::string_view line(text.data() + pos, nl - pos);
         pos = nl + 1;
         if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-        const bool is_packet = line.starts_with("packet|"), is_stream = line.starts_with("stream|");
-        if (!is_packet && !is_stream) continue;
+        const bool is_packet = line.starts_with("packet|"), is_frame = line.starts_with("frame|");
+        const bool is_stream = line.starts_with("stream|");
+        if (!is_packet && !is_frame && !is_stream) continue;
         int64_t pts = INT64_MIN, dur = 0;
         bool discard = false;
         for (size_t f = line.find('|'); f != std::string_view::npos;) {
@@ -173,12 +200,14 @@ Result<VideoInfo> probe_video(std::string_view path, uint32_t timeout_ms) {
                 if (k == "pts" && parse_i64(v, iv)) pts = iv;
                 else if (k == "duration" && parse_i64(v, iv)) dur = iv;
                 else if (k == "flags") discard = v.find('D') != std::string_view::npos;
+            } else if (is_frame && k == "best_effort_timestamp" && parse_i64(v, iv)) {
+                pts = iv;
             } else if (k == "width" && parse_i64(v, iv)) {
                 info.width = int(iv);
             } else if (k == "height" && parse_i64(v, iv)) {
                 info.height = int(iv);
             } else if (k == "time_base") {
-                parse_ratio(v, time_base);
+                parse_ratio(v, time_base, &time_base_num, &time_base_den);
             } else if (k == "avg_frame_rate") {
                 parse_ratio(v, header_fps);
             } else if (k == "duration") {
@@ -199,6 +228,9 @@ Result<VideoInfo> probe_video(std::string_view path, uint32_t timeout_ms) {
                 min_pts = std::min(min_pts, pts);
                 max_end = std::max(max_end, pts + dur);
             }
+            packet_pts.push_back(pts);
+        } else if (is_frame) {
+            frame_pts.push_back(pts);
         }
     }
     if (packets == 0 || info.width <= 0 || info.height <= 0) {
@@ -214,6 +246,15 @@ Result<VideoInfo> probe_video(std::string_view path, uint32_t timeout_ms) {
     } else {
         info.fps = header_fps > 0 ? header_fps : 24.0;
         info.duration = header_duration > 0 ? header_duration : double(packets) / info.fps;
+    }
+    const std::vector<int64_t>& times = frame_pts.empty() ? packet_pts : frame_pts;
+    info.frame_times.resize(times.size());
+    for (size_t i = 0; i < times.size(); ++i) {
+        if (time_base_num > 0 && time_base_den > 0 && times[i] != INT64_MIN && min_pts != INT64_MAX)
+            info.frame_times[i] =
+                ((double(times[i]) - double(min_pts)) * double(time_base_num)) / double(time_base_den);
+        else
+            info.frame_times[i] = double(i) / info.fps;
     }
     if (info.rotation % 180 != 0) std::swap(info.width, info.height);
     return info;
@@ -343,8 +384,8 @@ Result<MistralVideoPlan> plan_mistral_video(std::string_view path, const VideoOp
     out.info = *info;
     out.sampling = std::move(*sampling);
     out.image = *image;
-    const double fps = out.info.fps > 0 ? out.info.fps : 24.0;
-    for (int64_t index : out.sampling.frame_indices) out.timestamps.push_back(double(index) / fps);
+    for (int64_t index : out.sampling.frame_indices)
+        out.timestamps.push_back(frame_timestamp(out.info, index));
     return out;
 }
 
@@ -370,8 +411,8 @@ Result<MistralVideoPatches> preprocess_mistral_video(std::string_view path, cons
     out.frame_indices = frames->plan.frame_indices;
     out.info = frames->info;
     out.missing_frames = frames->missing_frames;
-    const double fps = out.info.fps > 0 ? out.info.fps : 24.0;
-    for (int64_t index : out.frame_indices) out.timestamps.push_back(double(index) / fps);
+    for (int64_t index : out.frame_indices)
+        out.timestamps.push_back(frame_timestamp(out.info, index));
 
     out.rows_per_frame = int64_t(out.image.grid.h) * out.image.grid.w;
     if (out.rows_per_frame <= 0 ||

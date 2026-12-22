@@ -141,6 +141,7 @@ struct VideoInfo {
                               // list discards (the decoder never delivers them)
     double fps = 0;           // frames / (end - begin) of the packet times; the header's average if that fails
     double duration = 0;      // end - begin, seconds
+    std::vector<double> frame_times; // presentation time of each delivered frame, relative to the first packet
     int rotation = 0;         // degrees, from the display matrix
 };
 

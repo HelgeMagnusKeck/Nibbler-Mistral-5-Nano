@@ -408,6 +408,21 @@ void test_rules() {
     auto on = smart_resize_video(20, 1080, 1920, 4096, video_pixel_budget(20, VideoOptions{}));
     expect(off && off->width == 1472 && off->height == 832 && on && on->width == 1152 && on->height == 640,
            "20 frames of 1920x1080: 1472x832 without the per-frame cap, 1152x640 with it");
+    VideoInfo vfr;
+    vfr.frames = 4;
+    vfr.fps = 2.0;
+    vfr.width = 160;
+    vfr.height = 120;
+    vfr.frame_times = {0.0, 0.1, 1.0, 2.0};
+    VideoOptions vfr_options;
+    vfr_options.fps = 1.0;
+    vfr_options.min_frames = 4;
+    vfr_options.max_frames = 4;
+    auto vfr_plan = plan_video(vfr, vfr_options);
+    expect(vfr_plan && vfr_plan->timestamps.size() == 2 &&
+               std::abs(vfr_plan->timestamps[0] - 0.05) < 1e-12 &&
+               std::abs(vfr_plan->timestamps[1] - 1.5) < 1e-12,
+           "variable-frame-rate packet timestamps replace average-fps timestamps");
     std::printf("rules: %lld checks, %lld failed (%lld image sizes, %lld video sizes, %lld sampling cases with "
                 "timestamps, timestamp text, token counts)\n",
                 g_checks - c0, g_fails - f0, (long long)n, (long long)nv, (long long)ns);
@@ -646,7 +661,10 @@ void test_video() {
             const char* want[] = {"<0.3 seconds>", "<1.4 seconds>", "<2.6 seconds>"};
             bool ok = v->plan.timestamps.size() == 3;
             for (size_t k = 0; ok && k < 3; ++k) ok = timestamp_text(v->plan.timestamps[k]) == want[k];
-            expect(ok, "timestamps 0.3 / 1.4 / 2.6 seconds");
+            expect(ok, "timestamps 0.3 / 1.4 / 2.6 seconds (got %.17g / %.17g / %.17g)",
+                   v->plan.timestamps.size() > 0 ? v->plan.timestamps[0] : -1.0,
+                   v->plan.timestamps.size() > 1 ? v->plan.timestamps[1] : -1.0,
+                   v->plan.timestamps.size() > 2 ? v->plan.timestamps[2] : -1.0);
             expect(v->plan.tokens_per_step() == 20 && v->plan.tokens() == 60, "tokens: 20 per step, 60 in all");
             auto vb = preprocess_video_bytes(read_file(clip), o);
             expect(vb && vb->patches.rows == v->patches.rows &&

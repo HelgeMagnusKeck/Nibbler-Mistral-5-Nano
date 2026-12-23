@@ -16,6 +16,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <deque>
 #include <mutex>
@@ -241,17 +242,22 @@ struct FakeEngine::Impl {
     // A call to the tool `want` (the first tool when empty) of the prompt's [AVAILABLE_TOOLS] block, with its first
     // required (else first) parameter set to a value of its type, as the model writes it: the name and the arguments
     // JSON (json.dumps' spacing). False without such a tool.
-    static bool call_of(std::string_view text, std::string_view want, std::string& name, std::string& args) {
+    // The call to `want` (empty: to the offered tools' `index`-th, counted round), with arguments made from its
+    // schema's first parameter.
+    static bool call_of(std::string_view text, std::string_view want, std::string& name, std::string& args,
+                        int64_t index = 0) {
         const size_t at = text.rfind("[AVAILABLE_TOOLS]");
         if (at == std::string_view::npos) return false;
         const size_t b = at + 17, e = text.find("[/AVAILABLE_TOOLS]", b);
         if (e == std::string_view::npos) return false;
         json::Document doc;
         if (!doc.parse(text.substr(b, e - b))) return false;
+        if (want.empty() && doc.root().size() > 0) index %= static_cast<int64_t>(doc.root().size());
         for (const json::Value& t : doc.root().items()) {
             const json::Value& fn = t["function"].is_object() ? t["function"] : t;
             const std::string_view n = fn["name"].as_string();
             if (n.empty() || (!want.empty() && want != n)) continue;
+            if (want.empty() && index-- > 0) continue;
             const json::Value& params = fn["parameters"];
             std::string_view key;
             if (params["required"].size() > 0) key = params["required"][0].as_string();
@@ -296,6 +302,30 @@ struct FakeEngine::Impl {
         const int64_t think = directive(text, "fake:think=", 0);
         j.fail_after = directive(text, "fake:fail=", -1);
         const bool nocall = text.find("fake:nocall") != std::string::npos;
+        const int64_t calls = std::max<int64_t>(1, directive(text, "fake:calls=", 1));
+        std::string call_to;   // fake:callto=NAME: the first call names NAME, which the request may not offer
+        if (const size_t ct = text.rfind("fake:callto="); ct != std::string::npos)
+            for (size_t i = ct + 12; i < text.size() && (std::isalnum(static_cast<unsigned char>(text[i])) || text[i] == '_' || text[i] == '-'); ++i)
+                call_to += text[i];
+        // The calls after the first: [TOOL_CALLS]name[ARGS]{...} to the next tools in turn.
+        const auto more_calls = [&](int64_t from) {
+            for (int64_t k = from; k < calls; ++k) {
+                std::string name, args;
+                if (!call_of(text, {}, name, args, k)) return;
+                j.head.push_back(kToolCalls);
+                tok.encode(name, j.head);
+                j.head.push_back(kArgs);
+                tok.encode(args, j.head);
+            }
+        };
+        // The first call's name and arguments: to the first tool, or fake:callto's name with no arguments.
+        const auto first_call = [&](std::string& name, std::string& args) {
+            if (call_to.empty()) return call_of(text, {}, name, args);
+            if (text.find("[AVAILABLE_TOOLS]") == std::string::npos) return false;
+            name = call_to;
+            args = "{}";
+            return true;
+        };
 
         size_t turn = j.prompt.size();
         while (turn > 0 && j.prompt[turn - 1] != kInstEnd && j.prompt[turn - 1] != kToolResultsEnd) --turn;
@@ -314,15 +344,19 @@ struct FakeEngine::Impl {
             std::string want;
             if (open > 0) tok.decode(tail.subspan(open, tail.size() - 1 - open), want);
             std::string name, args;
-            if (call_of(text, want, name, args)) tok.encode(args, j.head);
+            if (call_of(text, want, name, args)) {
+                tok.encode(args, j.head);
+                more_calls(1);
+            }
             return;
         }
         if (!tail.empty() && tail.back() == kToolCalls) {   // "[TOOL_CALLS]" alone: a call to any tool
             std::string name, args;
-            if (call_of(text, {}, name, args)) {
+            if (first_call(name, args)) {
                 tok.encode(name, j.head);
                 j.head.push_back(kArgs);
                 tok.encode(args, j.head);
+                more_calls(1);
             }
             return;
         }
@@ -354,11 +388,12 @@ struct FakeEngine::Impl {
                               std::find(tail.begin(), tail.end(), kThinkEnd) == tail.end();
         if (user && !nocall && !own_text) {
             std::string name, args;
-            if (call_of(text, {}, name, args)) {
+            if (first_call(name, args)) {
                 j.head.push_back(kToolCalls);
                 tok.encode(name, j.head);
                 j.head.push_back(kArgs);
                 tok.encode(args, j.head);
+                more_calls(1);
                 return;
             }
         }

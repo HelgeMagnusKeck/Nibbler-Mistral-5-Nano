@@ -62,7 +62,7 @@ FakeEngine checks it again.
 | `GET /api/agents?window=S` | The monitor's requests as agents (agents.h, for the dashboard page), conversations active in the last S seconds (default 10800): `{"now", "agents": [{key, title, state, kind, requests, tools, ctx_tokens, slot, started_at, last_at, active}]}`, working ones first. 400 for a window that is not a number >= 0. |
 | `GET /api/agents/detail?key=K` | One agent's task, latest instruction, error, and its latest request's thinking, answer and tool calls (main argument), unwrapped: `{"key", "lines": [{"kind": "text\|thinking\|answer\|call\|info", "s"}]}`; `info` lines head the sections. 404 for an unknown key, 400 without one. |
 | `GET /api/routes?since=N` | The model view (below): the routed experts of the tokens the engine ran after record N, `{"layers": 28, "experts": 512, "next", "dropped", "tokens": [{"seq", "request", "slot", "id", "text", "experts": [280 ints]}]}`. since 0 or absent: the newest 64. At most 512 tokens per answer. 400 for a since that is not a number. |
-| `POST /v1/chat/completions` | Plain and streamed; `image_url` parts (data: URLs, base64, http(s) URLs), `video_url` refused (400); reasoning_effort (low / high / max, below), tools/tool_choice (forced call), stop strings, logprobs/top_logprobs, return_progress, stream_options.include_usage, seed, sampling ranges as Basalt; keep-alive comments while the prompt is read. |
+| `POST /v1/chat/completions` | Plain and streamed; `image_url` parts (data: URLs, base64, http(s) URLs), `video_url` refused (400); reasoning_effort (low / high / max, below), tools/tool_choice (forced call)/parallel_tool_calls, stop strings, logprobs/top_logprobs, return_progress, stream_options.include_usage, seed, sampling ranges as Basalt; keep-alive comments while the prompt is read. |
 | `POST /v1/completions` | Raw prompt (control-token names such as `[INST]` parsed), plain and streamed; `<s>` is put in front unless the text starts with it. `logprobs: true` / `top_logprobs` (master's lever 46) in the chat form, `"logprobs": {"content": [...]}` in the choice and the stream chunks (not OpenAI's legacy `logprobs: <n>` form, which stays a 400). |
 | `POST /v1/messages` (also `/v1/v1/...`) | Anthropic Messages as Basalt 0.7.1 (dialects.cpp rewrites it as a chat request, writers.cpp answers): system blocks, text/image (base64 source)/thinking/tool_use/tool_result blocks, tools with `input_schema`, `tool_choice` auto/any/tool/none, `thinking` disabled/enabled with `budget_tokens`, `output_config.effort`, `stop_sequences` (no limit; `stop_reason` `stop_sequence` with the string), typed SSE events (`message_start`, `content_block_*`, `message_delta` with usage and timings, `message_stop`, `error`). Unknown model 404 `not_found_error`. |
 | `POST /v1/messages/count_tokens` | `{"input_tokens": N}`: the prompt the same request would get (tool order included), without the engine. |
@@ -95,8 +95,15 @@ Beyond the route table (S14 2.2, 2.8):
   place of the answer's first id with one more pass). A `[TOOL_CALLS]` alone at the end of the prompt made the model
   write its thinking as the tool's name: it opens nearly every reply with `[THINK]`, also at effort low
   (tools/nano/toolgate_nano.py, 2026-12-21: 4 of 117 greedy and 8 of 234 sampled required calls). A call to a name
-  the request's tools do not have is no call: it goes out as the text the model wrote (`[TOOL_CALLS]name[ARGS]...`),
-  and later calls keep their client indexes 0, 1, ... After a forced call the reply ends (`tool_calls`), as Basalt. Call ids are 9 letters and digits, Mistral's form.
+  the request's tools do not have is a call like the others, so an agent can answer "unknown tool" and the model
+  correct itself (issue #8: as text it ended the agent's task with the control token in front of its user). It goes
+  out as the text the model wrote (`[TOOL_CALLS]name[ARGS]...`) when the request has no tools (or `tool_choice`
+  none), when the name is no tool name (letters, digits, `_`, `-`, `.`; the model's thinking written after a
+  `[TOOL_CALLS]` is not one), or with `--unknown-calls-as-text` (0.4.12's behaviour); calls after such text keep
+  their client indexes 0, 1, ... How many calls: `tool_choice` required means at least one, the model may write more
+  (vLLM's grammar for it allows a list); a named choice gets one, and the reply ends after it (`tool_calls`), as
+  Basalt; `parallel_tool_calls: false` (chat and Responses; Anthropic's `tool_choice.disable_parallel_tool_use`)
+  ends the reply when the first call's arguments are complete. Call ids are 9 letters and digits, Mistral's form.
 - **Host and Origin** (no API key only): `Host` must be an IP, `localhost`, `*.localhost`, one of the server's names
   (listen address, PC name and `.local`, `host.docker.internal` when bound beyond loopback) or `--allowed-host`
   (`"*"`, `.example.org`), else 403 `forbidden` (also /health). A POST under `/v1/`, `/tokenize` or `/detokenize` with

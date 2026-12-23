@@ -224,6 +224,9 @@ void usage() {
         "  --answer-room N        tokens of a request's cap kept for the answer once the model thinks (-1 Basalt's\n"
         "                         rule, 0 off)\n"
         "  --thinking-loop N      this many equal tokens in a row end the thinking (256; 0 off)\n"
+        "  --unknown-calls-as-text  a call to a tool the request does not offer goes out as the text the model wrote\n"
+        "                         ([TOOL_CALLS]name[ARGS]{...}) and ends the turn, as 0.4.12 did; without it, as a tool call\n"
+        "                         like the others, so an agent can answer that the tool does not exist\n"
         "  --allowed-host NAME    without a key: a Host name to answer besides IPs and localhost (\"*\" any)\n"
         "  --trusted-origin URL   without a key: a web page origin allowed to POST (\"*\" any)\n"
         "  --fake-think-control   fake: the engine ends the thinking itself (engine_api.h ThinkControl)\n"
@@ -322,6 +325,7 @@ int main(int argc, char** argv) {
         else if (a == "--build-info" && has) cfg.build_info = next();
         else if (a == "--answer-room" && has) cfg.answer_room = std::atoi(next().c_str());
         else if (a == "--thinking-loop" && has) cfg.thinking_loop_tokens = std::atoi(next().c_str());
+        else if (a == "--unknown-calls-as-text") cfg.unknown_calls_as_text = true;
         else if (a == "--allowed-host" && has) cfg.allowed_hosts.push_back(next());
         else if (a == "--trusted-origin" && has) cfg.trusted_origins.push_back(next());
         else if (a == "--no-vision") cfg.vision.enabled = false;

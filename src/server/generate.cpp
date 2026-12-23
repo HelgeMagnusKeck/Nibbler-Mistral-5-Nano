@@ -117,6 +117,17 @@ std::string show(const json::Value& v) {
     return s;
 }
 
+// A name a client could have offered as a tool: OpenAI's function names (letters, digits, _ and -, at most 64), with
+// '.' for the Responses namespaces (ns.name). What the model writes after [TOOL_CALLS] when it is no call at all
+// (its thinking, "I should read it.[/THINK][TOOL_CALLS]read_file") is not one.
+bool tool_name_like(std::string_view name) {
+    if (name.empty() || name.size() > 128) return false;
+    for (const char c : name)
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
+            return false;
+    return true;
+}
+
 struct Params {
     bool stream = false, include_usage = false, return_progress = false, timings_per_token = false;
     int64_t max_tokens = -1;   // -1: all the room the context leaves
@@ -130,6 +141,9 @@ struct Params {
     std::string cache_salt;        // the conversation cache shares cells only between requests with the same salt
     bool cache_prompt = true;      // llama.cpp's cache_prompt: false reads the whole prompt cold and keeps nothing
     std::string prediction;        // OpenAI's prediction content (empty: none or unreadable)
+    // OpenAI's parallel_tool_calls (Responses too), false also for Anthropic's tool_choice.disable_parallel_tool_use:
+    // at most one call in the reply; the server ends it when the first call's arguments are complete.
+    bool parallel_tool_calls = true;
 };
 
 // OpenAI's predicted outputs: {"type": "content", "content": "<text>" | [{"type": "text", "text": "..."}, ...]}. Only
@@ -172,6 +186,16 @@ bool read_params(const json::Value& r, Params& p, Fail& f, Api api) {
         p.return_progress = rp->as_bool();
     }
     p.timings_per_token = truthy_json(r["timings_per_token"]);
+    if (const json::Value* pc = r.find("parallel_tool_calls"); pc && !pc->is_null()) {
+        if (!pc->is_bool()) return fail(f, "parallel_tool_calls: expected a boolean, not " + show(*pc), "parallel_tool_calls");
+        p.parallel_tool_calls = pc->as_bool();
+    }
+    if (const json::Value& tc = r["tool_choice"]; tc.is_object()) {   // Anthropic's form of the same
+        const json::Value& d = tc["disable_parallel_tool_use"];
+        if (!d.is_null() && !d.is_bool())
+            return fail(f, "tool_choice.disable_parallel_tool_use: expected a boolean, not " + show(d), "tool_choice");
+        if (d.is_bool() && d.as_bool()) p.parallel_tool_calls = false;
+    }
     for (std::string_view key : {std::string_view("max_completion_tokens"), std::string_view("max_tokens")}) {
         const json::Value* v = r.find(key);
         if (!v || v->is_null()) continue;
@@ -411,10 +435,10 @@ class Generation {
 public:
     Generation(ApiServer::Impl& s, net::Response& res, MonitorRecord& rec, const Params& p, Api api, std::string id,
                std::string_view model, std::string_view asked, std::string_view path, PassBase base, int64_t cap,
-               ThinkPlan think, bool forced, std::unique_ptr<Writer> writer)
+               ThinkPlan think, bool one_call, std::unique_ptr<Writer> writer)
         : s_(s), res_(res), rec_(rec), p_(p), api_(api), chat_(api != Api::completions), id_(std::move(id)),
           asked_(asked), path_(path), base_(std::move(base)), prompt_tokens_(base_.ids.size()), cap_(cap),
-          think_(std::move(think)), forced_(forced), engine_ctl_(s.engine.think_control()), writer_(std::move(writer)),
+          think_(std::move(think)), one_call_(one_call), engine_ctl_(s.engine.think_control()), writer_(std::move(writer)),
           stops_(p.stops), parser_(s.tok), utf_(s.tok) {
         created_ = static_cast<int64_t>(unix_now());
         JsonOut j(head_);
@@ -619,8 +643,8 @@ private:
                     ended_ = parser_.push(id, events);
                     if (in_think || parser_.in_thinking()) ++reasoning_tokens_;   // [THINK] .. [/THINK], both counted
                     for (const chat::Event& e : events) on_event(e);
-                    if (forced_done_) {
-                        cut_ = true;   // no second call after a forced one (Basalt's rule)
+                    if (calls_done_) {
+                        cut_ = true;   // no second call: a named forced call (Basalt's rule) or parallel_tool_calls false
                         break;
                     }
                     if (!engine_ctl_ && think_.active) watch_thinking(id, in_think);
@@ -920,9 +944,14 @@ private:
                     else
                         rec_.calls_cut = true;
                 }
-                // A name the request's tools do not have is no call (vLLM's grammar never lets one through): the
-                // client gets the call as the text the model wrote.
-                c.foreign = std::find(tool_names_.begin(), tool_names_.end(), c.name) == tool_names_.end();
+                // A name the request's tools do not have (vLLM's grammar never lets one through) goes out as a call
+                // like the others: an agent answers it with "unknown tool" and the model can correct itself, where
+                // text ends the agent's turn with the control token in front of its user. It goes out as the text
+                // the model wrote when the request offers no tools (none sent, or tool_choice none: the client
+                // asked for no calls), when the name is no tool name at all (tool_name_like), or with
+                // --unknown-calls-as-text (the behaviour of 0.4.12 and before).
+                c.foreign = std::find(tool_names_.begin(), tool_names_.end(), c.name) == tool_names_.end() &&
+                            (tool_names_.empty() || s_.cfg.unknown_calls_as_text || !tool_name_like(c.name));
                 if (c.foreign) {
                     emit_text(Cat::content, "[TOOL_CALLS]" + c.name + "[ARGS]");
                     break;
@@ -975,7 +1004,7 @@ private:
                 calls_[e.call].args = e.text;   // the spaced json.dumps form, for the answer without streaming
                 if (calls_[e.call].foreign) break;
                 if (writer_) writer_->call_end(out_, calls_[e.call].shown, e.complete);
-                if (forced_ && e.complete) forced_done_ = true;
+                if (one_call_ && e.complete) calls_done_ = true;
                 break;
             case chat::EventKind::end:
                 flush_stops();
@@ -1049,7 +1078,7 @@ private:
                 parser_.finish(er, events);
                 for (const chat::Event& e : events) on_event(e);
             }
-            reason = stops_.hit() ? "stop" : forced_done_ ? "tool_calls" : std::string(parser_.finish_reason());
+            reason = stops_.hit() ? "stop" : calls_done_ ? "tool_calls" : std::string(parser_.finish_reason());
             if (reason == "tool_calls" &&
                 std::none_of(calls_.begin(), calls_.end(), [](const Call& c) { return c.ended && c.complete; }))
                 reason = "stop";   // only calls to names the tools do not have: text
@@ -1186,7 +1215,7 @@ private:
         FinishedRequest fr;
         fr.id = rec_.id;
         fr.path = rec_.path;
-        fr.finish = f.reason == FinishReason::cancelled && !stops_.hit() && !forced_done_ && gone_ ? "cancelled" : reason;
+        fr.finish = f.reason == FinishReason::cancelled && !stops_.hit() && !calls_done_ && gone_ ? "cancelled" : reason;
         fr.slot = f.slot;
         fr.time = rec_.started_at;
         fr.duration_s = now - rec_.started_at;
@@ -1218,7 +1247,8 @@ private:
     size_t prompt_tokens_;
     int64_t cap_;
     ThinkPlan think_;
-    bool forced_, engine_ctl_;
+    bool one_call_;   // the reply ends after its first call: tool_choice named, or parallel_tool_calls false
+    bool engine_ctl_;
     std::unique_ptr<Writer> writer_;
     int64_t created_ = 0;
     StopMatcher stops_;
@@ -1231,7 +1261,7 @@ private:
     double first_token_s_ = -1, first_token_ms_ = -1, last_write_ = 0, started_ = 0;
     std::string content_, reasoning_;
     std::vector<Call> calls_;
-    std::vector<std::string> tool_names_;   // the request's tools (a call to another name goes out as text)
+    std::vector<std::string> tool_names_;   // the request's tools (a call to another name: see tool_start)
     uint32_t shown_calls_ = 0;
     std::vector<Pending> pending_;
     Cat last_cat_ = Cat::content;
@@ -1242,7 +1272,7 @@ private:
     int passes_ = 1;
     Finish total_;
     std::vector<int32_t> kept_, inject_, opening_;
-    bool cut_ = false, forced_done_ = false, budget_spent_ = false;
+    bool cut_ = false, calls_done_ = false, budget_spent_ = false;
     bool call_due_ = false;   // require_call: no [TOOL_CALLS] yet
     int64_t thought_ = 0, run_n_ = 0;
     int32_t run_id_ = -1;
@@ -1551,8 +1581,11 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     if (api == Api::messages) writer = make_anthropic_writer(cfg.model_id, prompt_n);
     else if (api == Api::responses) writer = make_responses_writer(sent, rinfo, cfg.model_id, prompt_n);
 
+    // One call at most: a named choice (Basalt's rule; vLLM's guided arguments make it one), or parallel_tool_calls
+    // false. tool_choice required means at least one: the model may write more, as vLLM's grammar for it allows.
+    const bool one_call = chat && (prompt.tool_choice == chat::ToolChoice::named || !p.parallel_tool_calls);
     Generation gen(*this, res, *rec, p, api, (chat ? "chatcmpl-" : "cmpl-") + random_hex(24), cfg.model_id, asked,
-                   path, std::move(base), cap, std::move(think), forced, std::move(writer));
+                   path, std::move(base), cap, std::move(think), one_call, std::move(writer));
     if (chat) gen.start_parser(prompt.tools, opening);
     if (call_due) gen.require_call();
     auto job = std::make_unique<Job>();

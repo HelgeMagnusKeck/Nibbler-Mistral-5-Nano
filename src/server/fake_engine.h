@@ -36,6 +36,8 @@ struct FakeOptions {
 // Directives a prompt may carry in its text (any message):
 //   fake:tokens=N   the answer has N tokens before its end token
 //   fake:nocall     no tool call even if tools are offered
+//   fake:calls=N    N calls in the reply (also after a forced opening), to the offered tools in turn
+//   fake:callto=X   the first call names X (letters, digits, _ and -), a tool the request need not offer, with {}
 //   fake:fail=N     the engine fails after N tokens (FinishReason::error)
 //   fake:think=N    N tokens of thinking (when the model thinks)
 //   fake:thinkend   the thinking ends with </s> instead of [/THINK] (S14 2.8)

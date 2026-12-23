@@ -36,6 +36,10 @@ struct ServerConfig {
     // cap of 32 or more), 0 off, N that many tokens kept for the answer.
     int32_t answer_room = -1;
     int32_t thinking_loop_tokens = 256;              // one token this often in a row inside the thinking ends it; 0 off
+    // A call to a tool the request does not offer: false (the default) a tool call like the others, true the text
+    // the model wrote ("[TOOL_CALLS]name[ARGS]{...}", the behaviour of 0.4.12 and before; --unknown-calls-as-text).
+    // A request without tools (or with tool_choice none) gets the text either way.
+    bool unknown_calls_as_text = false;
     // Without an API key (S14 2.2): Host names allowed besides IPs, localhost, *.localhost and the server's own names
     // ("*" any; ".example.com" it and below), and web origins allowed to POST ("*" any page).
     std::vector<std::string> allowed_hosts;

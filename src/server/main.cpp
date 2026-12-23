@@ -178,7 +178,10 @@ void usage() {
         "  --ctx N                context in tokens per request (131072; up to 2097152). The Nano engine's caches take\n"
         "                         ctx x slots x 9,248 bytes (10,404 with --mtp); when weights and caches do not fit the\n"
         "                         free GPU memory (less 0.5 GiB) it takes the largest context that does (a multiple of 4096,\n"
-        "                         at least 8192) and says so; /props and /slots show the context in effect\n"
+        "                         at least 8192) and says so; /props and /slots show the context in effect. Free: on\n"
+        "                         unified memory (Linux, DGX Spark) MemAvailable, the page cache counted as free\n"
+        "  --ctx-strict           Nano engine: a --ctx that does not fit stops the start with an error instead of\n"
+        "                         a smaller context (for clients configured for a fixed length)\n"
         "  --slots N              requests at once (4; the Nano engine takes 1..32)\n"
         "  --no-cache             no conversation cache: every request reads its prompt from the start\n"
         "  --snapshots N          conversation cache: state snapshots per slot (2; 0..8, 28.4 MB each)\n"
@@ -263,6 +266,7 @@ int main(int argc, char** argv) {
     bool plan = false;      // --plan: no memory plan for Nano (answered with ok false)
     std::string models;     // --models / --model-dir
     int prompt_chunk = 0;   // --prompt-chunk: 0 = the engine's default
+    bool ctx_strict = false;   // --ctx-strict: the Nano engine refuses to start rather than shrink the context
     int prompt_budget = 0;  // --prompt-budget: 0 = off
     bool trunk8 = false, head8 = false;   // the Nano engine's 8-bit options, default off
     std::string trunk4;                   // the Nano engine's NVFP4 groups ("all" for --trunk4 alone), default none
@@ -293,6 +297,7 @@ int main(int argc, char** argv) {
         else if ((a == "--models" || a == "--model-dir") && has) models = next();
         else if (a == "--api-key" && has) cfg.api_key = next();
         else if (a == "--ctx" && has) fo.n_ctx = std::atoi(next().c_str());
+        else if (a == "--ctx-strict") ctx_strict = true;
         else if (a == "--slots" && has) fo.slots = std::atoi(next().c_str());
         else if (a == "--prompt-chunk" && has) prompt_chunk = std::atoi(next().c_str());
         else if (a == "--prompt-budget" && has) prompt_budget = std::atoi(next().c_str());
@@ -459,6 +464,7 @@ int main(int argc, char** argv) {
         fp4::nano::EngineOptions es;
         es.model_dir = model_dir;
         es.max_context = fo.n_ctx;
+        es.ctx_strict = ctx_strict;
         es.slots = fo.slots;
         if (prompt_chunk > 0) es.prompt_chunk = prompt_chunk;
         es.prompt_budget = prompt_budget > 0 ? prompt_budget : 0;
@@ -503,6 +509,7 @@ int main(int argc, char** argv) {
     }
     const double t_engine = since(t_main);
     (void)prompt_chunk;
+    (void)ctx_strict;
     (void)prompt_budget;
     (void)trunk8;
     (void)head8;

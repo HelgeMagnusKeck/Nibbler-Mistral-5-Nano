@@ -26,6 +26,9 @@ By hand
          --copy 32 --snapshots 3 --snap-stride 8192
 
      The server answers on http://127.0.0.1:8086 with the OpenAI and Anthropic APIs. Ctrl+C stops it.
+  Memory: the context is fitted to the memory free at start (MemAvailable, the page cache counted as free, less
+  0.5 GiB). When --ctx x --slots does not fit, the server takes the largest context that does and says so in its
+  first lines; with --ctx-strict it stops with an error instead.
   bin/nibbler --help lists every option.
 
 Files

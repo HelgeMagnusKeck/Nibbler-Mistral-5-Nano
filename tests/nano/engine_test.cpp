@@ -3,7 +3,8 @@
 // host sampling, logprobs, Sink calls, stop ids, cancel, the status snapshot, several requests at once giving each
 // exactly the tokens it gets alone). --mtp N: the engine with MTP rounds of N drafts, and first an engine without, whose
 // greedy, sampled and three-prompt tokens the MTP engine must give exactly. Last, the context auto-fit: 1,048,576
-// tokens asked for in 6 GiB of (pretended) free GPU memory give a smaller context in status, and a request runs.
+// tokens asked for in 6 GiB of (pretended) free GPU memory give a smaller context in status, and a request runs;
+// with ctx_strict the same start is an error.
 // --copy N: copy drafts (with or without --mtp): the same checks against the engine without drafts, and oracle copy
 // drafts (the reference's tokens, one in 11 made wrong; with --mtp also the MTP oracle's) on two 40-token requests at
 // once, so windows past the GDP banks are kept to every length and the state is replayed.
@@ -414,6 +415,16 @@ int run(int argc, char** argv) {
             const bool sent = submit(**ef, s, greedy_sp, 5);
             check(sent && s.wait(60) && s.fin.reason == FinishReason::length && s.out.size() == 5, "auto-fit: a request runs in it");
         }
+    }
+    {   // ctx_strict (--ctx-strict): the same context does not start rather than shrink
+        nano::EngineOptions f = o;
+        f.max_context = 1 << 20;
+        f.test_gpu_free = 6ull << 30;
+        f.ctx_strict = true;
+        auto ef = nano::open_engine(f);
+        check(!ef && ef.error().message.find("context 1048576 does not fit") != std::string::npos &&
+                  ef.error().message.find("--ctx-strict") != std::string::npos,
+              std::format("ctx_strict: 1,048,576 asked for in 6 GiB is an error: {}", ef ? std::string("it started") : ef.error().message));
     }
     std::printf("%s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

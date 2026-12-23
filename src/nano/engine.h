@@ -76,7 +76,12 @@ struct EngineOptions {
     bool think_control = true;
     // max_context is fitted at start: when weights, caches, snapshots and work memory do not fit the free GPU memory
     // less 0.5 GiB, the largest context below that fits (a multiple of 4,096, at least 8,192) with a line on stdout;
-    // status().n_ctx is the context in effect.
+    // status().n_ctx is the context in effect. The free GPU memory: on unified memory (Linux, the DGX Spark)
+    // MemAvailable, and the pinned host memory of the weights counts too (one pool); else what cudaMemGetInfo and
+    // the share have free. Weights that do not fit with a context of 8,192 are an error.
+    // ctx_strict (--ctx-strict): a context that does not fit is an error instead of a smaller one (clients
+    // configured for a fixed length).
+    bool ctx_strict = false;
     uint64_t test_gpu_free = 0;          // tests: the free GPU memory to fit into (0: measured)
     // Tests: called on the launch thread with each request's drafts of a round (generated: its tokens so far, so draft
     // k stands for token generated + k); may rewrite them.

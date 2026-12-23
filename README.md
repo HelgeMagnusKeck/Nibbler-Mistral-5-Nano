@@ -45,7 +45,9 @@ pwsh -File tools\nano\start-nano.ps1 -Models <checkpoint folder> -Slots 8 -Ctx 2
 ```
 
 The server then answers on `http://127.0.0.1:8085`, the same as Nibbler's. The engine fits the context to the free
-GPU memory (143,360 per slot at 8 slots with `-Best`, less with the 8-bit trunk). The header of `start-nano.ps1` lists every option.
+GPU memory (143,360 per slot at 8 slots with `-Best`, less with the 8-bit trunk). On Linux with unified memory (the
+DGX Spark) the free memory is MemAvailable, so the page cache counts as free, as in Nibbler for Qwen. `--ctx-strict`
+stops the start with an error instead of a smaller context. The header of `start-nano.ps1` lists every option.
 
 This is `-Best` without its 4-bit trunk. `-Best` also stores most of the block linears in NVFP4 with calibrated values
 from a side file, which is made by `tools/w4cal/nano_w4cal.py` and not published. Without the side file the trunk

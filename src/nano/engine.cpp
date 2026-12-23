@@ -962,17 +962,30 @@ private:
         // staging is freed after the load and stays free as headroom (1 GiB until 2026-12-20, when the dsa stack fix
         // had freed the 0.9 GiB the driver's stack took of it)
         {
+            // Unified memory (Linux on the DGX Spark): cudaMalloc, pinned memory and the page cache share the kernel's
+            // RAM, and what a start can have is MemAvailable (share_bytes - adapter_dedicated_used there), the page
+            // cache the kernel gives back included. cudaMemGetInfo's free figure counts that cache as used: after
+            // another server's files were read it said 72 GiB where about 112 were available, and the context shrank
+            // (issue #8); the Qwen engine's plan counts MemAvailable too. The weights' pinned host memory comes out of
+            // the same pool there, so it counts with the device block.
+            const bool unified = gpu::device().unified_memory;
             uint64_t free_b = o_.test_gpu_free;
             if (free_b == 0) {   // what CUDA can have, within what the share has free (the arena's own limit)
-                size_t cf = 0, ct = 0;
-                if (cudaMemGetInfo(&cf, &ct) != cudaSuccess) cf = 0;
                 const uint64_t share = gpu::device().share_bytes;
                 const auto used = gpu::adapter_dedicated_used();
-                free_b = std::min<uint64_t>(cf, used && share > *used ? share - *used : share);
+                free_b = used && share > *used ? share - *used : share;
+                if (!unified) {
+                    size_t cf = 0, ct = 0;
+                    if (cudaMemGetInfo(&cf, &ct) != cudaSuccess) cf = 0;
+                    free_b = std::min<uint64_t>(cf, free_b);
+                }
             }
             constexpr uint64_t kFitReserve = 512ull << 20;
             const uint64_t budget = free_b > kFitReserve ? free_b - kFitReserve : 0;
-            uint64_t fixed = plan->device_bytes() + plan->stage_bytes();
+            const auto fixed_of = [&](const Plan& pl) {
+                return pl.device_bytes() + pl.stage_bytes() + (unified ? pl.mapped_bytes() : 0);
+            };
+            uint64_t fixed = fixed_of(*plan);
             if (auto_chunk) {   // the f16 scratch of a longer chunk: at most (kChunkLong - kChunkShort) rows x 4,096 x 2 bytes more
                 ForwardOptions t = fo;
                 t.max_chunk = kChunkLong;
@@ -984,7 +997,7 @@ private:
                         auto p2 = make_plan(o_.model_dir, po);
                         if (!p2) return ready.set_value(p2.error().message);
                         plan = std::move(p2);
-                        fixed = plan->device_bytes() + plan->stage_bytes();
+                        fixed = fixed_of(*plan);
                     }
                     o_.prompt_chunk = fo.max_chunk = kChunkLong;
                 }
@@ -997,14 +1010,23 @@ private:
             if (need(fo.max_context) > budget) {
                 int ctx = (fo.max_context - 1) / 4096 * 4096;
                 while (ctx >= 8192 && need(ctx) > budget) ctx -= 4096;
-                if (ctx >= 8192) {
-                    std::printf("nano engine: context %d does not fit the free GPU memory (%.2f GiB free, 0.5 GiB kept free; weights %.2f GiB "
-                                "with the load's staging %.2f GiB, caches %zu bytes per token x %d slots, snapshots %.2f GiB): context %d\n",
-                                fo.max_context, free_b / 1073741824.0, fixed / 1073741824.0, plan->stage_bytes() / 1073741824.0, per_token,
-                                o_.slots, static_cast<double>(Forward::snapshot_bytes(fo)) * fo.snapshots * o_.slots / 1073741824.0, ctx);
-                    std::fflush(stdout);
-                    o_.max_context = fo.max_context = ctx;
-                }
+                const std::string why = std::format(
+                    "{:.2f} GiB free{}, 0.5 GiB kept free; weights {:.2f} GiB with the load's staging {:.2f} GiB{}, caches {} bytes "
+                    "per token x {} slots, snapshots {:.2f} GiB",
+                    free_b / 1073741824.0, unified && o_.test_gpu_free == 0 ? " (MemAvailable)" : "", fixed / 1073741824.0,
+                    plan->stage_bytes() / 1073741824.0,
+                    unified ? std::format(" and {:.2f} GiB pinned host memory", plan->mapped_bytes() / 1073741824.0) : std::string(),
+                    per_token, o_.slots, static_cast<double>(Forward::snapshot_bytes(fo)) * fo.snapshots * o_.slots / 1073741824.0);
+                if (ctx < 8192)
+                    return ready.set_value(std::format("the weights and a context of 8192 do not fit the free GPU memory ({})", why));
+                if (o_.ctx_strict)
+                    return ready.set_value(std::format("context {} does not fit the free GPU memory ({}): {} would; --ctx-strict "
+                                                       "starts with the context asked for or not at all",
+                                                       fo.max_context, why, ctx));
+                std::printf("nano engine: context %d does not fit the free GPU memory (%s): context %d\n", fo.max_context,
+                            why.c_str(), ctx);
+                std::fflush(stdout);
+                o_.max_context = fo.max_context = ctx;
             }
         }
         // the caches grow with context x slots: say what they ask for when the share does not hold them

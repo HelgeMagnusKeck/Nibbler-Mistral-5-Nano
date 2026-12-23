@@ -25,6 +25,9 @@ constexpr int kI8G = 4;     // K8 W8A8 with a power-of-two scale per 32 activati
                             // per group (exact s32 sum), float(sum) 2^e added into an f32 accumulator in k order
 constexpr int kFP4x2 = 5;   // K1x2: NVFP4 weights in fragment order x activations as two NVFP4 terms (codes + E4M3
                             // block scales), kind::mxf4nvf4; tile_core.cuh only (src/nano option prompt_moe4)
+constexpr int kNVFP4S2 = 6; // K3 with 2-bit scales (src/nano option expert_s2, lever 61): the codes of kNVFP4, a
+                            // power-of-two scale per 32 values as a 2-bit step over a base per row (tile_nvfp4s2);
+                            // the f16 scales are kNVFP4's values, so the products have its bits
 constexpr int kMaxRows = 32;   // activation rows per product: 4 n8 tiles of the mma
 constexpr int kMaxChains = 8;   // K-chains per tile
 constexpr int kMaxWarps = 8;    // per CTA (__launch_bounds__(256))
@@ -46,12 +49,24 @@ __device__ __forceinline__ TileRef tile_nvfp4(const void* codes, const void* sca
     return {static_cast<const uint8_t*>(codes) + static_cast<size_t>(tile) * (K >> 6) * 512,
             static_cast<const uint8_t*>(scales) + static_cast<size_t>(tile) * (K >> 8) * 256, 16};
 }
+// kNVFP4S2: s = the tile's K/8 + 16 bytes. Quad q (steps 4q .. 4q + 3) of lane group g is the word at 32 q + 4 g, its
+// byte j step 4q + j's four 2-bit steps (row g block 2s, row g block 2s + 1, row g + 8 block 2s, row g + 8 block
+// 2s + 1, blocks of 32 values); at K/8 + 2 g the f16 exponent fields of rows g and g + 8's base scales (scale =
+// 2^(E - 15 + step), the E4M3 value kNVFP4 holds for that block).
+__device__ __forceinline__ TileRef tile_nvfp4s2(const void* codes, const void* scales, int K, int tile) {
+    return {static_cast<const uint8_t*>(codes) + static_cast<size_t>(tile) * (K >> 6) * 512,
+            static_cast<const uint8_t*>(scales) + static_cast<size_t>(tile) * ((K >> 3) + 16), 16};
+}
+__device__ __forceinline__ uint32_t ld_u32(const uint8_t* p) { return __ldg(reinterpret_cast<const uint32_t*>(p)); }
+__device__ __forceinline__ uint32_t ld_u16(const uint8_t* p) { return __ldg(reinterpret_cast<const uint16_t*>(p)); }
 
 // A unit is what one warp loads at once: G steps (64 values of K each) of one tile, for its rows g and g+8.
 template <int FMT, int G>
 struct Unit {
-    static constexpr int NW = FMT == kBF16 ? 4 * G : G + G / 4;
+    static constexpr int NW = FMT == kBF16 ? 4 * G : FMT == kNVFP4S2 ? G : G + G / 4;
     uint4 w[NW];
+    uint32_t sd[FMT == kNVFP4S2 ? G / 4 : 1];   // kNVFP4S2: the step words of the unit's quads
+    uint32_t sb;                                 // kNVFP4S2: the base fields of rows g, g + 8
 };
 
 template <int I>
@@ -227,9 +242,15 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
             const uint8_t* c = tr.w + (static_cast<size_t>(s) * 32 + lane) * 16;
 #pragma unroll
             for (int jj = 0; jj < G; ++jj) u.w[jj] = ptx::ldw(c + 512 * jj);
-            const uint8_t* sc = tr.s + (static_cast<size_t>(s >> 2) * 16 + g * 2 + (t >> 1)) * 16;
+            if constexpr (FMT == kNVFP4S2) {
 #pragma unroll
-            for (int h = 0; h < G / 4; ++h) u.w[G + h] = ptx::ldw(sc + 256 * h);
+                for (int h = 0; h < G / 4; ++h) u.sd[h] = ld_u32(tr.s + static_cast<size_t>((s >> 2) + h) * 32 + 4 * g);
+                u.sb = ld_u16(tr.s + (K >> 3) + 2 * g);
+            } else {
+                const uint8_t* sc = tr.s + (static_cast<size_t>(s >> 2) * 16 + g * 2 + (t >> 1)) * 16;
+#pragma unroll
+                for (int h = 0; h < G / 4; ++h) u.w[G + h] = ptx::ldw(sc + 256 * h);
+            }
         }
     };
 
@@ -250,13 +271,23 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
         sfor<G>([&](auto J) {
             constexpr int jj = decltype(J)::value;
             const size_t k0 = static_cast<size_t>(s0 + j * G + jj) * 64;
-            if constexpr (FMT == kNVFP4) {
+            if constexpr (FMT == kNVFP4 || FMT == kNVFP4S2) {
                 // lane (g, t): a0/a1 = rows g/g+8, values 8t..8t+7 of the step (block t/2); a2/a3 = values
                 // 32+8t..32+8t+7 (block 2+t/2). The scale word is {g blk t/2, g blk 2+t/2, g+8 blk t/2, g+8 blk 2+t/2}.
-                const uint32_t s4 = comp<jj % 4>(u.w[G + jj / 4]);
-                const uint32_t c01 = ptx::e4m3x2_to_f16x2(s4), c23 = ptx::e4m3x2_to_f16x2(s4 >> 16);
-                const uint32_t sc[4] = {__byte_perm(c01, 0, 0x1010), __byte_perm(c23, 0, 0x1010),
-                                        __byte_perm(c01, 0, 0x3232), __byte_perm(c23, 0, 0x3232)};
+                uint32_t sc[4];
+                if constexpr (FMT == kNVFP4S2) {
+                    // f16x2 of 2^(E - 15 + step) in both halves: the base's exponent field plus the step
+                    constexpr uint32_t kOne = 0x04000400u;
+                    const uint32_t hg = (u.sb & 0xFFu) * kOne, hg8 = (u.sb >> 8) * kOne;
+                    const uint32_t d = u.sd[jj / 4] >> (8 * (jj % 4));
+                    sc[0] = hg + (d & 3u) * kOne, sc[1] = hg8 + ((d >> 4) & 3u) * kOne;
+                    sc[2] = hg + ((d >> 2) & 3u) * kOne, sc[3] = hg8 + ((d >> 6) & 3u) * kOne;
+                } else {
+                    const uint32_t s4 = comp<jj % 4>(u.w[G + jj / 4]);
+                    const uint32_t c01 = ptx::e4m3x2_to_f16x2(s4), c23 = ptx::e4m3x2_to_f16x2(s4 >> 16);
+                    sc[0] = __byte_perm(c01, 0, 0x1010), sc[1] = __byte_perm(c23, 0, 0x1010);
+                    sc[2] = __byte_perm(c01, 0, 0x3232), sc[3] = __byte_perm(c23, 0, 0x3232);
+                }
                 const uint32_t wv[4] = {u.w[jj].x, u.w[jj].y, u.w[jj].z, u.w[jj].w};
                 uint32_t h[4][4];
 #pragma unroll

@@ -7,8 +7,13 @@
 // (row, rank) pairs against the distinct experts per MoE layer (the bytes each form reads from the expert weights).
 // Run: pwsh -File tools\gpu.ps1 -TimeoutSec 120 build\nanomoed\bin\nano_slots.exe [--models dir] [--slots 1,4,8]
 //      [--sets same,diff] [--forms 0,1,1,0] [--rounds 24] [--mtp-hot 32768] [--ctx 4096] [--logits 1] [--probe 1]
-// --forms: 1 grouped, 0 per pair, in that order (A B B A); --logits 0: no logits digest (tokens only); --probe 0: no
-// expert count (its run goes without graphs: leave it out under nsys).
+//      [--hot-fresh 1]
+// --forms: 1 grouped, 0 per pair, in that order (A B B A); 10 + f: grouped with Forward::fuse = f (the fused small
+// kernels, forward.h; 1 and 0 keep the fuse the forward started with); --logits 0: no logits digest (tokens only); --probe 0: no
+// expert count (its run goes without graphs: leave it out under nsys); --hot-fresh 0: the drafts' ring of met ids
+// (lever 46) not reset before each run, so later runs draft from what earlier ones met (a difference then says
+// whether only the token counts moved or the tokens themselves). --moe-sparse 1: the weights and passes with
+// moe_sparse (the server's option).
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -89,7 +94,7 @@ int run(int argc, char** argv) {
     std::vector<int> slot_list = {1, 4, 8}, forms = {0, 1, 1, 0};
     std::vector<std::string> sets = {"same", "diff"};
     int rounds = 24, mtp_hot = 32768, ctx = 4096;
-    bool logits = true, probe = true;
+    bool logits = true, probe = true, hot_fresh = true;
     nano::PlanOptions po;
     po.trunk8 = true, po.head8 = true;
     for (int i = 1; i + 1 < argc; i += 2) {
@@ -111,8 +116,10 @@ int run(int argc, char** argv) {
         else if (a == "--ctx") ctx = std::atoi(v.c_str());
         else if (a == "--logits") logits = std::atoi(v.c_str()) != 0;
         else if (a == "--probe") probe = std::atoi(v.c_str()) != 0;
+        else if (a == "--hot-fresh") hot_fresh = std::atoi(v.c_str()) != 0;
         else if (a == "--trunk8") po.trunk8 = std::atoi(v.c_str()) != 0;
         else if (a == "--head8") po.head8 = std::atoi(v.c_str()) != 0;
+        else if (a == "--moe-sparse") po.moe_sparse = std::atoi(v.c_str()) != 0;
         else return std::printf("FAIL unknown argument %s\n", a.c_str()), 1;
     }
     const int S = *std::max_element(slot_list.begin(), slot_list.end());
@@ -139,6 +146,7 @@ int run(int argc, char** argv) {
     fo.max_context = ctx;
     fo.mtp = 1;
     fo.mtp_hot = mtp_hot;
+    fo.moe_sparse = po.moe_sparse;
     auto arena = gpu::Arena::create(plan->device_bytes() + nano::Forward::device_bytes(fo));
     if (!arena) return std::printf("FAIL %s\n", arena.error().message.c_str()), 1;
     auto stream = gpu::Stream::create();
@@ -180,6 +188,9 @@ int run(int argc, char** argv) {
                 std::vector<int32_t> next(static_cast<size_t>(ns)), drafts(static_cast<size_t>(ns)), ids(static_cast<size_t>(2 * ns)),
                     amax(static_cast<size_t>(2 * ns));
                 Digest d;
+                // the drafts' ring of met ids (lever 46) lives across runs: without the reset a later run drafts other ids,
+                // keeps other counts and the forms cannot be compared
+                if (hot_fresh) F.hot_reset();
                 for (int i = 0; i < ns; ++i) {
                     if (auto r = F.reset(i); !r) return std::printf("FAIL reset: %s\n", r.error().message.c_str()), o;
                     if (auto r = F.run(i, prompt_of(i), 1); !r) return std::printf("FAIL prompt: %s\n", r.error().message.c_str()), o;
@@ -238,9 +249,21 @@ int run(int argc, char** argv) {
             };
             uint64_t ref_digest = 0;
             std::vector<std::vector<int32_t>> ref_toks;
+            // every slot's tokens agree as far as the shorter of the two goes (runs that took other drafts)
+            auto prefix_same = [](const std::vector<std::vector<int32_t>>& a, const std::vector<std::vector<int32_t>>& b) {
+                if (a.size() != b.size()) return false;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    const size_t n = std::min(a[i].size(), b[i].size());
+                    if (!std::equal(a[i].begin(), a[i].begin() + static_cast<std::ptrdiff_t>(n), b[i].begin())) return false;
+                }
+                return true;
+            };
+            const int fuse0 = F.fuse;
             for (size_t k = 0; k < forms.size(); ++k) {
                 const bool grouped = forms[k] != 0;
+                F.fuse = forms[k] >= 10 ? forms[k] - 10 : fuse0;
                 const Out o = one(grouped, false);
+                if (forms[k] >= 10) std::printf("(fuse %d) ", F.fuse);
                 if (o.toks.empty() || o.step_ms.empty()) return 1;
                 size_t toks = 0;
                 for (const auto& t : o.toks) toks += t.size() - 1;   // after the prompt's token
@@ -255,7 +278,7 @@ int run(int argc, char** argv) {
                     ref_digest = o.digest, ref_toks = o.toks;
                 } else if (o.digest != ref_digest || o.toks != ref_toks) {
                     std::printf("FAIL slots %d %s: form %s differs from the first run (%s)\n", ns, set.c_str(), grouped ? "grouped" : "per-pair",
-                                o.toks != ref_toks ? "tokens" : "logits bits");
+                                o.toks == ref_toks ? "logits bits" : prefix_same(o.toks, ref_toks) ? "token counts only: other drafts taken" : "tokens");
                     ok = false;
                 }
                 if (same)
@@ -275,7 +298,8 @@ int run(int argc, char** argv) {
                             ns, set.c_str(), 2 * ns, p.layers, p.pairs, p.distinct, 100.0 * p.distinct / p.pairs,
                             p.pairs * kExpertBytes / 1073741824.0, p.distinct * kExpertBytes / 1073741824.0);
             if (!p.toks.empty() && p.toks != ref_toks && !p.toks[0].empty()) {
-                std::printf("FAIL slots %d %s: the probed run's tokens differ\n", ns, set.c_str());
+                std::printf("FAIL slots %d %s: the probed run's tokens differ (%s)\n", ns, set.c_str(),
+                            prefix_same(p.toks, ref_toks) ? "token counts only: other drafts taken" : "tokens");
                 ok = false;
             }
             std::fflush(stdout);

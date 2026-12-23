@@ -17,6 +17,7 @@
 #endif
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -142,6 +143,9 @@ std::string checkpoint_in(const std::filesystem::path& dir, bool weights) {
     return {};
 }
 
+// --ctx: the Nano engine's range (nano::open_engine clamps to it; the server refuses what lies outside)
+constexpr int kCtxMin = 2, kCtxMax = 1 << 21;
+
 // Options of the Qwen engine and its vision tower that have no meaning for Mistral 5 Nano. `value`: takes an argument.
 // Accepted and ignored with one note line: the Nibbler app starts the server with its Performance switches and base
 // options, and the vision switches ask for what is already so (no images).
@@ -151,7 +155,7 @@ struct QwenOption {
 };
 constexpr QwenOption kIgnored[] = {
     {"--prompt-r16", false},    {"--prompt-gdnc", false},    {"--prompt-k4x2", false},
-    {"--no-prompt-k4x2", false}, {"--prompt-a16", false},  {"--prompt-k8-min", true},   {"--copy-wide", true},
+    {"--no-prompt-k4x2", false}, {"--prompt-a16", false},  {"--prompt-k8-min", true},
     {"--host-cache-gib", true}, {"--qsa-key16", false},    {"--image-max-pixels", true}, 
     {"--late-system-as-user", false}, {"--kv-gib", true},  {"--w4-file", true},          {"--drafter-dir", true},
     {"--prompt-hc2", false},  {"--tables-gpu", false},
@@ -175,10 +179,16 @@ void usage() {
         "  --plan                 answers {\"ok\":false,...}: there is no memory plan for Mistral 5 Nano (the Qwen\n"
         "                         server's --plan); the engine fits its context to the free GPU memory at start\n"
         "  --api-key KEY          require this key on every route but /health\n"
-        "  --ctx N                context in tokens per request (131072; up to 2097152). The Nano engine's caches take\n"
-        "                         ctx x slots x 9,248 bytes (10,404 with --mtp); when weights and caches do not fit the\n"
-        "                         free GPU memory (less 0.5 GiB) it takes the largest context that does (a multiple of 4096,\n"
-        "                         at least 8192) and says so; /props and /slots show the context in effect\n"
+        "  --ctx N                context in tokens per request (131072; 2 to 2097152: anything else stops the start with\n"
+        "                         exit code 2). The Nano engine's caches take ctx x slots x 9,248 bytes (10,404 with\n"
+        "                         --mtp); when weights and caches do not fit the free GPU memory (less 0.5 GiB) it takes\n"
+        "                         the largest context that does (a multiple of 4096, at least 8192) and says so; /props\n"
+        "                         and /slots show the context in effect. On unified memory (Linux, DGX Spark) the free\n"
+        "                         memory is MemAvailable (the page cache counts as free) less the pinned host memory the\n"
+        "                         engine takes, and 4 GiB more is kept free\n"
+        "  --ctx-strict           Nano engine: a --ctx that does not fit stops the start (exit code 1, the largest\n"
+        "                         context that fits named) instead of taking a smaller one, for clients set up for a\n"
+        "                         fixed length\n"
         "  --slots N              requests at once (4; the Nano engine takes 1..32)\n"
         "  --no-cache             no conversation cache: every request reads its prompt from the start\n"
         "  --snapshots N          conversation cache: state snapshots per slot (2; 0..8, 28.4 MB each)\n"
@@ -210,13 +220,22 @@ void usage() {
         "                         of 1,024 bytes per layer and token: more context per slot fits)\n"
         "  --moe-sparse           Nano engine: the routed experts' w2 read only the hidden units in use (about 12 %%;\n"
         "                         w2 re-laid at load; faster decode, numbers change slightly)\n"
+        "  --no-expert-s2         Nano engine, with --moe-sparse: the routed experts' block scales as E4M3 bytes instead of\n"
+        "                         2-bit steps over a base per row (the default: the same numbers, 4.6 GiB less memory,\n"
+        "                         faster expert products)\n"
         "  --mtp N                Nano engine: multi-token prediction, N draft tokens per round (0..3; 0 off). The tokens\n"
         "                         are those without drafts; only the speed changes\n"
         "  --mtp-hot K            Nano engine, with --mtp: drafts scored over K frequent token ids only (32768: a draft-only\n"
         "                         copy of 1/8 of the head, 0.19 GiB; 0: the whole head)\n"
+        "  --mtp-auto             Nano engine, with --mtp N: each round and request drafts 0..N tokens, as many as their\n"
+        "                         own probabilities pay for against the measured cost of a draft and a verify row (with\n"
+        "                         --mtp 3; tokens unchanged, only the speed changes)\n"
         "  --copy N               Nano engine: copy drafts, up to N per round (2..32; 0 off): where the text repeats earlier\n"
         "                         text (rewrites, edits) a round verifies the tokens that followed it there. The tokens\n"
         "                         are those without drafts; only the speed changes\n"
+        "  --copy-wide R          Nano engine, with --copy 16 or more: a copy that kept a whole window of 16+ rows may\n"
+        "                         verify 64 or 128 rows (R at most; 0 off) where its expected length pays for them.\n"
+        "                         Tokens unchanged, only the speed changes\n"
         "  --head-screen [C]      Nano engine, with --head8: decode rows scored by a 4-bit screen of the head, the ids it\n"
         "                         cannot rule out (at most C per row, 16384) rescored exactly; the 8-bit head moves to\n"
         "                         host memory. Greedy and min-p rows with top_p 1 get the tokens of the full head\n"
@@ -224,6 +243,10 @@ void usage() {
         "  --answer-room N        tokens of a request's cap kept for the answer once the model thinks (-1 Basalt's\n"
         "                         rule, 0 off)\n"
         "  --thinking-loop N      this many equal tokens in a row end the thinking (256; 0 off)\n"
+        "  --unknown-calls-as-text\n"
+        "                         a call to a tool the request does not offer goes out as the text the model wrote\n"
+        "                         ([TOOL_CALLS]name[ARGS]{...}), as up to 0.4.12; by default it is a tool call like the\n"
+        "                         others, so an agent can answer that the tool does not exist\n"
         "  --allowed-host NAME    without a key: a Host name to answer besides IPs and localhost (\"*\" any)\n"
         "  --trusted-origin URL   without a key: a web page origin allowed to POST (\"*\" any)\n"
         "  --fake-think-control   fake: the engine ends the thinking itself (engine_api.h ThinkControl)\n"
@@ -236,8 +259,12 @@ void usage() {
         "  --image-size N         the longer side pictures are scaled down to (1540, the most; 55 x 55 rows)\n"
         "  --image-cache-mib N    the embedding cache of encoder rows (256; 6 KiB per row)\n"
         "  --no-image-fetch       no downloads: http(s) image URLs are refused\n"
+        "  --image-fetch-private  URLs may lead to any address. Without it the server fetches from public addresses\n"
+        "                         only: a URL, or a redirect, to this machine, the local network (10/8, 172.16/12,\n"
+        "                         192.168/16, fc00::/7), 100.64/10, link-local and cloud metadata (169.254/16,\n"
+        "                         fe80::/10) or other special addresses is refused, also by way of a name\n"
         "Video is not served. The Qwen engine's options (--prompt-*, --prompt-slice-ms,\n"
-        "--copy-wide, --host-cache-gib, --qsa-key16, --tables-gpu, --kv-gib, --w4-file, --drafter-dir,\n"
+        "--host-cache-gib, --qsa-key16, --tables-gpu, --kv-gib, --w4-file, --drafter-dir,\n"
         "--image-max-pixels, --late-system-as-user, --no-w4, --ngram-ssd, --ngram-cache-mib, the --no-\n"
         "forms of the Qwen defaults) are accepted and change nothing (one note line says which were given);\n"
         "--snapshots auto keeps Nano's default; --no-kv8 keeps Nano's caches 16-bit (its default).\n");
@@ -264,6 +291,7 @@ int main(int argc, char** argv) {
     std::string models;     // --models / --model-dir
     int prompt_chunk = 0;   // --prompt-chunk: 0 = the engine's default
     int prompt_budget = 0;  // --prompt-budget: 0 = off
+    bool ctx_strict = false;              // --ctx-strict: the Nano engine refuses to start rather than shorten --ctx
     bool trunk8 = false, head8 = false;   // the Nano engine's 8-bit options, default off
     std::string trunk4;                   // the Nano engine's NVFP4 groups ("all" for --trunk4 alone), default none
     std::string trunk4_skip, trunk4_file; // its blocks left out, its calibrated side file
@@ -272,9 +300,12 @@ int main(int argc, char** argv) {
     bool prompt_t4x2 = false;             // the Nano engine's two-term FP4 prompt rows of its NVFP4 trunk (option, default off)
     bool kv8 = false;                     // the Nano engine's FP8 K|V caches (option, default off)
     bool moe_sparse = false;              // the Nano engine's sparse expert w2 (option, default off)
+    bool expert_s2 = true;                // with moe_sparse: its experts' 2-bit scales (--no-expert-s2: E4M3; the same bits)
     int k8_tma = -1;                      // --k8-tma / --no-k8-tma: prompt_a8 2's TMA tiles (-1: NIBBLER_K8_TMA, else on)
     int mtp = 0, mtp_hot = 0;             // the Nano engine's MTP drafts (option, default off)
+    bool mtp_auto = false;                // the Nano engine's draft depth by the drafts' probability (option, default off)
     int copy = 0;                         // the Nano engine's copy drafts per round (option, default off)
+    int copy_wide = 0;                    // its wide copy windows' rows (0, 64, 128; lever 15, option, default off)
     int head_screen = 0;                  // the Nano engine's head screen: ids rescored per row (option, default off)
     bool cache = true;                    // the conversation cache
     int snapshots = 2, snap_stride = 0;
@@ -292,7 +323,17 @@ int main(int argc, char** argv) {
         else if (a == "--alias" && has) cfg.model_id = next();
         else if ((a == "--models" || a == "--model-dir") && has) models = next();
         else if (a == "--api-key" && has) cfg.api_key = next();
-        else if (a == "--ctx" && has) fo.n_ctx = std::atoi(next().c_str());
+        else if (a == "--ctx" && has) {   // refused, not clamped: a client set up for a length must not get another silently
+            const std::string v = next();
+            int n = 0;
+            const auto r = std::from_chars(v.data(), v.data() + v.size(), n);
+            if (r.ec != std::errc() || r.ptr != v.data() + v.size() || n < kCtxMin || n > kCtxMax) {
+                std::fprintf(stderr, "nibbler: --ctx %s: the context is a whole number of tokens from %d to %d\n", v.c_str(), kCtxMin, kCtxMax);
+                return 2;
+            }
+            fo.n_ctx = n;
+        }
+        else if (a == "--ctx-strict") ctx_strict = true;
         else if (a == "--slots" && has) fo.slots = std::atoi(next().c_str());
         else if (a == "--prompt-chunk" && has) prompt_chunk = std::atoi(next().c_str());
         else if (a == "--prompt-budget" && has) prompt_budget = std::atoi(next().c_str());
@@ -307,11 +348,15 @@ int main(int argc, char** argv) {
         else if (a == "--kv8") kv8 = true;
         else if (a == "--no-kv8") kv8 = false;   // the Qwen server's form (its default is on); Nano's default stays off
         else if (a == "--moe-sparse") moe_sparse = true;
+        else if (a == "--expert-s2") expert_s2 = true;
+        else if (a == "--no-expert-s2") expert_s2 = false;
         else if (a == "--k8-tma") k8_tma = 1;
         else if (a == "--no-k8-tma") k8_tma = 0;
         else if (a == "--mtp" && has) mtp = std::atoi(next().c_str());
         else if (a == "--mtp-hot" && has) mtp_hot = std::atoi(next().c_str());
+        else if (a == "--mtp-auto") mtp_auto = true;
         else if (a == "--copy" && has) copy = std::atoi(next().c_str());
+        else if (a == "--copy-wide" && has) copy_wide = std::atoi(next().c_str());
         else if (a == "--head-screen") head_screen = has && argv[i + 1][0] != '-' ? std::atoi(next().c_str()) : 16384;
         else if (a == "--no-cache") cache = false;
         else if (a == "--snapshots" && has) {   // the Qwen server's "auto" (the app may send it): Nano's default
@@ -322,12 +367,14 @@ int main(int argc, char** argv) {
         else if (a == "--build-info" && has) cfg.build_info = next();
         else if (a == "--answer-room" && has) cfg.answer_room = std::atoi(next().c_str());
         else if (a == "--thinking-loop" && has) cfg.thinking_loop_tokens = std::atoi(next().c_str());
+        else if (a == "--unknown-calls-as-text") cfg.unknown_calls_as_text = true;
         else if (a == "--allowed-host" && has) cfg.allowed_hosts.push_back(next());
         else if (a == "--trusted-origin" && has) cfg.trusted_origins.push_back(next());
         else if (a == "--no-vision") cfg.vision.enabled = false;
         else if (a == "--image-size" && has) cfg.vision.image_size = std::atoi(next().c_str());
         else if (a == "--image-cache-mib" && has) cfg.vision.cache_mib = std::atoll(next().c_str());
         else if (a == "--no-image-fetch") cfg.vision.image_fetch = false;
+        else if (a == "--image-fetch-private") cfg.vision.fetch.allow_private = true;
         else if (a == "--fake-think-control") fo.think_control = true;
         else if (a == "--fake-speed" && has) fo.decode_tok_s = std::atof(next().c_str());
         else if (a == "--fake-read" && has) fo.prompt_tok_s = std::atof(next().c_str());
@@ -438,9 +485,11 @@ int main(int argc, char** argv) {
             std::printf("nibbler: built without src/vision: images are off\n");
 #endif
         }
+        const char* urls = !cfg.vision.image_fetch          ? "refused (--no-image-fetch)"
+                           : cfg.vision.fetch.allow_private ? "fetched from any address (--image-fetch-private)"
+                                                            : "fetched from public addresses";
         if (tower) std::printf("nibbler: vision: %s; pictures scaled to at most %d pixels a side; http(s) URLs %s\n",
-                               tower->describe().c_str(), cfg.vision.image_size,
-                               cfg.vision.image_fetch ? "fetched" : "refused (--no-image-fetch)");
+                               tower->describe().c_str(), cfg.vision.image_size, urls);
     } else {
         std::printf("nibbler: vision off (--no-vision)\n");
     }
@@ -459,6 +508,7 @@ int main(int argc, char** argv) {
         fp4::nano::EngineOptions es;
         es.model_dir = model_dir;
         es.max_context = fo.n_ctx;
+        es.ctx_strict = ctx_strict;
         es.slots = fo.slots;
         if (prompt_chunk > 0) es.prompt_chunk = prompt_chunk;
         es.prompt_budget = prompt_budget > 0 ? prompt_budget : 0;
@@ -482,10 +532,13 @@ int main(int argc, char** argv) {
         es.prompt_t4x2 = prompt_t4x2;
         es.kv8 = kv8;
         es.moe_sparse = moe_sparse;
+        es.expert_s2 = expert_s2;
         es.k8_tma = k8_tma;
         es.mtp = mtp;
         es.mtp_hot = mtp_hot;
+        es.mtp_auto = mtp_auto;
         es.copy = copy;
+        es.copy_wide = copy_wide;
         es.head_screen = head_screen;
         es.cache = cache;
         es.snapshots = snapshots;
@@ -503,6 +556,7 @@ int main(int argc, char** argv) {
     }
     const double t_engine = since(t_main);
     (void)prompt_chunk;
+    (void)ctx_strict;
     (void)prompt_budget;
     (void)trunk8;
     (void)head8;
@@ -514,10 +568,13 @@ int main(int argc, char** argv) {
     (void)prompt_t4x2;
     (void)kv8;
     (void)moe_sparse;
+    (void)expert_s2;
     (void)k8_tma;
     (void)mtp;
     (void)mtp_hot;
+    (void)mtp_auto;
     (void)copy;
+    (void)copy_wide;
     (void)head_screen;
     (void)cache;
     (void)snapshots;
@@ -534,11 +591,11 @@ int main(int argc, char** argv) {
                     cfg.model_id.c_str(), cfg.address.c_str(), server.port(), fo.slots, fo.n_ctx, fo.decode_tok_s,
                     fo.prompt_tok_s);
     else
-        std::printf("nibbler: Mistral 5 Nano engine, %s on http://%s:%u, context %d, %d slot(s)%s%s%s%s%s%s%s%s%s%s\n", cfg.model_id.c_str(),
+        std::printf("nibbler: Mistral 5 Nano engine, %s on http://%s:%u, context %d, %d slot(s)%s%s%s%s%s%s%s%s%s%s%s\n", cfg.model_id.c_str(),
                     cfg.address.c_str(), server.port(), engine->status().n_ctx, engine->status().total_slots,
                     trunk8 ? ", trunk8" : "", trunk8 && prompt_a8 > 0 ? ", prompt_a8" : "", k8_tma_off ? ", no k8 tma" : "", prompt_moe4 ? ", prompt_moe4" : "", head8 ? ", head8" : "",
                     head8 && head_screen > 0 ? ", head screen" : "", trunk4.empty() ? "" : ", trunk4 ", trunk4.c_str(),
-                    !trunk4.empty() && prompt_t4x2 ? ", prompt_t4x2" : "", kv8 ? ", kv8" : "");
+                    !trunk4.empty() && prompt_t4x2 ? ", prompt_t4x2" : "", kv8 ? ", kv8" : "", mtp > 0 && mtp_auto ? ", mtp auto" : "");
     std::fflush(stdout);
 #ifdef _WIN32
     g_quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);

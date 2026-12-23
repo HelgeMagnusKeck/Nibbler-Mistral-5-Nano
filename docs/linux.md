@@ -98,7 +98,7 @@ the start, with `--service` once the server answers) and the installer's last li
 the first IPv4 address of `hostname -I`. It is an address, not the host name: without an API key the server answers
 IP addresses and `localhost`, and host names only when `allowedHosts` lists them. When `apiKey` is empty they also
 print `No API key is set: anyone on your network can use this server. Set "apiKey" in settings.json.` With one
-specific address in `listen` (say `<lan-address>`), the server answers only there: `--service` waits for it at that
+specific address in `listen` (say `10.0.0.20`), the server answers only there: `--service` waits for it at that
 address, and the dashboard line names it.
 
 **Settings** are in `settings.json` in the install folder, with the same keys as on Windows: `port`, `ctx`, `slots`,
@@ -303,8 +303,10 @@ there, in Ubuntu 24.04 (arm64), from the same work tree as the Windows build.
   ```
 
   `wslgpu.cmd` runs `tools/gpu.sh -t 110` inside WSL; `NIBBLER_GPU_SEC` on the Windows side sets another limit.
-- **Model files** are the Windows ones, seen through `/mnt/<drive>`: set `NIBBLER_MODELS` and `NIBBLER_MODEL_DIR` to
-  them. Never copy or link them. Reading through `/mnt` is slow: a model load takes minutes.
+- **Model files** are copied onto WSL's own disk (`~/models`), and the tests read them there: through `/mnt/<drive>`
+  a load runs at 0.22 GB/s (the Qwen checkpoint in 210 s), from WSL's ext4 in 5.5 s (8 GB/s). The copy goes as a
+  tar stream through `wsl.exe` (536 MB/s; `cp` through `/mnt` manages 95). Point `--models` at the
+  copies.
 - **Memory:** WSL has only the memory Windows gives it (30 GB on the laptop), and CUDA under WSL does not see what
   the Windows programs use of the GPU share. The installer's memory check fails there: `install.sh --min-ram-gb 1`
   or `--force` for a test installation.
@@ -419,7 +421,7 @@ What a user sees:
 | `--model-dir`, `--source`, `--checkpoint`, `settings.json` | the same meaning on both | |
 | Signals | Ctrl+C | SIGINT, SIGTERM and SIGHUP stop cleanly; a second signal ends a stop that hangs |
 | Server's own host names | the computer name and its DNS name | the kernel's host name, its first label and `<label>.local` |
-| Picture downloads by URL | WinHTTP: system proxy; its timer fires late (a 1.5 s limit after about 3.4 s) | libcurl: proxy from `http_proxy`, `https_proxy`, `no_proxy`; limits on time; errors without a WinHTTP twin read `libcurl error N` |
+| Picture downloads by URL | WinHTTP: system proxy; its timer fires late (a 1.5 s limit after about 3.4 s); public addresses only unless `--image-fetch-private`: the server looks the name up, has WinHTTP connect to a checked address and reads the connected address back after sending; certificate checking fetches no AIA URLs (a site without its intermediate certificate fails unless Windows has it); through a proxy, https names the host (the proxy must refuse private destinations) | libcurl: proxy from `http_proxy`, `https_proxy`, `all_proxy`, `no_proxy` (read by the server, libcurl's own reading off); limits on time; errors without a WinHTTP twin read `libcurl error N`; public addresses only unless `--image-fetch-private`: direct, checked on the address of each connection before it is made; through a proxy, the name looked up here (refused when it does not resolve or an address is not public) and the proxy given the checked address (plain http in the request line, https and SOCKS as the target) |
 | A client that pipelines a request and then closes | not noticed until the request ends | noticed at once |
 | Per-process GPU memory (dashboard) | shown | not available (it needs NVML) |
 

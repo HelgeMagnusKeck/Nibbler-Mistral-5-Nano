@@ -12,8 +12,10 @@ the read, the gated RMSNorm `rmsnorm(o * silu(z)) * o_norm`. Library `fp4_kern_g
   `b` [rows][72], each with its own stride (so they may point into stacked products), all of one element type
   `Layer::in` (`Fmt::bf16` or `Fmt::f32`; f32 values are rounded once to bf16 when read: the reference's rounding point
   of the projections, so both give the same bits); `state_base` + `state_stride` (floats); the output `out16` (bf16)
-  or `out` (f32) [rows][1536], the input of `wo`; optional `o_debug`; `round_o` (default true: o to bf16 before the gate,
-  as the reference); `early` (default false: read the table and the state only after `griddepcontrol.wait`).
+  or `out` (f32) [rows][1536], the input of `wo`; optional `q8` + `xs8` (prompt forms: also the W8A8 group codes and
+  scales of bf16(n) that kern/prod's `prod8g_quantize` would write, so src/nano's GDP wo needs no pass; with `out16`
+  null only those); optional `o_debug`; `round_o` (default true: o to bf16 before the gate, as the reference); `early`
+  (default false: read the table and the state only after `griddepcontrol.wait`).
 - Rows of q, k, v, z start 16-byte aligned (pointer and stride x element size; staged by 16-byte cp.async). a, b: any.
 - Channel order as the checkpoint's projections produce it (spec 02 section 3): q `h*128 + i`, k `(h*3 + j)*128 + i`,
   v `(h*3 + j)*64 + d`, z `h*64 + d`, a `h`, b `h*3 + j`.
@@ -36,6 +38,14 @@ the read, the gated RMSNorm `rmsnorm(o * silu(z)) * o_norm`. Library `fp4_kern_g
   launch must not share a state index.
 - `early = true` (measured: 10.3 -> 7.1 us per decode layer) is legal when the table is host-written before the launch
   and no kernel that writes this layer's state can still run in the same graph launch (as for gdn's windows).
+- Lazy commit (src/nano lever 28, 2026-12-23; `decode` and `window`): `Layer::pend` [max_seqs] `Pend {row0, nrows,
+  put, flags}` per sequence (device or mapped), with `stage` / `ld_stage` (bf16 rows of at least `kStageRow` = 16,992:
+  q | k | v at their conv channel, then a [24], b [72]; z is not kept). Pending rows `row0 .. + nrows` of the staging
+  are replayed first on the sequence's state (no output, no `row_out`), with `early` before the PDL wait (they were
+  staged by an earlier launch); `kPendStore` stores the state after them in place. `put >= 0`: the launch's own rows
+  are staged at `put ..` (each CTA writes its head's columns of rows it has read, so `put` may equal `row0`: the
+  replay has read them by then). A `window` sequence with `nrows = 0` own rows and pending rows is a flush. Without
+  `pend` (null) the launch is as before.
 
 ## The kernel
 
@@ -79,7 +89,7 @@ producers alone 0.34, no cross-CTA waits 0.47), the waits on the sibling cost mo
 sibling's half of q/k. Computing all four vectors in both CTAs (inputs read twice, from L2) and moving the gated norm
 behind the tile's FULL arrival: 0.54 (A B B A in one run: one-CTA 0.990 / split 0.546, 0.542 / one-CTA 0.987).
 
-## Tests (`kern_gdp_tests [check] [speed] [prof]`, 2026-12-18, 43 checks, PASS)
+## Tests (`kern_gdp_tests [check] [speed] [prof]`, 2026-12-18; 2026-12-23 1670 checks with section 9, PASS)
 
 Random weights in the checkpoint's ranges (A_log -4.47..7.84 including one head whose exp(g) underflows to 0,
 dt_bias -10.2..3.8 and one at 25 for the linear softplus), inputs N(0, 1), against an FP64 CPU reference written from
@@ -102,9 +112,17 @@ decodes == one 48-row prompt (out, o, S, hist); chunks 1, 2, 3, 5, 8, 13, 16 wit
 1-row sequences of a prompt launch == the batched decode; f32 input rows == their bf16 rounding; out16 == bf16(out);
 `window` with two sequences in one launch (4 rows after a 5-row prefix, the last row into its own read state; 3 rows
 from zero, the last not stored): every stored state == the state of a prompt up to that row, outputs == the prompt's,
-the unstored sequence's state untouched. Skipped rows and unused states untouched. Sections 1-6 run `prompt` (the
+the unstored sequence's state untouched. Skipped rows and unused states untouched. Section 8: `q8` codes and scales ==
+kern/prod's `prod8g_quantize` of out16, for `prompt_cta` and `prompt_split`, with and without out16 (out16 and the
+states unchanged by it). Sections 1-6 run `prompt` (the
 split kernel); section 7: `prompt_split` == `prompt_cta` for 4 sequences in one launch (1000, 13, idle, 11 rows, from
 states after a 21-row prefix), f32 in / f32 out + o and bf16 in / bf16 out: out, o, S and hist bit-identical.
+Section 9 (the lazy commit, 2026-12-23): 3 slots x 2 banks, window launches as src/nano's step() and accept() make
+them in three forms (eager; the last row stored and refused rows pending; nothing stored and kept rows pending, the
+one src/nano uses), windows of 1..33 rows with every kept count in random order, the rest of a window junk rows,
+1-row decode launches with pending rows, slots left out of a launch, 1-row windows, `early` with PDL, random switches
+between the forms, flushes of one slot and of all slots in one launch: every kept row's output and every flushed state
+(S + hist) bit for bit equal to a reference fed only the true rows by `prompt_cta`.
 
 ## Measured (2026-12-18, battery, eco mode, `kern_gdp_tests speed`, best of 12-15)
 
@@ -117,6 +135,16 @@ states after a 21-row prefix), f32 in / f32 out + o and bf16 in / bf16 out: out,
 | decode 1 row, one launch after an L2 flush, between two events (launch included) | 15.8 | |
 | prompt 1,024 rows, one sequence, one-CTA kernel | 0.97 per token | |
 | the same, split kernel (plugged in, 2026-12-18) | 0.54 per token | |
+
+Lazy commit (2026-12-23, plugged in, `kern_gdp_tests speed` section b2: the GDP core of 32 layers in a graph with
+`early` and PDL, us per layer, best / median):
+
+| Window | 1 slot x 2 rows | 8 slots x 2 rows |
+| --- | ---: | ---: |
+| eager (each row's state stored) | 11.7 / 11.9 | 93.8 / 95.2 |
+| last row stored; keep 2 / keep 1 (replay + 2 stores next) | 8.4 / 8.6, 12.1 / 12.2 | 64.2 / 65.4, 102.5 / 103.1 |
+| nothing stored; keep 2 / keep 1 (replay before the wait) | 9.2 / 9.5, 8.8 / 9.0 | 68.9 / 69.5, 65.5 / 67.3 |
+| eager again | 11.3 / 11.4 | 94.5 / 95.6 |
 
 Decode is at the state's bytes (S read + written, 1.78 MB per row and layer; 272 GB/s would be 6.5 us). The prompt is
 the serial form: 31 us per token for 32 layers. Profile (Nsight Compute, clock64 phases per block of 8 rows):

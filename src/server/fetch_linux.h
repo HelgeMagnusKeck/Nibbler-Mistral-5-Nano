@@ -20,7 +20,10 @@ struct FetchSession;
 FetchSession* fetch_session_open();
 void fetch_session_close(FetchSession* session) noexcept;
 
-// The body at `url`, or a sentence for the client. Thread-safe: every call downloads with handles of its own.
-Result<std::vector<uint8_t>> fetch_download(FetchSession& session, std::string_view url, const FetchLimits& lim);
+// The body at `url`, or a sentence for the client; `transient` is set when that sentence may not hold for long (an
+// address check whose name lookup did not answer in time), so it is not kept as the URL's answer. Thread-safe: every
+// call downloads with handles of its own.
+Result<std::vector<uint8_t>> fetch_download(FetchSession& session, std::string_view url, const FetchLimits& lim,
+                                            bool& transient);
 
 }  // namespace fp4::server

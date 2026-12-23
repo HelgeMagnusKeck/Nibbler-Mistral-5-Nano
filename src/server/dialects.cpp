@@ -353,7 +353,15 @@ bool anthropic_to_chat(const json::Value& req, std::string& out, DialectError& e
         }
         j.end_arr();
     }
-    if (const json::Value* tc = req.find("tool_choice")) j.key("tool_choice").value(*tc);
+    if (const json::Value* tc = req.find("tool_choice")) {
+        j.key("tool_choice").value(*tc);
+        // Anthropic's way of saying parallel_tool_calls false; the chat path reads that field
+        const json::Value& off = (*tc)["disable_parallel_tool_use"];
+        if (!off.is_null() && !off.is_bool())
+            return fail(e, "tool_choice.disable_parallel_tool_use must be a boolean, not " + std::string(type_name(off)),
+                        "tool_choice.disable_parallel_tool_use");
+        if (off.as_bool()) j.kv_bool("parallel_tool_calls", false);
+    }
 
     // Thinking: "thinking": {"type": "disabled" | "enabled", "budget_tokens"} and "output_config": {"effort"}; a
     // request that says nothing thinks at the template's default. "enabled" asks for effort high whatever its budget
@@ -761,6 +769,7 @@ bool responses_to_chat(const json::Value& req, std::string& out, ResponsesInfo& 
     t.end_arr();
     if (!info.tools.empty()) j.key("tools").raw(tools);
     if (const json::Value* tc = req.find("tool_choice")) j.key("tool_choice").value(*tc);
+    if (const json::Value* pc = req.find("parallel_tool_calls")) j.key("parallel_tool_calls").value(*pc);
 
     if (const json::Value& eff = req["reasoning"]["effort"]; !eff.is_null()) j.key("reasoning_effort").value(eff);
     if (const json::Value* n = req.find("max_output_tokens"); n && !n->is_null()) j.key("max_tokens").value(*n);

@@ -189,8 +189,9 @@ struct MkK8 : Waits {
     }
 };
 
-// moe_decode.cu's GroupPol at NT = 1 (an expert has at most one pair per row: <= 8 columns).
-template <bool kW1>
+// moe_decode.cu's GroupPol at NT = 1 (an expert has at most one pair per row: <= 8 columns). kS2 (expert_s2, w1
+// only): the 2-bit scale form (kNVFP4S2).
+template <bool kW1, bool kS2 = false>
 struct MkGroup : Waits {
     static constexpr bool kStaticWeights = false;
     static constexpr int kXMode = 1;
@@ -212,8 +213,13 @@ struct MkGroup : Waits {
     }
     __device__ pc::TileRef tile(int i) const {
         const int q = i / kTiles, e = ld_tile(qt + q).e;
-        return pc::tile_nvfp4(codes + static_cast<size_t>(e) * kExpertCodes + (kW1 ? 0 : kExpertMatCodes),
-                              scales + static_cast<size_t>(e) * kExpertScales + (kW1 ? 0 : kExpertMatScales), K, i - q * kTiles);
+        if constexpr (kS2) {
+            static_assert(kW1);
+            return pc::tile_nvfp4s2(codes + static_cast<size_t>(e) * kExpertCodes, scales + static_cast<size_t>(e) * kExpertS2, K, i - q * kTiles);
+        } else {
+            return pc::tile_nvfp4(codes + static_cast<size_t>(e) * kExpertCodes + (kW1 ? 0 : kExpertMatCodes),
+                                  scales + static_cast<size_t>(e) * kExpertScales + (kW1 ? 0 : kExpertMatScales), K, i - q * kTiles);
+        }
     }
     __device__ const uint16_t* xrow(int i, int col) const {
         const ExpertTile t = ld_tile(qt + i / kTiles);
@@ -341,7 +347,8 @@ __device__ void group_pairs(const MkArgs& a, uint8_t* sm) {
 }
 
 // sparse_dec_kernel as unit u (threads 96 u .. 96 u + 95) of 2 * gridDim.x units; named barrier 5 + u for its 96.
-template <int U>
+// kS2 (expert_s2): the scales from the 2-bit form in registers, as sparse_dec_kernel<true>.
+template <int U, bool kS2>
 __device__ void sparse_unit(const MkArgs& a, uint8_t* sm) {
     using namespace sparse;
     auto sync = [] { ptx::bar_sync_c<5 + U>(kLane); };
@@ -357,10 +364,15 @@ __device__ void sparse_unit(const MkArgs& a, uint8_t* sm) {
         const uint8_t* wc = a.set.codes + static_cast<size_t>(t.e) * kExpertCodes + kExpertMatCodes;
         const uint8_t* ws = a.set.scales + static_cast<size_t>(t.e) * kExpertScales + kExpertMatScales;
         const float s2 = a.set.scale2[2 * t.e + 1];
-        sync();
-        for (int x = li; x < kChainBlocks * kLatent / 16; x += kLane) {
-            const int i = x / (kLatent / 16), r = x - i * (kLatent / 16);
-            reinterpret_cast<uint4*>(ssc)[x] = __ldg(reinterpret_cast<const uint4*>(ws + static_cast<size_t>(c + kGroups * i) * kLatent) + r);
+        S2Thread st{};
+        if constexpr (kS2) {
+            st = s2_load(a.set.scales + static_cast<size_t>(t.e) * kExpertS2 + kS2W1, a.set.esc, c, li);
+        } else {
+            sync();
+            for (int x = li; x < kChainBlocks * kLatent / 16; x += kLane) {
+                const int i = x / (kLatent / 16), r = x - i * (kLatent / 16);
+                reinterpret_cast<uint4*>(ssc)[x] = __ldg(reinterpret_cast<const uint4*>(ws + static_cast<size_t>(c + kGroups * i) * kLatent) + r);
+            }
         }
         for (int c0 = 0; c0 < ncols; c0 += kDecNP) {
             const int np = min(kDecNP, ncols - c0);
@@ -368,7 +380,7 @@ __device__ void sparse_unit(const MkArgs& a, uint8_t* sm) {
             load_h<kDecNP>(a.a16, t.base + t.n0 + c0, np, c, li, sh, mask);
             sync();
             float acc[kDecNP][8] = {};
-            chain<kDecNP, true>(wc, ws, ssc, mask, sh, c, o0, np, acc);
+            chain<kDecNP, true, kS2>(wc, ws, ssc, mask, sh, c, o0, np, acc, &st);
             for (int p = 0; p < np; ++p) {
                 float* o = a.parts + (static_cast<size_t>(ld_i32(a.grp.spair + t.base + t.n0 + c0 + p)) * kGroups + c) * kLatent + o0;
                 float4 v0, v1;
@@ -482,6 +494,8 @@ __device__ void write_row(const MkArgs& a, int r, float* red) {
 
 // ---------------------------------------------------------------------------------------------- the kernel
 
+// kS2: a.set.s2 (expert_s2: w1 and the sparse w2 read the 2-bit scale form).
+template <bool kS2>
 __global__ void __launch_bounds__(kThreads, 2) mk_kernel(const MkArgs a) {
     extern __shared__ __align__(16) uint8_t smem[];
     float* psm = reinterpret_cast<float*>(smem);
@@ -539,18 +553,18 @@ __global__ void __launch_bounds__(kThreads, 2) mk_kernel(const MkArgs a) {
 
     // C: experts w1
     {
-        MkGroup<true> p{{ct + cGroup, 1u, ct + cDown, static_cast<unsigned>(a.gd)}, a.set.codes, a.set.scales, a.set.scale2, a.grp.qt,
-                        a.grp.nq, a.grp.spair, a.lat16, a.a16};
-        pc::run<pc::kNVFP4, 1, 4, uint16_t, kRB>(p, MkGroup<true>::K, a.set.w1_chains, psm, b, G);
+        MkGroup<true, kS2> p{{ct + cGroup, 1u, ct + cDown, static_cast<unsigned>(a.gd)}, a.set.codes, a.set.scales, a.set.scale2, a.grp.qt,
+                             a.grp.nq, a.grp.spair, a.lat16, a.a16};
+        pc::run<kS2 ? pc::kNVFP4S2 : pc::kNVFP4, 1, 4, uint16_t, kRB>(p, MkGroup<true, kS2>::K, a.set.w1_chains, psm, b, G);
         arrive(ct + cW1);
     }
 
     // D: experts w2
     if (a.sparse) {
         cta_wait(ct + cW1, static_cast<unsigned>(G));
-        if (threadIdx.x < sparse::kLane) sparse_unit<0>(a, smem);
-        else if (threadIdx.x < 2 * sparse::kLane) sparse_unit<1>(a, smem + kUnitSmem);
-    } else {
+        if (threadIdx.x < sparse::kLane) sparse_unit<0, kS2>(a, smem);
+        else if (threadIdx.x < 2 * sparse::kLane) sparse_unit<1, kS2>(a, smem + kUnitSmem);
+    } else if constexpr (!kS2) {   // expert_s2 needs moe_sparse (moe_mk refuses the pair)
         MkGroup<false> p{{ct + cW1, static_cast<unsigned>(G)}, a.set.codes, a.set.scales, a.set.scale2, a.grp.qt, a.grp.nq, a.grp.spair,
                          a.a16, a.fy};
         pc::run<pc::kNVFP4, 1, 4, uint16_t, kRB>(p, MkGroup<false>::K, a.set.w2_chains, psm, b, G);
@@ -597,7 +611,11 @@ int moe_mk_grid() {
     static const int g = [] {
         int per = 0, sms = 0, dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return 0;
-        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, mk_kernel, kThreads, kSmem) != cudaSuccess) return 0;
+        int per2 = 0;   // both forms must fit the same grid (the counters assume all CTAs resident)
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, mk_kernel<false>, kThreads, kSmem) != cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per2, mk_kernel<true>, kThreads, kSmem) != cudaSuccess)
+            return 0;
+        per = std::min(per, per2);
         // called at Forward::create, before any capture: the symbol copy is synchronous
         if (const char* e = std::getenv("NIBBLER_NANO_MK_SPIN"); e && *e) {
             const int v = std::atoi(e);
@@ -610,7 +628,7 @@ int moe_mk_grid() {
 
 cudaError_t moe_mk(MkArgs a, cudaStream_t s, bool pdl) {
     const int G = moe_mk_grid();
-    if (G < 8 || a.n < 1 || a.n > kMkRows || !a.sync || a.nq < 0 || a.nq > 2) return cudaErrorInvalidValue;
+    if (G < 8 || a.n < 1 || a.n > kMkRows || !a.sync || a.nq < 0 || a.nq > 2 || (a.set.s2 && !a.sparse)) return cudaErrorInvalidValue;
     // the first phase's CTAs by bytes, each range at most one tile per group and at least one CTA
     const double br = 2.0 * a.gate.M * a.gate.K, bd = static_cast<double>(kern::k8_bytes(a.down.M, a.down.K));
     const double bs = a.sh4 ? a.sh1_4.M * (a.sh1_4.K * 0.5625) : static_cast<double>(kern::k8_bytes(a.sh1_8.M, a.sh1_8.K));
@@ -640,7 +658,7 @@ cudaError_t moe_mk(MkArgs a, cudaStream_t s, bool pdl) {
     cfg.stream = s;
     cfg.attrs = na ? at : nullptr;
     cfg.numAttrs = na;
-    return cudaLaunchKernelEx(&cfg, mk_kernel, a);
+    return a.set.s2 ? cudaLaunchKernelEx(&cfg, mk_kernel<true>, a) : cudaLaunchKernelEx(&cfg, mk_kernel<false>, a);
 }
 
 }  // namespace fp4::nano::k

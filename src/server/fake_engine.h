@@ -26,6 +26,9 @@ struct FakeOptions {
     // Honour RequestSpec::think (engine_api.h ThinkControl). Off by default: the server then ends the thinking with
     // passes of its own. The tests run both ways.
     bool think_control = false;
+    // Ignore RequestSpec::one_call (write on past a second call's [TOOL_CALLS], as an engine may; Seen still records
+    // it): the tests of the server's side of the one-call rule.
+    bool ignore_one_call = false;
 };
 
 // The default reply: in a fresh turn at effort high or max (the prompt's [MODEL_SETTINGS]; not at low) the model
@@ -36,10 +39,20 @@ struct FakeOptions {
 // Directives a prompt may carry in its text (any message):
 //   fake:tokens=N   the answer has N tokens before its end token
 //   fake:nocall     no tool call even if tools are offered
+//   fake:calls=N    N calls in the reply (also after a forced opening), to the offered tools in turn
+//   fake:callto=X   the first call names X (letters, digits, _ - and .), a tool the request need not offer, with {}
+//   fake:args=scalar | fake:args=broken   the first call's arguments are 42, or JSON with a trailing comma
+//   fake:strayargs  "Plan:" and an [ARGS] (text: no call is open) before the first call
+//   fake:noargs     the first call written name{...} without [ARGS] (the parser's fallback form)
+//   fake:thinkcall=NAME  the thinking (when the model thinks) opens with a call to NAME, [TOOL_CALLS]NAME[ARGS]{}
 //   fake:fail=N     the engine fails after N tokens (FinishReason::error)
 //   fake:think=N    N tokens of thinking (when the model thinks)
 //   fake:thinkend   the thinking ends with </s> instead of [/THINK] (S14 2.8)
 //   fake:loop       the thinking repeats one token without end
+// RequestSpec::one_call is honoured as the Nano engine does: a [TOOL_CALLS] in a call's arguments ends the request, and
+// the cached conversation leaves it out; RequestSpec::think_calls too, for that reading and for ThinkControl's thinking.
+// A prompt that ends with [TOOL_CALLS] gets the plan's next call (the turn's calls after its last [/THINK] counted), so
+// a pass that goes on from it writes what one request would have.
 class FakeEngine final : public Engine {
 public:
     FakeEngine(const text::Tokenizer& tok, const FakeOptions& options);
@@ -76,6 +89,11 @@ public:
         std::string cache_salt;     // RequestSpec::cache_salt
         bool cache_prompt = true;   // RequestSpec::cache_prompt
         std::vector<int32_t> prediction;   // RequestSpec::prediction
+        bool one_call = false;      // RequestSpec::one_call
+        bool think_calls = true;    // RequestSpec::think_calls
+        SlotId request = 0;         // the id submit() gave it
+        int64_t written = -1;       // ids the request wrote (filled in when it ends; -1 before)
+        bool stopped_at_call = false;   // it ended at one_call's stop (filled in when it ends)
         Sampling sampling;          // RequestSpec::sampling
         struct Span {
             int32_t cell, gh, gw;

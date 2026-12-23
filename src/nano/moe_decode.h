@@ -13,12 +13,16 @@
 namespace fp4::nano::k {
 
 // One MoE layer's routed experts as loaded (weights.h MoeW): expert e's w1 codes at codes + e kExpertCodes, w2 at
-// + kExpertMatCodes; scales likewise; scale2 [512][2] (w1, w2) on the device.
+// + kExpertMatCodes; scales likewise; scale2 [512][2] (w1, w2) on the device. s2 (option expert_s2, dims.h
+// kExpertS2): the scales in the 2-bit form at scales + e kExpertS2 and the escape table esc; then only the forms of
+// moe_sparse read them (grouped w1, the sparse and unit-major w2), the others refuse with cudaErrorInvalidValue.
 struct ExpertSet {
     const uint8_t* codes;
     const uint8_t* scales;
     const float* scale2;
     int w1_chains, w2_chains;
+    bool s2 = false;
+    const uint8_t* esc = nullptr;
 };
 
 struct MoeGroup;   // moe_prompt.h

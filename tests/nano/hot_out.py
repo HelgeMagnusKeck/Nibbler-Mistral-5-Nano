@@ -3,18 +3,22 @@
 The drafts score only K hot ids (ForwardOptions::mtp_hot, forward.cpp: the ranking, then ascending ids). The first
 ranking (tests/nano/hot_vocab.py) counted this repo's public text; this one counts what the model itself writes.
 
-  gen    sends every prompt of a file (tests/nano/hot_prompts_build.txt) to a running server, greedy and sampled (the
-         server's default sampling, a seed per request), and stores each answer's thinking and text and their token ids
-         (the server's /tokenize) as JSON lines.
-  rank   counts the ids of one or more gen files and writes the ranking: ids seen at least --min-count times by count,
-         then the earlier ranking (src/nano/hot_vocab_text.inc, tests/nano/hot_vocab.py) for the rest. --bin: int32 ids for NIBBLER_NANO_HOT_ORDER;
+  gen    sends every prompt of a file (tests/nano/hot_prompts_build.txt) to a running server once per mode and stores
+         each answer's thinking and text and their token ids (the server's /tokenize) as JSON lines. greedy: T 0,
+         thinking off; sampled: the server's default sampling, seed 1000 + prompt, thinking off; think: the same sampling
+         with reasoning effort high and --think-tokens. Jobs already in --out are skipped (it appends), so short server
+         sessions add up; --seconds stops sending new jobs; the jobs go mode by mode in the order --modes gives.
+  rank   counts the ids of one or more gen files and writes the ranking: the control ids 0 .. 37 first (EOS, [THINK],
+         [/THINK], [TOOL_CALLS], [ARGS]: the model writes them, but the server's text has them taken out, so they are
+         never counted), then the ids seen at least --min-count times by count, then the earlier ranking
+         (src/nano/hot_vocab_text.inc, tests/nano/hot_vocab.py) for the rest. --bin: int32 ids for NIBBLER_NANO_HOT_ORDER;
          --inc: the C list the engine compiles in (src/nano/hot_vocab.inc).
   cover  how many of the tokens in gen files (answers to held-out prompts) fall into the engine's hot set of K ids
          for each ranking given (the .inc or .bin files), at several K.
 
 Usage (from the repo root, always with -I):
   python -I tests/nano/hot_out.py gen --port 8099 --prompts tests/nano/hot_prompts_build.txt --out out.jsonl
-         [--modes greedy,sampled] [--max-tokens 1200] [--conc 8]
+         [--modes greedy,sampled,think] [--max-tokens 1200] [--think-tokens 1200] [--conc 8] [--seconds S]
   python -I tests/nano/hot_out.py rank greedy.jsonl sampled.jsonl [--min-count 1] [--bin order.bin] [--inc src/nano/hot_vocab.inc]
   python -I tests/nano/hot_out.py cover eval.jsonl --orders src/nano/hot_vocab_text.inc order.bin [--sizes 24576,32768,40960]
 """
@@ -27,10 +31,13 @@ import os
 import re
 import struct
 import sys
+import threading
+import time
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 VOCAB = 262144
+CONTROL = list(range(38))   # tekken's named control ids (and ids 20-23, 26-31 between them, never written)
 BASE = os.path.join(ROOT, "src", "nano", "hot_vocab_text.inc")   # tests/nano/hot_vocab.py's ranking
 
 
@@ -48,12 +55,25 @@ def post(port, path, body, timeout=900):
 
 def gen(a):
     prompts = read_prompts(a.prompts)
-    jobs = [(i, p, m) for m in a.modes.split(",") for i, p in enumerate(prompts)]
+    done = set()
+    if os.path.exists(a.out):
+        with open(a.out, encoding="utf-8") as f:
+            done = {(r["prompt"], r["mode"]) for r in map(json.loads, f) if r.get("ids") is not None}
+    jobs = [(i, p, m) for m in a.modes.split(",") for i, p in enumerate(prompts) if (i, m) not in done]
+    t_end = time.monotonic() + a.seconds if a.seconds > 0 else None
+    lock = threading.Lock()
 
     def one(job):
         i, p, m = job
+        if t_end is not None and time.monotonic() > t_end:
+            return None
         body = {"messages": [{"role": "user", "content": p}], "max_tokens": a.max_tokens, "seed": 1000 + i,
-                "cache_prompt": False, "chat_template_kwargs": {"enable_thinking": False}}
+                "cache_prompt": False}
+        if m == "think":
+            body["reasoning_effort"] = "high"
+            body["max_tokens"] = a.think_tokens
+        else:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
         if m == "greedy":
             body["temperature"] = 0
         r = post(a.port, "/v1/chat/completions", body)
@@ -65,12 +85,19 @@ def gen(a):
                 ids += post(a.port, "/tokenize", {"content": t, "parse_special": False})["tokens"]
         return {"prompt": i, "mode": m, "think": think, "text": text, "ids": ids}
 
-    n = 0
-    with open(a.out, "w", encoding="utf-8", newline="\n") as out, concurrent.futures.ThreadPoolExecutor(a.conc) as ex:
+    n = k = 0
+    t0 = time.monotonic()
+    with open(a.out, "a", encoding="utf-8", newline="\n") as out, concurrent.futures.ThreadPoolExecutor(a.conc) as ex:
         for rec in ex.map(one, jobs):
-            out.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            if rec is None:
+                continue
+            with lock:
+                out.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                out.flush()
             n += len(rec["ids"])
-    print("%d answers, %d tokens -> %s" % (len(jobs), n, a.out))
+            k += 1
+    dt = time.monotonic() - t0
+    print("%d of %d answers, %d tokens in %.0f s (%.0f tok/s) -> %s" % (k, len(jobs), n, dt, n / max(dt, 1e-9), a.out))
 
 
 def load_ids(paths):
@@ -109,24 +136,30 @@ def hot_set(order, k):
 def rank(a):
     counts = collections.Counter()
     total = 0
-    for ids in load_ids(a.files):
-        counts.update(ids)
-        total += len(ids)
+    modes = set()
+    for p in a.files:
+        with open(p, encoding="utf-8") as f:
+            for ln in f:
+                r = json.loads(ln)
+                counts.update(r["ids"])
+                total += len(r["ids"])
+                modes.add(r.get("mode", "?"))
     old = read_order(BASE)
-    ranked = sorted((i for i, c in counts.items() if c >= a.min_count), key=lambda i: (-counts[i], i))
+    ranked = CONTROL + sorted((i for i, c in counts.items() if c >= a.min_count and i not in CONTROL), key=lambda i: (-counts[i], i))
     seen = set(ranked)
     order = ranked + [i for i in old if i not in seen]
-    print("%d tokens, %d distinct ids, %d seen at least %d times; then %d of the earlier ranking -> %d ids"
-          % (total, len(counts), len(ranked), a.min_count, len(order) - len(ranked), len(order)))
+    print("%d tokens, %d distinct ids, %d controls and %d seen at least %d times; then %d of the earlier ranking -> %d ids"
+          % (total, len(counts), len(CONTROL), len(ranked) - len(CONTROL), a.min_count, len(order) - len(ranked), len(order)))
     if a.bin:
         with open(a.bin, "wb") as f:
             f.write(struct.pack("<%di" % len(order), *order))
         print("-> " + a.bin)
     if a.inc:
         with open(a.inc, "w", encoding="utf-8", newline="\n") as out:
-            out.write("// generated by tests/nano/hot_out.py: Nano token ids by count in %d tokens the model wrote for "
-                      "tests/nano/hot_prompts_build.txt (greedy and sampled; %d ids seen %d times or more), then the "
-                      "ranking of tests/nano/hot_vocab.py (%d ids)\n" % (total, len(ranked), a.min_count, len(order)))
+            out.write("// generated by tests/nano/hot_out.py: the control ids 0-37, then Nano token ids by count in %d tokens the "
+                      "model wrote for tests/nano/hot_prompts_build.txt (%s; %d ids seen %d times or more), then the ranking "
+                      "of tests/nano/hot_vocab.py (%d ids)\n" % (total, ", ".join(sorted(modes)), len(ranked) - len(CONTROL), a.min_count,
+                                                                  len(order)))
             for k in range(0, len(order), 16):
                 out.write(",".join(str(i) for i in order[k:k + 16]) + ",\n")
         print("-> " + a.inc)
@@ -156,7 +189,9 @@ def main():
     g.add_argument("--out", required=True)
     g.add_argument("--modes", default="greedy,sampled")
     g.add_argument("--max-tokens", type=int, default=1200)
+    g.add_argument("--think-tokens", type=int, default=1200)
     g.add_argument("--conc", type=int, default=8)
+    g.add_argument("--seconds", type=float, default=0)
     r = sub.add_parser("rank")
     r.add_argument("files", nargs="+")
     r.add_argument("--min-count", type=int, default=1)

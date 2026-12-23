@@ -13,7 +13,9 @@
 //      [--head-screen C]
 // --head-screen C (with --head8; head_screen.h): greedy decode rows through the NVFP4 head screen, at most C ids
 // rescored per row; the timed steps then print the screen's counts (the digest covers the screen's values too).
-//      [--prompt-moe4 1] [--prompt-t4x2 1]
+//      [--prompt-moe4 1] [--prompt-t4x2 1] [--moe-sparse 1]
+// --moe-sparse 1 (forward.h moe_sparse; the App's form): the routed experts' w2 over the hidden units in use only.
+// --expert-s2 1 (with --moe-sparse 1; weights.h expert_s2, lever 61): the experts' scales as 2-bit steps (the same bits).
 // --trunk4: the block linears (1: all; or groups such as gdp,dsa,dense,shared,latent,mtp) as NVFP4 (weights.h);
 // --t4-rtn 1: RTN block scales (no search). --trunk4-skip 0-2,38-39: those blocks left out of trunk4 (weights.h);
 // --trunk4-file <side file>: calibrated NVFP4 values (tools/w4cal/nano_w4cal.py) for the matrices it holds.
@@ -149,6 +151,8 @@ int run(int argc, char** argv) {
         else if (a == "--head-screen") head_screen = std::atoi(argv[++i]);
         else if (a == "--prompt-moe4") prompt_moe4 = std::atoi(argv[++i]);
         else if (a == "--prompt-t4x2") prompt_t4x2 = std::atoi(argv[++i]);
+        else if (a == "--moe-sparse") po.moe_sparse = std::atoi(argv[++i]) != 0;
+        else if (a == "--expert-s2") po.expert_s2 = std::atoi(argv[++i]) != 0;
     }
     const std::string mtext = read_file(golden + FP4_SEP "manifest.json"), itext = read_file(golden + FP4_SEP "ids.json");
     json::Document man, idj;
@@ -192,6 +196,7 @@ int run(int argc, char** argv) {
     fo.head_screen = head_screen;
     fo.prompt_moe4 = prompt_moe4 != 0;
     fo.prompt_t4x2 = prompt_t4x2 != 0;
+    fo.moe_sparse = po.moe_sparse;
     nano::ForwardOptions fo_full = fo;   // --mtp-hot: a second Forward with the whole head's drafts, to compare
     fo_full.mtp_hot = 0;
     auto arena = gpu::Arena::create(plan->device_bytes() + nano::Forward::device_bytes(fo) +
@@ -346,13 +351,12 @@ int run(int argc, char** argv) {
         if (!same) return 1;
         if (mtp_hot <= 0 || W.first_block() > 0) return 0;
         // --mtp-hot: drafts of depth 1 along the plain tokens, beside a Forward with the whole head: the hot logits must
-        // have the bits of the whole head's at the hot ids, and the drafts agree where the whole head's choice is hot
+        // have the bits of the whole head's at the hot ids, and the drafts agree where the whole head's choice is hot. The
+        // hot ids are those of each draft (the ring, forward.h mtp_hot_extra, takes the plain tokens the drafts miss).
         auto f2 = nano::Forward::create(W, **arena, fo_full, stream->get());
         if (!f2) return std::printf("FAIL %s\n", f2.error().message.c_str()), 1;
         nano::Forward& G = **f2;
-        const std::span<const int32_t> hot = F.hot_ids();
-        std::vector<uint8_t> is_hot(nano::kVocab, 0);
-        for (int32_t id : hot) is_hot[static_cast<size_t>(id)] = 1;
+        const std::span<const int32_t> hot = F.hot_ids();   // the Forward's own ids: a ring row's id changes in place
         std::vector<float> lh(hot.size()), lf(nano::kVocab);
         int bad = 0, steps = 0, in_hot = 0, agree = 0;
         for (nano::Forward* X : {&F, &G}) {
@@ -370,13 +374,13 @@ int run(int argc, char** argv) {
             cudaMemcpy(lh.data(), F.logits(), lh.size() * 4, cudaMemcpyDeviceToHost);
             cudaMemcpy(lf.data(), G.logits(), lf.size() * 4, cudaMemcpyDeviceToHost);
             for (size_t j = 0; j < hot.size(); ++j) bad += std::memcmp(&lh[j], &lf[static_cast<size_t>(hot[j])], 4) != 0;
-            if (is_hot[static_cast<size_t>(df)]) ++in_hot, agree += df == dh;
+            if (std::find(hot.begin(), hot.end(), df) != hot.end()) ++in_hot, agree += df == dh;
             for (nano::Forward* X : {&F, &G})
                 if (auto r = X->run(std::span<const int32_t>(&plain[i], 1), 1); !r) return std::printf("FAIL hot step: %s\n", r.error().message.c_str()), 1;
         }
-        std::printf("mtp_hot %zu: %d draft steps, hot logits %s the whole head's at the hot ids (%d values differ); the whole head's draft "
-                    "was hot %d times, the hot draft equal %d times\n",
-                    hot.size(), steps, bad ? "DIFFER from" : "have the bits of", bad, in_hot, agree);
+        std::printf("mtp_hot %zu (ring %d, %lld ids put in): %d draft steps, hot logits %s the whole head's at the hot ids (%d values "
+                    "differ); the whole head's draft was hot %d times, the hot draft equal %d times\n",
+                    hot.size(), F.hot_ring(), F.hot_stats().noted, steps, bad ? "DIFFER from" : "have the bits of", bad, in_hot, agree);
         return bad == 0 && agree == in_hot ? 0 : 1;
     };
     if (!step) {

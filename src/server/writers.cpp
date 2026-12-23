@@ -18,10 +18,11 @@ void sse(std::string& out, std::string_view name, std::string_view data) {
     out += "\n\n";
 }
 
-// The joined compact pieces of a call as Python's json.dumps of the parsed value; false if they do not parse.
+// The joined compact pieces of a call as Python's json.dumps of the parsed value; false if they are no JSON object
+// (a tool_use's input must be one).
 bool spaced_json(std::string_view compact, std::string& out) {
     json::Document doc;
-    if (!doc.parse(compact.empty() ? std::string_view("{}") : compact)) return false;
+    if (!doc.parse(compact.empty() ? std::string_view("{}") : compact) || !doc.root().is_object()) return false;
     JsonOut(out).value(doc.root());
     return true;
 }
@@ -99,24 +100,44 @@ public:
         sse(out, "error", s);
     }
 
+    // Without streaming the blocks are known whole: a call whose arguments are no JSON object (42, broken JSON) is no
+    // tool_use (its input must be an object) but the text the model wrote, joined to the text beside it; stop_reason
+    // is tool_use only when a tool_use remains. A call the cap cut off is left out, as in Chat Completions.
     std::string body(const EndInfo& e) override {
+        std::vector<Block> out;
+        bool tool = false;
+        for (const Block& b : blocks_) {
+            if (b.kind == Kind::tool) {
+                if (!b.complete) continue;
+                std::string input;
+                if (spaced_json(b.text, input)) {
+                    out.push_back({Kind::tool, std::move(input), b.id, b.name});
+                    tool = true;
+                    continue;
+                }
+                const std::string written = "[TOOL_CALLS]" + b.name + "[ARGS]" + b.text;
+                if (!out.empty() && out.back().kind == Kind::text) out.back().text += written;
+                else out.push_back({Kind::text, written, {}, {}});
+                continue;
+            }
+            if (b.kind == Kind::text && !out.empty() && out.back().kind == Kind::text) out.back().text += b.text;
+            else out.push_back(b);
+        }
         std::string s;
         JsonOut j(s);
         j.obj();
         head(j);
         j.key("content").arr();
-        for (const Block& b : blocks_) {
-            if (b.kind == Kind::thinking) {
+        for (const Block& b : out) {
+            if (b.kind == Kind::thinking)
                 j.obj().kv("type", "thinking").kv("thinking", b.text).kv("signature", "").end_obj();
-            } else if (b.kind == Kind::text) {
+            else if (b.kind == Kind::text)
                 j.obj().kv("type", "text").kv("text", b.text).end_obj();
-            } else {
-                std::string input;
-                if (!b.complete || !spaced_json(b.text, input)) continue;   // a call the cap cut off has no input
-                j.obj().kv("type", "tool_use").kv("id", b.id).kv("name", b.name).key("input").raw(input).end_obj();
-            }
+            else
+                j.obj().kv("type", "tool_use").kv("id", b.id).kv("name", b.name).key("input").raw(b.text).end_obj();
         }
-        j.end_arr().kv("stop_reason", stop_reason(e));
+        const std::string_view stop = e.reason == "tool_calls" && !tool && !e.stop_sequence ? "end_turn" : stop_reason(e);
+        j.end_arr().kv("stop_reason", stop);
         stop_sequence(j, e);
         j.key("usage").obj().kv_int("input_tokens", e.prompt_tokens - e.cached_tokens).kv_int("output_tokens", e.completion_tokens);
         j.kv_int("cache_read_input_tokens", e.cached_tokens).end_obj();

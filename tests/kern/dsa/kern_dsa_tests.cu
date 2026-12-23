@@ -2,10 +2,15 @@
 // cache formats, index scores, the exact top-2048 with ties and its fallback passes, attention over the selection and
 // dense up to 2,048 tokens, decode == prompt bit for bit, FP8 KV, long prompt rows (selection without stored scores, up
 // to 400,000 positions; a tie at score 0 far wider than a candidate list; rows with heavily overlapping selections),
-// the FP8 mma with swapped operands, then decode timings at 32K and 128K context and prompt timings.
-//   kern_dsa_tests [check] [speed] [pspeed [T=n] [C=ctx] [Q=noise] [Z=1]] [prof]   (none named: check + speed; pspeed
-//   Q: correlated selections, one indexer query for all rows + noise x a per-row one; Z=1: every row's top 2048 a tie
-//   at score 0; prof: decodes at 128K for Nsight Compute).
+// the FP8 mma with swapped operands, append without queries (L.iq null: the caches only; the long fills use it), the
+// W8A8 group codes of the output (q8) against kern/prod's quantizer, then decode timings at 32K and 128K context and
+// prompt timings.
+//   kern_dsa_tests [check] [speed] [pspeed [T=n] [C=ctx] [Q=noise] [Z=1] [X=cap] [P=rows] [K=8|16]] [prof]   (none
+//   named: check + speed; pspeed Q: correlated selections, one indexer query for all rows + noise x a per-row one; Z=1:
+//   every row's top 2048 a tie at score 0; X: the launches' ctx_cap, P: rows per launch (the engine's form: its whole
+//   context as ctx_cap, a chunk in pieces), K: one KV format, R=T,C,X,P[,S] (repeatable): several such runs in one
+//   process, S=1 on carve_prompt's scratch (the engine's prompt scratch since lever 26); prof: decodes at 128K for
+//   Nsight Compute).
 //   Exit 0 only if every check passed.
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -22,6 +27,7 @@
 #include <vector>
 
 #include "src/kern/dsa/dsa.h"
+#include "src/kern/prod/k8.h"
 
 using namespace fp4::dsa;
 
@@ -287,6 +293,8 @@ struct RunOpt {
     KvFmt kvf = KvFmt::bf16;
     Fmt in = Fmt::f32;
     bool out16 = false;
+    const Scratch* scp = nullptr;   // prompt launches on this scratch instead of D.sp (carve_prompt's)
+    bool no_query = false;   // L.iq null: append writes the caches only (dsa.h), any number of rows
 };
 std::vector<RowRec> run(Dev& D, Kind kind, const std::vector<std::pair<const Seq*, int>>& rr, const std::vector<int>& keep,
                         const RunOpt& o = {});
@@ -322,9 +330,10 @@ std::vector<RowRec> run(Dev& D, Kind kind, const std::vector<std::pair<const Seq
     gen(D, g);
     CK(cudaStreamSynchronize(D.s));
     for (int i = 0; i < n; ++i) D.rows[i] = rr[i].first ? Row{rr[i].first->base, rr[i].second} : Row{0, -1};
-    const Scratch& sc = kind == Kind::decode ? D.sd : D.sp;
+    const Scratch& sc = kind == Kind::decode ? D.sd : o.scp ? *o.scp : D.sp;
     Layer L = make_layer(D, o.kvf, o.in, sc);
     if (o.out16) L.out = nullptr, L.out16 = D.out16, L.ld_out16 = kQ;
+    if (o.no_query) L.iq = nullptr, L.iw = nullptr;
     if (kind == Kind::append) {
         CK(append(L, D.rows_d, n, D.s));
     } else {
@@ -376,11 +385,14 @@ std::vector<RowRec> run_prompt(Dev& D, const Seq& q, int p0, int p1, const std::
     return all;
 }
 
-void fill(Dev& D, const Seq& q, int p0, int p1, const RunOpt& o = {}) {   // append only
+// append only, without queries: launches of up to kMaxRows rows, more than the prompt scratch's kPromptRows
+void fill(Dev& D, const Seq& q, int p0, int p1, const RunOpt& o = {}) {
+    RunOpt f = o;
+    f.no_query = true;
     for (int a = p0; a < p1; a += kMaxRows) {
         std::vector<std::pair<const Seq*, int>> rr;
         for (int p = a; p < std::min(p1, a + kMaxRows); ++p) rr.push_back({&q, p});
-        run(D, Kind::append, rr, {}, o);
+        run(D, Kind::append, rr, {}, f);
     }
 }
 
@@ -664,6 +676,79 @@ void checks(Dev& D) {
             for (int c = 0; c < kQ; ++c) s3 = s3 && r.out[c] == rbf(p->out[c]);
         }
         check(s3, "A: out16 == bf16(out) (decode rows 4999, 100)");
+        // append without queries (L.iq null) over rows 1990 .. 2109, across the dense limit: the cache bytes the
+        // prompt's own append wrote, and the scratch's query rows left as they were (a sentinel)
+        const HostCache H0 = fetch(D, A, 5000);
+        CK(cudaMemset(D.sp.iq, 0xAB, (size_t)kPromptRows * kIq));
+        CK(cudaMemset(D.sp.iw, 0xAB, (size_t)kPromptRows * kIdxHeads * 4));
+        std::vector<std::pair<const Seq*, int>> rq;
+        for (int p = 1990; p < 2110; ++p) rq.push_back({&A, p});
+        RunOpt nq;
+        nq.no_query = true;
+        run(D, Kind::append, rq, {}, nq);
+        const HostCache H1 = fetch(D, A, 5000);
+        const std::vector<uint8_t> iq = down(D.sp.iq, (size_t)kPromptRows * kIq);
+        const std::vector<float> iw = down(D.sp.iw, (size_t)kPromptRows * kIdxHeads);
+        bool untouched = std::all_of(iq.begin(), iq.end(), [](uint8_t b) { return b == 0xAB; });
+        uint32_t w0;
+        std::memset(&w0, 0xAB, 4);
+        for (float x : iw) {
+            uint32_t u;
+            std::memcpy(&u, &x, 4);
+            untouched = untouched && u == w0;
+        }
+        check(H1.kv == H0.kv && H1.ikc == H0.ikc && H1.iks == H0.iks && untouched,
+              "A: append without queries (rows 1990..2109): the prompt's cache bytes, the scratch's query rows untouched");
+
+        // q8 (src/nano lever 47's int8 twin): the attention's W8A8 group codes == kern/prod prod8g_quantize of out16
+        // (the pass they replace), one CTA per row (1024 rows, dense and sparse) and split + merge (10 rows), with and
+        // without out16
+        const size_t nv = (size_t)kPromptRows * kQ, ns = nv / 32;
+        int8_t *q_ref = dalloc<int8_t>(nv), *q_got = dalloc<int8_t>(nv);
+        float *s_ref = dalloc<float>(ns), *s_got = dalloc<float>(ns);
+        for (const int n : {kPromptRows, 10}) {
+            const int p0 = n == kPromptRows ? 1536 : 4990;
+            std::vector<GenRow> g(n);
+            for (int i = 0; i < n; ++i) g[i] = gen_row(A, p0 + i);
+            gen(D, g);
+            CK(cudaStreamSynchronize(D.s));
+            for (int i = 0; i < n; ++i) D.rows[i] = Row{A.base, p0 + i};
+            auto q8_run = [&](bool keep16, int8_t* q, float* xs) {
+                Layer L = make_layer(D, KvFmt::bf16, Fmt::f32, D.sp);
+                L.out = nullptr;
+                L.out16 = keep16 ? D.out16 : nullptr, L.ld_out16 = kQ;
+                L.q8 = q, L.ld_q8 = kQ, L.xs8 = xs;
+                CK(prompt(L, D.rows_d, n, p0 + n, D.s));
+                CK(cudaStreamSynchronize(D.s));
+            };
+            const size_t nq = (size_t)n * kQ;
+            CK(cudaMemset(D.out16, 0, nq * 2));
+            q8_run(true, nullptr, nullptr);
+            const std::vector<uint16_t> o16 = down(D.out16, nq);
+            CK(fp4::kern::prod8g_quantize(fp4::kern::XFmt::x16, D.out16, kQ, kQ, q_ref, kQ, s_ref, n, nullptr, D.s, false));
+            CK(cudaStreamSynchronize(D.s));
+            const std::vector<int8_t> qr = down(q_ref, nq);
+            const std::vector<float> sr = down(s_ref, nq / 32);
+            for (const bool keep16 : {true, false}) {
+                CK(cudaMemset(D.out16, keep16 ? 0 : 0x77, nq * 2));
+                CK(cudaMemset(q_got, 0x5A, nq));
+                CK(cudaMemset(s_got, 0xFF, nq / 32 * 4));   // NaN: a scale left unwritten differs
+                q8_run(keep16, q_got, s_got);
+                const std::vector<int8_t> qg = down(q_got, nq);
+                const std::vector<float> sg = down(s_got, nq / 32);
+                const std::vector<uint16_t> og = down(D.out16, nq);
+                const char* f = n == kPromptRows ? "one CTA per row, rows 1536..2559" : "split + merge, rows 4990..4999";
+                const char* w = keep16 ? "with out16" : "q8 only";
+                check(qg == qr, "A: q8 %s, %s: codes == prod8g_quantize(out16)", f, w);
+                check(std::memcmp(sg.data(), sr.data(), sr.size() * 4) == 0, "A: q8 %s, %s: scales == prod8g_quantize(out16)", f, w);
+                check(keep16 ? og == o16 : og == std::vector<uint16_t>(nq, 0x7777), "A: q8 %s, %s: %s", f, w,
+                      keep16 ? "out16 == without q8" : "out16 untouched");
+            }
+        }
+        CK(cudaFree(q_ref));
+        CK(cudaFree(q_got));
+        CK(cudaFree(s_ref));
+        CK(cudaFree(s_got));
     }
 
     // B: indexer keys repeat with period 500: every score of a row appears 6 times, the cut falls on equal scores.
@@ -815,6 +900,33 @@ void checks(Dev& D) {
             report(q->name, acc);
             if (q == &Z) check(st[1] <= st[0], "Z: the tie at 0 cut with at most one further pass per row (%u passes, %u rows)",
                                st[1], st[0]);
+            // The same rows on carve_prompt's scratch (no decode share, block maxima and candidates in one piece),
+            // filled with 0xFF before each launch: nothing may depend on it starting zeroed. 100 rows in one launch,
+            // then 10 (no split form without the decode share: the per-row form, the same bits).
+            {
+                void* pb = nullptr;
+                const size_t bytes = prompt_scratch_bytes(kPromptRows, kPromptCtx);
+                CK(cudaMalloc(&pb, bytes));
+                const Scratch ps = carve_prompt(pb, kPromptRows, kPromptCtx);
+                RunOpt po;
+                po.scp = &ps;
+                bool same = true;
+                for (int rows : {100, 10}) {
+                    CK(cudaMemsetAsync(pb, 0xFF, bytes, D.s));
+                    std::vector<std::pair<const Seq*, int>> rr;
+                    std::vector<int> keep;
+                    for (int p = n - rows; p < n; ++p) keep.push_back((int)rr.size()), rr.push_back({q, p});
+                    auto pr = run(D, Kind::prompt, rr, keep, po);
+                    for (const RowRec& r : pr) {
+                        const RowRec* x = find(recs, r.pos);
+                        if (x) same = same && x->sel == r.sel && same_bits(x->out, r.out);
+                    }
+                }
+                check(same, "%s: carve_prompt scratch full of 0xFF, launches of 100 and 10 rows == the zeroed scratch's "
+                            "rows bit for bit (sel, out; %.0f MB, %.0f KB per row)",
+                      q->name, bytes / 1e6, bytes / 1e3 / kPromptRows);
+                CK(cudaFree(pb));
+            }
         }
     }
 }
@@ -926,7 +1038,14 @@ void speed(Dev& D) {
 
 // Prompt timings: one layer, one chunk of T rows at the end of a context of ctx positions (caches before it filled),
 // prompt() as a whole (append, scores, selection, attention). Cold L2 by a 256 MB read before each run.
-void pspeed(Dev& D, int only_t, int only_ctx, float qnoise, int qmode) {
+// Engine-like options (all 0: the table above): only_t / only_ctx any T <= 8192, ctx <= 131072; cap: the launches'
+// ctx_cap (the engine passes its whole context); piece: the chunk in launches of this many rows (the engine's dsa
+// piece, forward.cpp); kvsel 8 / 16: that KV format only.
+struct POpt {
+    int cap = 0, piece = 0, kvsel = 0;
+    bool pscratch = false;   // carve_prompt's scratch (the engine's prompt launches) instead of carve's
+};
+void pspeed(Dev& D, int only_t, int only_ctx, float qnoise, int qmode, const POpt& po = {}) {
     std::printf("prompt speed (one layer, chunk of T rows at the end of the context; laptop as it is)%s%s\n",
                 qnoise >= 0 ? "; correlated selections (one indexer query for all rows + noise)" : "",
                 qmode == 1 ? "; every row a tie at score 0" : "");
@@ -949,71 +1068,102 @@ void pspeed(Dev& D, int only_t, int only_ctx, float qnoise, int qmode) {
         read_kernel<<<48 * 8, 256, 0, D.s>>>(reinterpret_cast<const float4*>(flush), nflush / 4, flush);
         CK(cudaStreamSynchronize(D.s));
     }
-    for (int T : {512, 2048, 8192}) {
-      if (only_t && T != only_t) continue;
+    std::vector<int> ts = {512, 2048, 8192}, cs = {4096, 32768, 131072};
+    if (only_t) ts = {std::clamp(only_t, 1, kMaxRows)};
+    if (only_ctx) cs = {std::clamp(only_ctx, 1, kDecCtx)};
+    for (int T : ts) {
       for (KvFmt kvf : {KvFmt::bf16, KvFmt::fp8}) {
-        if (kvf == KvFmt::fp8 && T != 2048) continue;   // the KV format only changes attention: one chunk size
-        for (int ctx : {4096, 32768, 131072}) {
-            if (T > ctx || (only_ctx && ctx != only_ctx)) continue;
-            const size_t bytes = scratch_bytes(T, ctx);
+        if (po.kvsel == 8 && kvf != KvFmt::fp8) continue;
+        if (po.kvsel == 16 && kvf != KvFmt::bf16) continue;
+        if (!po.kvsel && kvf == KvFmt::fp8 && T != 2048) continue;   // the KV format only changes attention: one chunk size
+        for (int ctx : cs) {
+            if (T > ctx) continue;
+            const int cap = std::clamp(po.cap, ctx, kSlots);   // the launches' ctx_cap
+            const int pc = po.piece > 0 ? std::min(po.piece, T) : T;   // rows per launch
+            const size_t bytes = po.pscratch ? prompt_scratch_bytes(pc, cap) : scratch_bytes(pc, cap);
             void* sb = nullptr;
             CK(cudaMalloc(&sb, bytes));
-            CK(cudaMemset(sb, 0, bytes));
-            const Scratch sc = carve(sb, T, ctx);
+            CK(cudaMemset(sb, po.pscratch ? 0xFF : 0, bytes));
+            const Scratch sc = po.pscratch ? carve_prompt(sb, pc, cap) : carve(sb, pc, cap);
             std::vector<GenRow> g(T);
             for (int i = 0; i < T; ++i) g[i] = gen_row(P, ctx - T + i);
             gen(D, g);
             CK(cudaStreamSynchronize(D.s));
             for (int i = 0; i < T; ++i) D.rows[i] = Row{P.base, ctx - T + i};
             Layer L = make_layer(D, kvf, Fmt::f32, sc);
+            // The chunk in launches of pc rows, each with its rows' slice of the inputs, outputs and row table.
+            auto run_chunk = [&](bool pdl, bool sync_each) {
+                for (int r0 = 0; r0 < T; r0 += pc) {
+                    Layer Lp = L;
+                    const size_t off = (size_t)r0 * kLdIn * 4;
+                    auto sh = [&](const void* p) { return (const void*)((const uint8_t*)p + off); };
+                    Lp.q = sh(L.q), Lp.k = sh(L.k), Lp.v = sh(L.v), Lp.ik = sh(L.ik), Lp.iq = sh(L.iq), Lp.iw = sh(L.iw);
+                    Lp.out = L.out + (size_t)r0 * kQ;
+                    CK(prompt(Lp, D.rows_d + r0, std::min(pc, T - r0), cap, D.s, pdl));
+                    if (sync_each) CK(cudaStreamSynchronize(D.s));
+                }
+            };
             auto evict = [&] {
                 read_kernel<<<48 * 8, 256, 0, D.s>>>(reinterpret_cast<const float4*>(flush), nflush / 4, flush);
             };
-            CK(prompt(L, D.rows_d, T, ctx, D.s, true));   // warm-up (attributes, first touch)
+            run_chunk(true, false);   // warm-up (attributes, first touch)
             CK(cudaStreamSynchronize(D.s));
             float best = 1e30f;
             const int reps = T * (double)ctx > 3e8 ? 3 : 8;
             for (int it = 0; it < reps; ++it) {
                 evict();
                 CK(cudaEventRecord(e0, D.s));
-                CK(prompt(L, D.rows_d, T, ctx, D.s, true));
+                run_chunk(true, false);
                 CK(cudaEventRecord(e1, D.s));
                 CK(cudaEventSynchronize(e1));
                 float ms;
                 CK(cudaEventElapsedTime(&ms, e0, e1));
                 best = std::min(best, ms);
             }
-            L.marks = &mk;
+            // Stages per launch, summed over the chunk's launches (each launch timed on its own, no PDL).
             float st[5] = {1e30f, 1e30f, 1e30f, 1e30f, 1e30f};
             for (int it = 0; it < reps; ++it) {
                 evict();
-                CK(cudaEventRecord(e0, D.s));
-                CK(prompt(L, D.rows_d, T, ctx, D.s, false));
-                CK(cudaEventRecord(e1, D.s));
-                CK(cudaEventSynchronize(e1));
-                float prev = 0;
-                for (int i = 0; i < 5; ++i) {
-                    float ms;
-                    CK(cudaEventElapsedTime(&ms, e0, mk.ev[i]));
-                    st[i] = std::min(st[i], ms - prev);
-                    prev = ms;
+                float sum[5] = {};
+                for (int r0 = 0; r0 < T; r0 += pc) {
+                    Layer Lp = L;
+                    const size_t off = (size_t)r0 * kLdIn * 4;
+                    auto sh = [&](const void* p) { return (const void*)((const uint8_t*)p + off); };
+                    Lp.q = sh(L.q), Lp.k = sh(L.k), Lp.v = sh(L.v), Lp.ik = sh(L.ik), Lp.iq = sh(L.iq), Lp.iw = sh(L.iw);
+                    Lp.out = L.out + (size_t)r0 * kQ;
+                    Lp.marks = &mk;
+                    CK(cudaEventRecord(e0, D.s));
+                    CK(prompt(Lp, D.rows_d + r0, std::min(pc, T - r0), cap, D.s, false));
+                    CK(cudaEventRecord(e1, D.s));
+                    CK(cudaEventSynchronize(e1));
+                    float prev = 0;
+                    for (int i = 0; i < 5; ++i) {
+                        float ms;
+                        CK(cudaEventElapsedTime(&ms, e0, mk.ev[i]));
+                        sum[i] += ms - prev;
+                        prev = ms;
+                    }
                 }
+                for (int i = 0; i < 5; ++i) st[i] = std::min(st[i], sum[i]);
             }
             CK(cudaGetLastError());
             const double per_tok = best * 1e3 / T;   // us per token, one layer
             std::printf("  %s T %5d ctx %6d: %8.2f ms per chunk = %6.2f us per token and layer, x 8 layers %7.1f us "
                         "(%6.0f tok/s for the DSA layers alone); stages (no PDL, best): append %.2f, pass 1 + threshold "
-                        "%.2f, pass 2 %.2f, cuts + further passes %.2f, attend %.2f ms; scratch %.0f MB\n",
+                        "%.2f, pass 2 %.2f, cuts + further passes %.2f, attend %.2f ms; scratch %.0f MB",
                         kvf == KvFmt::bf16 ? "kv bf16" : "kv fp8 ", T, ctx, best, per_tok, 8 * per_tok,
                         1e6 / (8 * per_tok), st[0], st[1], st[2], st[3], st[4], bytes / 1e6);
-            if (ctx > kTopK && sc.stats) {
+            if (cap != ctx || pc != T) std::printf("; ctx_cap %d, %d launches of %d rows", cap, (T + pc - 1) / pc, pc);
+            if (po.pscratch) std::printf("; carve_prompt");
+            std::printf("\n");
+            if (ctx > kTopK && sc.stats && pc == T) {
                 CK(cudaMemset(sc.stats, 0, 16));
-                CK(prompt(L, D.rows_d, T, ctx, D.s, true));
+                CK(prompt(L, D.rows_d, T, cap, D.s, true));
                 CK(cudaStreamSynchronize(D.s));
                 const auto ss = stats(sc);
                 std::printf("    select: %u rows, %u further passes in all, largest first list %u\n", ss[0], ss[1], ss[3]);
             }
-            if (ctx > kTopK) {
+            if (ctx > kTopK && pc == T) {
                 // How much neighbouring rows' selections share (real text: much; independent queries: little).
                 const std::vector<int32_t> sel = down(sc.sel, (size_t)T * kTopK);
                 auto common = [&](int a, int b) {
@@ -1073,6 +1223,8 @@ int main(int argc, char** argv) {
     bool do_check = false, do_speed = false, do_prof = false, do_pspeed = false;
     int pspeed_t = 0, pspeed_ctx = 0, qmode = 0;
     float qnoise = -1.0f;
+    POpt po;
+    std::vector<std::vector<int>> runs;   // R=T,C,X,P[,S] (repeatable): pspeed runs of their own in one process
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "check")) do_check = true;
         else if (!std::strcmp(argv[i], "speed")) do_speed = true;
@@ -1082,8 +1234,22 @@ int main(int argc, char** argv) {
         else if (!std::strncmp(argv[i], "C=", 2)) pspeed_ctx = std::atoi(argv[i] + 2);
         else if (!std::strncmp(argv[i], "Q=", 2)) qnoise = (float)std::atof(argv[i] + 2);
         else if (!std::strncmp(argv[i], "Z=", 2)) qmode = std::atoi(argv[i] + 2);
+        else if (!std::strncmp(argv[i], "X=", 2)) po.cap = std::atoi(argv[i] + 2);
+        else if (!std::strncmp(argv[i], "P=", 2)) po.piece = std::atoi(argv[i] + 2);
+        else if (!std::strncmp(argv[i], "K=", 2)) po.kvsel = std::atoi(argv[i] + 2);
+        else if (!std::strncmp(argv[i], "R=", 2)) {
+            std::vector<int> v;
+            for (const char* c = argv[i] + 2; *c;) {
+                v.push_back(std::atoi(c));
+                while (*c && *c != ',') ++c;
+                if (*c == ',') ++c;
+            }
+            v.resize(5, 0);
+            runs.push_back(v);
+        }
         else {
-            std::printf("usage: kern_dsa_tests [check] [speed] [pspeed [T=n] [C=ctx] [Q=noise] [Z=1]] [prof]\n");
+            std::printf("usage: kern_dsa_tests [check] [speed] [pspeed [T=n] [C=ctx] [Q=noise] [Z=1] [X=ctx_cap] [P=rows "
+                        "per launch] [K=8|16] [R=T,C,X,P[,S] ...]] [prof]\n");
             return 1;
         }
     }
@@ -1195,10 +1361,26 @@ int main(int argc, char** argv) {
                              "queries as A): %lld of %d differ", diff, tiles * 128);
             for (void* p : {(void*)dxs, (void*)dys, (void*)dd, (void*)de}) CK(cudaFree(p));
         }
+        // The FP8 attend's decode (lever 48: by bits and one bf16 multiply where that is exact) against the cvt path.
+        {
+            uint32_t* dc = dalloc<uint32_t>(2);
+            CK(kv8_decode_check(dc, D.s));
+            CK(cudaStreamSynchronize(D.s));
+            const auto hc = down(dc, 2);
+            check(hc[0] == 0 && hc[1] == 64516u * 125u,
+                  "fp8 KV decode: every e4m3 pair at scales 2^-140..2^20 == the cvt path (%u of %u registers differ; "
+                  "%u cases on the fast path)", hc[0], 65536u * 161u * 8u, hc[1]);
+            CK(cudaFree(dc));
+        }
         checks(D);
     }
     if (do_speed) speed(D);
-    if (do_pspeed) pspeed(D, pspeed_t, pspeed_ctx, qnoise, qmode);
+    if (do_pspeed && runs.empty()) pspeed(D, pspeed_t, pspeed_ctx, qnoise, qmode, po);
+    for (const auto& v : runs) {
+        POpt o = po;
+        o.cap = v[2], o.piece = v[3], o.pscratch = v[4] != 0;
+        pspeed(D, v[0], v[1], qnoise, qmode, o);
+    }
     if (do_prof) prof(D);
     if (do_check) std::printf("%s: %d checks, %d failed\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
     return g_fail ? 1 : 0;

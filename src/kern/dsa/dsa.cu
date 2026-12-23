@@ -10,6 +10,8 @@
 #include <cmath>
 #include <cstdint>
 
+#include "src/kern/prod/q8g.cuh"
+
 namespace fp4::dsa {
 namespace {
 
@@ -63,6 +65,49 @@ __device__ __forceinline__ uint32_t e4m3x2_bf16x2(uint32_t c2, float s) {
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"((uint16_t)c2));
     const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
     return pack_bf16(f.x * s, f.y * s);
+}
+// 16 e4m3 codes (one 16-byte piece of a cached K or V, one scale) to 8 bf16x2 registers, the bits of e4m3x2_bf16x2
+// (lever 48: the attend's decode took 8 instructions per pair, about half the fp8 kernel's work). A code's 7 magnitude
+// bits placed at bf16 bits 10..4 (its sign at 15) read as a bf16 of the code's value x 2^-120: normal codes get the
+// exponent field e (2^(e-127) instead of 2^(e-7)), subnormal codes a bf16 subnormal of the same mantissa (m 2^-129
+// instead of m 2^-9). One bf16 multiply by 2^120 s then gives the value; for s = 2^-117 .. 2^7 every product is a bf16
+// normal with at most 4 significant bits, so neither path rounds and both give the same bits (signed zeros too). Other
+// scales and pieces holding a NaN code (0x7F / 0xFF: append never writes one but for a NaN input) take the old path.
+// Per pair: a byte permute with sign fill, a shift, a mask, a bf16x2 multiply.
+__device__ __forceinline__ bool e4m3x16_fast_ok(const uint4 w, float s) {
+    const uint32_t u = __float_as_uint(s);
+    const uint32_t nan = ((w.x & 0x7F7F7F7Fu) + 0x01010101u) | ((w.y & 0x7F7F7F7Fu) + 0x01010101u) |
+                         ((w.z & 0x7F7F7F7Fu) + 0x01010101u) | ((w.w & 0x7F7F7F7Fu) + 0x01010101u);
+    return (u & 0x807FFFFFu) == 0 && u - (10u << 23) <= (124u << 23) && !(nan & 0x80808080u);
+}
+__device__ __forceinline__ void e4m3x16_fast(const uint4 w, float s, uint32_t (&o)[8]) {
+    const uint32_t u = __float_as_uint(s), m16 = (u + (120u << 23)) >> 16, m = m16 | (m16 << 16);   // bf16x2 2^120 s
+    const uint32_t wd[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        // bytes [sign fill of c1, c1, sign fill of c0, c0] and the same of c3, c2 (prmt's sign-replicate selector bit;
+        // __byte_perm keeps only 3 bits of each selector nibble)
+        uint32_t b[2];
+        asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(b[0]) : "r"(wd[i]));
+        asm("prmt.b32 %0, %1, 0, 0xB3A2;" : "=r"(b[1]) : "r"(wd[i]));
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint32_t v = (b[h] << 4) & 0x87F087F0u;
+            asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(o[2 * i + h]) : "r"(v), "r"(m));
+        }
+    }
+}
+__device__ __forceinline__ void e4m3x16_slow(const uint4 w, float s, uint32_t (&o)[8]) {
+    const uint32_t wd[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        o[2 * i] = e4m3x2_bf16x2(wd[i] & 0xFFFFu, s);
+        o[2 * i + 1] = e4m3x2_bf16x2(wd[i] >> 16, s);
+    }
+}
+__device__ __forceinline__ void e4m3x16_bf16(const uint4 w, float s, uint32_t (&o)[8]) {
+    if (e4m3x16_fast_ok(w, s)) e4m3x16_fast(w, s, o);
+    else e4m3x16_slow(w, s, o);
 }
 
 // Order key of a score: larger score, larger key; -0 and +0 are one key.
@@ -195,7 +240,7 @@ __global__ void __launch_bounds__(256) append_kernel(const Layer L, const Row* r
         for (int e = 0; e < 4; ++e) w |= e4m3_code(y[e] / s) << (8 * e);
         *reinterpret_cast<uint32_t*>(L.ikc + slot * kIdxRow + 4 * lane) = w;
         if (lane == 0) L.iks[slot] = s;
-    } else if (warp < kIdxHeads && row.pos >= kTopK) {
+    } else if (warp < kIdxHeads && row.pos >= kTopK && L.iq) {
         // Indexer query head `warp` (spec 03 4.3, FP8 form of 4.4): bf16(wq_b xq) -> e4m3 with a power-of-two scale
         // per (token, head); the scale goes into the head weight, exact since ReLU commutes with a positive scale.
         float x[4];
@@ -1138,6 +1183,7 @@ struct PArgs {
     int32_t* sel;
     uint32_t* stats;
     int round;
+    int zero;   // lk zeroes each pass-1 row's histogram (a scratch that is not kept zero between launches: carve_prompt)
 };
 
 constexpr int kLkThreads = 512;
@@ -1155,6 +1201,9 @@ __global__ void __launch_bounds__(kLkThreads) lk_kernel(const PArgs a) {
     const int n = row.pos + 1;
     uint32_t L = 0, fl = row.pos < kTopK ? kYDone : kYDense;
     int32_t Lp = 0x7FFFFFFF;
+    // The row's candidate counter (and on carve_prompt's scratch its histogram) start at zero here, so that scratch
+    // need not be zero before a launch (memory other kernels use between launches).
+    if (tid == 0) a.ccount[r] = 0;
     if (takes_pass1(row.pos)) {
         // the block size pass 1 used for this row's tile: from the tile's shortest row that took pass 1
         if (tid < 32) {
@@ -1215,6 +1264,9 @@ __global__ void __launch_bounds__(kLkThreads) lk_kernel(const PArgs a) {
         const int lbk = (int)((hb << 12) | (4095u - res[0]));
         Lp = min(n - 1, ((lbk + 1) << lb) - 1);
         fl = kYHist;
+        if (a.zero)
+            for (int i = tid; i < kHistBins / 4; i += kLkThreads)
+                reinterpret_cast<uint4*>(a.hist + (size_t)r * kHistBins)[i] = make_uint4(0, 0, 0, 0);
     }
     if (tid == 0) {
         YState* y = a.ys + r;
@@ -1435,6 +1487,9 @@ struct AttArgs {
     int ld_out;
     uint16_t* out16;
     int ld_out16;
+    int8_t* q8;
+    int ld_q8;
+    float* xs8;
 };
 
 // Merge of a group state (mg, lg) into the running state (M, L): the factors for the old and the new O. The same
@@ -1449,7 +1504,7 @@ __device__ __forceinline__ void merge_state(float& M, float& L, float mg, float 
 
 __device__ __forceinline__ void store_out(const AttArgs& a, int r, int i, float v0, float v1) {
     if (a.out16) *reinterpret_cast<uint32_t*>(a.out16 + (size_t)r * a.ld_out16 + i) = pack_bf16(v0, v1);
-    else *reinterpret_cast<float2*>(a.out + (size_t)r * a.ld_out + i) = make_float2(v0, v1);
+    else if (a.out) *reinterpret_cast<float2*>(a.out + (size_t)r * a.ld_out + i) = make_float2(v0, v1);
 }
 
 // Softmax attention of the 16 heads over a row's key list (its selection, or 0..pos). The list is cut into groups of
@@ -1508,34 +1563,64 @@ __global__ void __launch_bounds__(kAttThreads, SPLIT ? 1 : 2) attend_kernel(cons
         uint4 c[8];
         float s[8];
     };
-    auto load8 = [&](int c, St8& x) {
+    // Thread tid loads 16-byte piece tid & 15 of keys tid / 16 + 8 e (e = 0..3) of the chunk, K into c[e], V into
+    // c[e + 4] (parts: 1 = K, 2 = V, 3 = both); both halves from one slot address, in the per-row form with one 16-byte
+    // load of the slot's 4 scales per key (lever 48; the split form keeps a load per scale: see store8).
+    auto load8 = [&](int c, St8& x, int parts) {
+        const int cp = tid & 15;
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const int p = tid + kAttThreads * e, kvs = p >> 9, key = (p >> 4) & 31, cp = p & 15;
-            const int idx = c * kChunk + key;
-            x.c[e] = make_uint4(0, 0, 0, 0), x.s[e] = 0.0f;
+        for (int e = 0; e < 4; ++e) {
+            const int idx = c * kChunk + (tid >> 4) + 8 * e;
+            if (parts & 1) x.c[e] = make_uint4(0, 0, 0, 0), x.s[e] = 0.0f;
+            if (parts & 2) x.c[e + 4] = make_uint4(0, 0, 0, 0), x.s[e + 4] = 0.0f;
             if (idx < len) {
                 const uint8_t* rp = a.kv + slot_of(idx) * kKvRow8;
-                x.c[e] = __ldg(reinterpret_cast<const uint4*>(rp + kDim * kvs + 16 * cp));
-                x.s[e] = __ldg(reinterpret_cast<const float*>(rp + 2 * kDim) + 2 * kvs + (cp >> 3));
+                if (parts & 1) x.c[e] = __ldg(reinterpret_cast<const uint4*>(rp + 16 * cp));
+                if (parts & 2) x.c[e + 4] = __ldg(reinterpret_cast<const uint4*>(rp + kDim + 16 * cp));
+                const float* sp = reinterpret_cast<const float*>(rp + 2 * kDim);   // K lo, K hi, V lo, V hi
+                if (parts == 3 && !SPLIT) {
+                    const float4 sc = __ldg(reinterpret_cast<const float4*>(sp));
+                    x.s[e] = cp >> 3 ? sc.y : sc.x;
+                    x.s[e + 4] = cp >> 3 ? sc.w : sc.z;
+                } else {
+                    if (parts & 1) x.s[e] = __ldg(sp + (cp >> 3));
+                    if (parts & 2) x.s[e + 4] = __ldg(sp + 2 + (cp >> 3));
+                }
             }
         }
     };
+    // Per-row form: one test for all of the thread's pieces, so the fast decode runs as one straight block (a test per
+    // piece left the old path's code between the pieces: instruction fetch stalls). The split form (decode steps, few
+    // rows) stores right after its loads: there a test over all pieces waits for every load before the first decode,
+    // and the fast decode alone measured +5 % (ncu, 1 and 8 rows at 128K), so it keeps the cvt decode per piece, which
+    // starts on each piece as it arrives.
     auto store8 = [&](int st, const St8& x, int parts) {   // x.c[0..3]: K pieces, x.c[4..7]: V pieces
+        bool fast = !SPLIT;
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            if (!(parts & (e < 4 ? 1 : 2))) continue;
-            const int p = tid + kAttThreads * e, kvs = p >> 9, key = (p >> 4) & 31, cp = p & 15;
-            const uint32_t w[4] = {x.c[e].x, x.c[e].y, x.c[e].z, x.c[e].w};
-            uint32_t o[8];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                o[2 * i] = e4m3x2_bf16x2(w[i] & 0xFFFFu, x.s[e]);
-                o[2 * i + 1] = e4m3x2_bf16x2(w[i] >> 16, x.s[e]);
-            }
-            uint4* dst = kvs ? &S.V[st][key][0] : &S.K[st][key][0];
+        for (int e = 0; e < 8; ++e)
+            if (parts & (e < 4 ? 1 : 2)) fast = fast && e4m3x16_fast_ok(x.c[e], x.s[e]);
+        auto put = [&](int e, const uint32_t (&o)[8]) {
+            const int key = (tid >> 4) + 8 * (e & 3), cp = tid & 15;
+            uint4* dst = e >> 2 ? &S.V[st][key][0] : &S.K[st][key][0];
             dst[(2 * cp) ^ (key & 7)] = make_uint4(o[0], o[1], o[2], o[3]);
             dst[(2 * cp + 1) ^ (key & 7)] = make_uint4(o[4], o[5], o[6], o[7]);
+        };
+        if (fast) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                if (!(parts & (e < 4 ? 1 : 2))) continue;
+                uint32_t o[8];
+                e4m3x16_fast(x.c[e], x.s[e], o);
+                put(e, o);
+            }
+        } else {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                if (!(parts & (e < 4 ? 1 : 2))) continue;
+                uint32_t o[8];
+                e4m3x16_slow(x.c[e], x.s[e], o);
+                put(e, o);
+            }
         }
     };
 
@@ -1553,11 +1638,15 @@ __global__ void __launch_bounds__(kAttThreads, SPLIT ? 1 : 2) attend_kernel(cons
         }
     }
 
+    // KV8: the codes in flight. Split form: chunk c + 2's, loaded at the top of chunk c, stored at its end. Per-row
+    // form (lever 48): chunk c + 1's K and V, each half reloaded with chunk c + 2's as soon as it is stored, so a load
+    // has a whole chunk's work to arrive (loaded at the top, K had only S = Q K^T before its store).
+    St8 x;
     if constexpr (KV8) {
-        St8 x;
-        load8(c0, x);
+        load8(c0, x, 3);
         store8(0, x, 3);
-        if (NST == 2 && c0 + 1 < c1) load8(c0 + 1, x), store8(NST - 1, x, 3);
+        if (NST == 2 && c0 + 1 < c1) load8(c0 + 1, x, 3), store8(NST - 1, x, 3);
+        if (NST == 1 && c0 + 1 < c1) load8(c0 + 1, x, 3);
     } else if constexpr (NST == 2) {
         issue16(c0, 0, 3);
         if (c0 + 1 < c1) issue16(c0 + 1, 1, 3);
@@ -1576,9 +1665,8 @@ __global__ void __launch_bounds__(kAttThreads, SPLIT ? 1 : 2) attend_kernel(cons
 
     for (int c = c0; c < c1; ++c) {
         const int st = NST == 2 ? (c - c0) & 1 : 0;
-        St8 x;
         if constexpr (KV8) {
-            if (c + NST < c1) load8(c + NST, x);
+            if (NST == 2 && c + NST < c1) load8(c + NST, x, 3);
         } else if constexpr (NST == 2) {
             if (c + 1 < c1) cp_async_wait<1>();
             else cp_async_wait<0>();
@@ -1610,8 +1698,12 @@ __global__ void __launch_bounds__(kAttThreads, SPLIT ? 1 : 2) attend_kernel(cons
         }
         __syncthreads();
         if (NST == 1 && c + 1 < c1) {   // every warp is past its K reads
-            if constexpr (KV8) store8(0, x, 1);
-            else issue16(c + 1, 0, 1);
+            if constexpr (KV8) {
+                store8(0, x, 1);
+                if (c + 2 < c1) load8(c + 2, x, 1);
+            } else {
+                issue16(c + 1, 0, 1);
+            }
         }
         {
             // Online softmax, 8 threads per head (4 keys each), max and sum by fixed xor trees.
@@ -1689,16 +1781,58 @@ __global__ void __launch_bounds__(kAttThreads, SPLIT ? 1 : 2) attend_kernel(cons
         }
         __syncthreads();
         if (c + NST < c1) {   // NST 1: every warp is past its V reads
-            if constexpr (KV8) store8(st, x, NST == 2 ? 3 : 2);
-            else issue16(c + NST, st, NST == 2 ? 3 : 2);
+            if constexpr (KV8) {
+                store8(st, x, NST == 2 ? 3 : 2);
+                if (NST == 1 && c + 2 < c1) load8(c + 2, x, 2);
+            } else {
+                issue16(c + NST, st, NST == 2 ? 3 : 2);
+            }
         }
     }
     if constexpr (!SPLIT) {
+        if (a.q8) {
+            // The W8A8 group codes of bf16(o) too (q8g.cuh): head h's dims 64 warp + 32 i .. + 31 (j / 4 = i) are a group,
+            // held by lanes 4 g .. 4 g + 3 (8 values each), so its amax is two butterfly steps of fmaxf.
+            int8_t* const qr = a.q8 + (size_t)r * a.ld_q8;
+            float* const sr = a.xs8 + (size_t)r * (kQ / 32);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int d = 64 * warp + 8 * j + 2 * t;
-            store_out(a, r, g * kDim + d, ot[j][0] / La, ot[j][1] / La);
-            store_out(a, r, (g + 8) * kDim + d, ot[j][2] / Lb, ot[j][3] / Lb);
+            for (int hh = 0; hh < 2; ++hh) {
+                const int h = g + 8 * hh;
+                const float Lh = hh ? Lb : La;
+                uint32_t w[8];
+                float am[2] = {0.0f, 0.0f};
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    w[j] = pack_bf16(ot[j][2 * hh] / Lh, ot[j][2 * hh + 1] / Lh);
+                    am[j >> 2] = fmaxf(am[j >> 2], fmaxf(fabsf(bf16_val((uint16_t)(w[j] & 0xffffu))), fabsf(bf16_val((uint16_t)(w[j] >> 16)))));
+                }
+                float p[2];
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    am[i] = fmaxf(am[i], __shfl_xor_sync(kFull, am[i], 1));
+                    am[i] = fmaxf(am[i], __shfl_xor_sync(kFull, am[i], 2));
+                    p[i] = kern::q8g::scale(am[i]);
+                }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int c = h * kDim + 64 * warp + 8 * j + 2 * t;   // even: the pair's codes are adjacent bytes
+                    if (a.out16) *reinterpret_cast<uint32_t*>(a.out16 + (size_t)r * a.ld_out16 + c) = w[j];
+                    const float pj = p[j >> 2];
+                    *reinterpret_cast<uint16_t*>(qr + kern::q8g::byte(c)) =
+                        (uint16_t)(kern::q8g::code(bf16_val((uint16_t)(w[j] & 0xffffu)), pj) | kern::q8g::code(bf16_val((uint16_t)(w[j] >> 16)), pj) << 8);
+                }
+                if (t == 0) {
+                    const int c0 = h * kDim + 64 * warp;
+                    sr[c0 >> 5] = p[0], sr[(c0 >> 5) + 1] = p[1];
+                }
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int d = 64 * warp + 8 * j + 2 * t;
+                store_out(a, r, g * kDim + d, ot[j][0] / La, ot[j][1] / La);
+                store_out(a, r, (g + 8) * kDim + d, ot[j][2] / Lb, ot[j][3] / Lb);
+            }
         }
     }
 }
@@ -1732,8 +1866,21 @@ __global__ void __launch_bounds__(kDim) merge_kernel(const AttArgs a) {
         }
     const float v = O / L;
     const size_t i = (size_t)h * kDim + d;
-    if (a.out16) a.out16[(size_t)r * a.ld_out16 + i] = bf16_bits(v);
-    else a.out[(size_t)r * a.ld_out + i] = v;
+    if (a.q8) {   // the W8A8 group codes of bf16(o) too (q8g.cuh): a group of 32 dims is one warp
+        const uint16_t b = bf16_bits(v);
+        if (a.out16) a.out16[(size_t)r * a.ld_out16 + i] = b;
+        const float f = bf16_val(b);
+        float am = fabsf(f);
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) am = fmaxf(am, __shfl_xor_sync(kFull, am, m));
+        const float p = kern::q8g::scale(am);
+        a.q8[(size_t)r * a.ld_q8 + kern::q8g::byte((int)i)] = (int8_t)kern::q8g::code(f, p);
+        if ((d & 31) == 0) a.xs8[(size_t)r * (kQ / 32) + (i >> 5)] = p;
+    } else if (a.out16) {
+        a.out16[(size_t)r * a.ld_out16 + i] = bf16_bits(v);
+    } else if (a.out) {
+        a.out[(size_t)r * a.ld_out + i] = v;
+    }
 }
 
 // ---------------------------------------------------------------- index_norm
@@ -1843,7 +1990,7 @@ void mark(const Layer& L, int& i, cudaStream_t s) {
     } while (0)
 
 AttArgs att_args(const Layer& L, const Row* rows) {
-    return AttArgs{rows, L.q, L.ld_q, L.in, L.kv, L.sc.sel, L.sc.part, L.out, L.ld_out, L.out16, L.ld_out16};
+    return AttArgs{rows, L.q, L.ld_q, L.in, L.kv, L.sc.sel, L.sc.part, L.out, L.ld_out, L.out16, L.ld_out16, L.q8, L.ld_q8, L.xs8};
 }
 
 cudaError_t attend(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, bool split, cudaStream_t s, bool pdl,
@@ -1876,7 +2023,7 @@ SelArgs sel_args(const Layer& L, const Row* rows, int tiles) {
 }
 PArgs p_args(const Layer& L, const Row* rows, int rows_cap, int round) {
     return PArgs{rows,        rows_cap,  L.sc.bmax, L.sc.ld_bmax, reinterpret_cast<YState*>(L.sc.ystate), L.sc.cand,
-                 L.sc.ccount, L.sc.hist, L.sc.sel,  L.sc.stats,   round};
+                 L.sc.ccount, L.sc.hist, L.sc.sel,  L.sc.stats,   round,         L.sc.zeroed ? 0 : 1};
 }
 
 size_t align256(size_t x) { return (x + 255) & ~(size_t)255; }
@@ -1933,6 +2080,46 @@ Scratch carve(void* base, int rows_cap, int ctx_cap) {
     s.part = reinterpret_cast<float*>(take());
     s.ystate = reinterpret_cast<uint32_t*>(take());
     s.stats = reinterpret_cast<uint32_t*>(take());
+    return s;
+}
+
+namespace {
+// carve_prompt's pieces: iq, iw, block maxima | candidates (one row stride for both), hist, ccount, sel, ystate.
+int ld_union_of(int ctx_cap) { return std::max(ld_bmax_of(ctx_cap), 2 * kCandCap); }
+Pieces prompt_pieces(int rows_cap, int ctx_cap) {
+    const size_t R = (size_t)rows_cap;
+    return Pieces{{R * kIq, R * kIdxHeads * 4, R * (size_t)ld_union_of(ctx_cap) * 4, R * kHistBins * 4, R * 4,
+                   R * kTopK * 4, R * sizeof(YState), 0, 0, 0, 0}};
+}
+}   // namespace
+
+size_t prompt_scratch_bytes(int rows_cap, int ctx_cap) {
+    const Pieces P = prompt_pieces(rows_cap, ctx_cap);
+    size_t n = 0;
+    for (size_t b : P.b) n += align256(b);
+    return n;
+}
+
+Scratch carve_prompt(void* base, int rows_cap, int ctx_cap) {
+    const Pieces P = prompt_pieces(rows_cap, ctx_cap);
+    uint8_t* p = static_cast<uint8_t*>(base);
+    int i = 0;
+    auto take = [&] {
+        uint8_t* q = p;
+        p += align256(P.b[i++]);
+        return q;
+    };
+    Scratch s;
+    s.iq = take();
+    s.iw = reinterpret_cast<float*>(take());
+    s.bmax = reinterpret_cast<uint32_t*>(take());
+    s.ld_bmax = ld_union_of(ctx_cap);
+    s.cand = s.bmax;   // its rows at 2 kCandCap words: within the piece (ld_bmax >= that), dead by then for every row
+    s.hist = reinterpret_cast<uint32_t*>(take());
+    s.ccount = reinterpret_cast<uint32_t*>(take());
+    s.sel = reinterpret_cast<int32_t*>(take());
+    s.ystate = reinterpret_cast<uint32_t*>(take());
+    s.zeroed = false;
     return s;
 }
 
@@ -2003,13 +2190,40 @@ cudaError_t prompt(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, c
         mark(L, mk, s);
     }
     // Few rows: one CTA per group keeps the SMs busy (needs the split scratch); same bits either way.
-    return attend(L, rows, rows_cap, ctx_cap, rows_cap < 24, s, pdl, mk);
+    return attend(L, rows, rows_cap, ctx_cap, rows_cap < 24 && L.sc.part, s, pdl, mk);
 }
 
 cudaError_t index_norm(const uint16_t* x, int ld_x, const uint16_t* w, const uint16_t* b, uint16_t* out, int ld_out,
                        int rows, cudaStream_t s, bool pdl) {
     if (rows <= 0) return cudaSuccess;
     return launch(index_norm_kernel, dim3(rows), 256, 0, s, pdl, x, ld_x, w, b, out, ld_out);
+}
+
+namespace {
+// Thread = one pair of codes (all 65,536) for every scale 2^k, k = -140 .. 20: the attend's decode of a piece of that
+// pair four times against e4m3x2_bf16x2. counts[0]: registers that differ; counts[1]: pairs x scales on the fast path.
+__global__ void kv8_decode_check_kernel(uint32_t* counts) {
+    const uint32_t c2 = blockIdx.x * blockDim.x + threadIdx.x, wv = c2 | (c2 << 16);
+    const uint4 w = make_uint4(wv, wv, wv, wv);
+    uint32_t bad = 0, fast = 0;
+    for (int k = -140; k <= 20; ++k) {
+        const float s = ldexpf(1.0f, k);
+        uint32_t o[8];
+        e4m3x16_bf16(w, s, o);
+        const uint32_t ref = e4m3x2_bf16x2(c2, s);
+        for (int i = 0; i < 8; ++i) bad += o[i] != ref;
+        const uint32_t u = __float_as_uint(s);
+        fast += u - (10u << 23) <= (124u << 23) && ((c2 & 0x7Fu) != 0x7Fu) && ((c2 & 0x7F00u) != 0x7F00u);
+    }
+    atomicAdd(&counts[0], bad);
+    atomicAdd(&counts[1], fast);
+}
+}  // namespace
+
+cudaError_t kv8_decode_check(uint32_t* counts, cudaStream_t s) {
+    if (const cudaError_t e = cudaMemsetAsync(counts, 0, 8, s); e != cudaSuccess) return e;
+    kv8_decode_check_kernel<<<256, 256, 0, s>>>(counts);
+    return cudaGetLastError();
 }
 
 }   // namespace fp4::dsa

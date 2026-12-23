@@ -57,7 +57,8 @@ Settings
   means the server's default): kvGib (conversation cache, GiB), modelDir (the checkpoint's folder when it is not
   in the install folder; -ModelDir above sets it), w4 (false: without the dense W4 side file; -NoW4 / -W4
   above set it), w4File, promptK8 ("on"/"off"), alias, images
-  (false turns images off), imageMaxPixels, imageCacheMib, imageFetch (false: picture links are not downloaded),
+  (false turns images off), imageMaxPixels, imageCacheMib, imageFetch (false: picture links are not downloaded;
+  else from public addresses only; through a proxy, https links rest on the proxy refusing private addresses),
   thinkingLoop, answerRoom, lateSystemAsUser, allowedHosts and trustedOrigins (lists) and buildInfo. They apply at
   the next start. snapshots (resume points of the conversation cache, 74.4 MiB of RAM each; absent: automatic) and
   tablesGpu (true: experimental, for 64 GB machines: the model's tables in the GPU memory share; set the share to

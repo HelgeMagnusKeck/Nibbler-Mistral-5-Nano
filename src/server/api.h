@@ -2,6 +2,8 @@
 // generating routes of the four families). Not part of the component's interface.
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <set>
 #include <string>
@@ -21,11 +23,11 @@
 
 namespace fp4::server {
 
-// What the server knows of a running request beyond the engine's snapshot, for its /slots row.
 // Mistral's recommended sampling for Mistral 5 Nano: what a request gets for every field it does not set, and what
 // /props shows. top_k 0 is off (every token).
 inline constexpr Sampling kDefaultSampling{.temperature = 1.0f, .top_p = 1.0f, .min_p = 0.005f, .top_k = 0};
 
+// What the server knows of a running request beyond the engine's snapshot, for its /slots row.
 struct ActiveRequest {
     double started = 0;       // when the server began to work on it (after its checks), seconds since 1970
     std::string path, model;
@@ -52,6 +54,15 @@ struct ApiServer::Impl {
     std::mutex active_mu;
     std::unordered_map<SlotId, ActiveRequest> active;
 
+    // /v1/status's counts, kept by the connection threads on the server's side of the answer. preparing: requests
+    // checked, encoded, fetched or run through the image encoder before the engine has them (generate.cpp
+    // PrepareCount). taken: requests the engine took (Generation::count_taken, once the first pass is submitted);
+    // ended: those that ended (Generation::finish, before the answer's end goes out, or the destructor after an
+    // exception). The engine's snapshot is published after a round, so it can still show a request whose answer a
+    // client already has, or not show one just taken; these cannot. taken and ended only grow, ended <= taken; a
+    // request moves from preparing to taken before it leaves preparing.
+    std::atomic<int64_t> preparing{0}, taken{0}, ended{0};
+
     void routes();
     void dispatch(net::Request& req, net::Response& res);
     bool authorized(const net::Request& req) const;
@@ -73,6 +84,7 @@ struct ApiServer::Impl {
     void slots(net::Response& res);
     void models(net::Response& res, std::string_view id);
     void metrics_route(net::Response& res);
+    void status_route(net::Response& res);
     void monitor_route(net::Request& req, net::Response& res);
     void agents_route(net::Request& req, net::Response& res, std::string_view path);
     void routes_route(net::Request& req, net::Response& res);

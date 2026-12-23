@@ -41,6 +41,12 @@ MoeGroup moe_group(void* base, int max_pairs);
 
 // ids [npairs] (device, 0..511) -> the groups: one CTA counts, scans and scatters.
 cudaError_t moe_group_build(const int32_t* ids, int npairs, const MoeGroup& g, cudaStream_t s);
+// Decode steps (lever 1): route() and moe_group_build() of n rows in one launch, the same ids, weights and groups (the
+// pairs inside an expert's range in an order of the atomics, as moe_group_build's). A CTA per row; the last one to
+// finish groups. ticket: one device int, zero before the first launch; every launch leaves it zero (n = 1 needs none).
+// x (optional, f32 [n][768]): also x16[r][c] = f16(bf16(x[r][c])), gather_f16(x, 768, 768, nullptr, n, x16)'s value.
+cudaError_t route_group(const float* z, int n, const float* bias, int32_t* ids, float* wts, const MoeGroup& g, int* ticket, cudaStream_t s,
+                        const float* x = nullptr, uint16_t* x16 = nullptr);
 
 // a16[slot][4096] = f16(sqrelu(W1[e] x[pair / 10])) for every slot; x f16 rows [npairs / 10][768].
 cudaError_t experts_w1_grouped(const ExpertSet& e, const MoeGroup& g, const uint16_t* x, uint16_t* a16, cudaStream_t s);
@@ -72,9 +78,11 @@ cudaError_t experts_grouped_fused_a4(const ExpertSet& e, const MoeGroup& g, cons
 // experts_grouped_fused_a4 stages before it requantizes them; for moe_sparse.h's experts_w2_units16.
 cudaError_t experts_w1_grouped_a4(const ExpertSet& e, const MoeGroup& g, const uint8_t* xq, const float* xu, uint16_t* a16, cudaStream_t s);
 // The same w1 with experts_grouped_fused_a4's requantization: h as A4 rows hq [slot][kA4H] (unit kA4UnitH), the bits
-// of the fused kernel's hq; for moe_sparse.h's experts_w2_units_a4. wide: on 256 x 64 tiles (MoeGroup::qt2), the same bits,
-// faster; false: on Qwen's 128 x 32 (qt), for A B runs.
+// of the fused kernel's hq; for moe_sparse.h's experts_w2_units_a4. Forms, all with the same bits: kW1Defer on 256 x 64
+// tiles (MoeGroup::qt2) with a job's requantization run inside the CTA's next job (lever 23); kW1Wide the same tiles
+// with it at the job's end; kW1Narrow on Qwen's 128 x 32 (qt). The others for A B runs.
+inline constexpr int kW1Narrow = 0, kW1Wide = 1, kW1Defer = 2;
 cudaError_t experts_w1_grouped_a4q(const ExpertSet& e, const MoeGroup& g, const uint8_t* xq, const float* xu, uint8_t* hq, cudaStream_t s,
-                                   bool wide = true);
+                                   int form = kW1Defer);
 
 }  // namespace fp4::nano::k

@@ -7,7 +7,20 @@
 // Run: pwsh -File tools\gpu.ps1 -TimeoutSec 240 build\rows\bin\nano_rows.exe [--models dir] [--trunk4-file f]
 //      [--shapes 1x1,1x2,1x4,1x8,1x16,1x32,8x1,8x2,8x4] [--reps 7] [--parts 1] [--moe-sparse 0] [--sparsity 0] [--ablate 1,2,..]
 //      [--trunk4 gdp,dsa,dense,shared,mtp] [--mtp-hot 32768] [--bytes 0] [--rounds 0] [--prompts file] [--mk-ab 0]
-//      [--place-ab P,S[,R[,F]][/P,S[,R[,F]]..]] [--dump-w2 <prefix>] [--ctalog <prefix>] [--l2probe 0]
+//      [--place-ab P,S[,R[,F]][/P,S[,R[,F]]..]] [--fuse-ab A,B[/A,B..]] [--side-ab 0] [--ablate-ab N] [--lazy-ab 0 [--lazy-keep 0,1]] [--dump-w2 <prefix>] [--ctalog <prefix>] [--l2probe 0]
+//      [--mtp 1] [--mtp-prob 0] [--prompts-esc 0] [--record file] [--rec-tokens 512] [--temp 0] [--seed 1000] [--costs 0]
+//      [--cost-slots 1] [--hot-extra 1024] [--hot-fresh 0]
+//      [--expert-s2 1 (with --moe-sparse 1: the experts' 2-bit scales, lever 61)]
+//      (--shapes none: no step shapes)
+// --fuse-ab: steps alternating between Forward::fuse = A and B (the fused small kernels, forward.h), timed on the GPU
+// (Forward::timer around the cached graph, a 256 MB memset queued before each step so that the host's preparation is not
+// in the time), A B B A A B B A ..; medians of each and of the pairs' differences.
+// --side-ab 1: steps alternating between Forward::routed_side as started and the other way (lever 57: the routed branch
+// beside the mixer or after it), each with its own graphs, timed on the GPU like --fuse-ab. --ablate-ab N: steps
+// alternating between Forward::ablate 0 and N (timing only: the values are wrong with N), the same way.
+// --lazy-ab 1 with --lazy-keep K[,K..] (default 0,1; 0: the whole window): Forward::gdp_lazy off against on (lever 28,
+// the GDP lazy commit), each step accepting K rows, in blocks of 4 steps per form (A B B A over the blocks, the first
+// step of a block untimed), GPU time as --fuse-ab and wall time of step + accepts.
 // --place-ab: steps alternating between the L2 prefetch / sparse w2 spread / prefetch row cap / sparse w2 kernel form as
 // started and P bytes / S / R rows / form F (kern/prod place.cuh, moe_sparse.h; R or F left out or -1: as started). --ctalog: one step per shape with the CTA log on (a build with FP4_CTALOG for CUDA), records to
 // <prefix>_<shape>.bin for tools/nano_ctalog.py (README "CTA placement under PDL").
@@ -16,7 +29,21 @@
 // prompt, timing the draft and the verify step apart and counting the drafts taken, with a digest of each prompt's
 // first N + 1 tokens (as many as any drafts give; greedy: the same whatever the drafts). --prompts FILE: the rounds'
 // prompts from FILE (UTF-8, one user message per line, lines starting with # left out) instead of the 8 code prompts.
-// NIBBLER_NANO_HOT_ORDER (forward.cpp) swaps the hot id ranking.
+// NIBBLER_NANO_HOT_ORDER (forward.cpp) swaps the hot id ranking. --hot-extra R: the hot set's ring of R rows for the ids
+// the slot meets (ForwardOptions::mtp_hot_extra; 0 off): --rounds and --record note each prompt's ids (Forward::hot_note)
+// as the engine does, and the drafts' misses go in by themselves; --hot-fresh 1: the ring back to the ranking before
+// each prompt (else it carries the earlier prompts' ids, as a running server does).
+// --mtp N: the MTP option's depth (default 1; 3 for the draft depth work of lever 56). --mtp-prob 1: the draft passes
+// also give each draft's probability (forward.h mtp_prob). --prompts-esc 1: \n, \t and \\ in the prompts file stand for
+// a line break, a tab and a backslash (whole files in one line).
+// --record FILE (lever 56's offline replay, tools/nano/mtp_replay.py): per prompt of the rounds' set, slot 0 reads it and
+// writes --rec-tokens tokens (greedy, or with --temp T > 0 the server's default sampling: T, min_p 0.005, top_p 1, no
+// top-k, seed --seed + prompt index, position-keyed as the engine draws), and at every position records the head's
+// chain of --mtp drafts with their probabilities before one plain step feeds the token. Every draft depth policy can
+// then be replayed exactly: a round that starts at a position keeps 1 + the leading drafts that equal the tokens.
+// --costs R: what the parts of a round cost (lever 56's replay): for --cost-slots S slots (default 1), every draft depth
+// d 0 .. --mtp and every keep 1 .. d + 1, R rounds of draft (pending rows = the keep before), verify window of d + 1
+// rows + argmax, accept; medians in ms, a line each ("cost ...").
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -35,6 +62,7 @@
 #include "src/nano/dims.h"
 #include "src/nano/forward.h"
 #include "src/nano/moe_sparse.h"
+#include "src/nano/sample.h"
 #include "src/nano/weights.h"
 #include "src/text/tokenizer.h"
 
@@ -124,6 +152,7 @@ int run(int argc, char** argv) {
     std::vector<int> ablates;  // also wall times with Forward::ablate set to each (forward.h: the bits), A B B A against 0
     bool sparsity = false;     // the experts' hidden rows: how many values are zero (ReLU), per value and per block
     bool moe_sparse = false;   // the option moe_sparse (weights and forward pass)
+    bool expert_s2 = false;    // --expert-s2 1 (with --moe-sparse 1): the experts' 2-bit scales (weights.h, lever 61)
     std::string t4groups = "gdp,dsa,dense,shared,mtp";   // start-nano.ps1 -Best's
     int mtp_hot = 32768, rounds = 0;
     bool bytes = false;
@@ -132,14 +161,25 @@ int run(int argc, char** argv) {
     // --place-ab P,S[,R][/P,S[,R]..]: per pair, steps alternating between kern::place as started and L2 prefetch P bytes
     // per warp in products of at most R rows (-1: as started), sparse w2 spread over S x 48 CTAs (place.cuh)
     std::vector<std::array<int, 4>> placeabs;
+    std::vector<std::array<int, 2>> fuseabs;   // --fuse-ab A,B[/A,B..]
     bool l2probe = false;   // --l2probe 1: does the driver allow persisting L2 lines (cudaLimitPersistingL2CacheSize)?
+    bool sideab = false;    // --side-ab 1: routed_side as started against the other way, steps alternating
+    int ablateab = 0;       // --ablate-ab N: ablate 0 against N, steps alternating
+    bool lazyab = false;                // --lazy-ab 1: gdp_lazy off against on, per kept count of --lazy-keep
+    std::vector<int> lazykeeps{0, 1};
     std::string w2file;    // --dump-w2 <prefix>: one step's routed experts per shape for nano_w2_sparse --replay
     std::string ctafile;   // --ctalog <prefix>: one step per shape with the CTA log on, records to <prefix>_<shape>.bin
+    int mtp = 1, costs = 0, cost_slots = 1, rec_tokens = 512;
+    int hot_extra = nano::ForwardOptions{}.mtp_hot_extra;
+    bool mtp_prob = false, prompts_esc = false, hot_fresh = false;
+    std::string record;
+    double temp = 0;
+    unsigned long long seed = 1000;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string a = argv[i], v = argv[i + 1];
         if (a == "--models") models = v;
         else if (a == "--trunk4-file") t4file = v;
-        else if (a == "--shapes") shapes_s = v;
+        else if (a == "--shapes") shapes_s = v == "none" ? std::string() : v;
         else if (a == "--reps") reps = std::atoi(v.c_str());
         else if (a == "--parts") parts = std::atoi(v.c_str()) != 0;
         else if (a == "--ablate") {
@@ -152,6 +192,7 @@ int run(int argc, char** argv) {
         }
         else if (a == "--sparsity") sparsity = std::atoi(v.c_str()) != 0;
         else if (a == "--moe-sparse") moe_sparse = std::atoi(v.c_str()) != 0;
+        else if (a == "--expert-s2") expert_s2 = std::atoi(v.c_str()) != 0;
         else if (a == "--trunk4") t4groups = v;
         else if (a == "--mtp-hot") mtp_hot = std::atoi(v.c_str());
         else if (a == "--bytes") bytes = std::atoi(v.c_str()) != 0;
@@ -161,6 +202,36 @@ int run(int argc, char** argv) {
         else if (a == "--ctalog") ctafile = v;
         else if (a == "--dump-w2") w2file = v;
         else if (a == "--l2probe") l2probe = std::atoi(v.c_str()) != 0;
+        else if (a == "--fuse-ab")
+            for (size_t p = 0; p < v.size();) {
+                std::array<int, 2> t{0, 0};
+                std::sscanf(v.c_str() + p, "%d,%d", &t[0], &t[1]);
+                fuseabs.push_back(t);
+                const size_t q = v.find('/', p);
+                p = q == std::string::npos ? v.size() : q + 1;
+            }
+        else if (a == "--mtp") mtp = std::atoi(v.c_str());
+        else if (a == "--mtp-prob") mtp_prob = std::atoi(v.c_str()) != 0;
+        else if (a == "--prompts-esc") prompts_esc = std::atoi(v.c_str()) != 0;
+        else if (a == "--record") record = v;
+        else if (a == "--rec-tokens") rec_tokens = std::atoi(v.c_str());
+        else if (a == "--temp") temp = std::atof(v.c_str());
+        else if (a == "--seed") seed = std::strtoull(v.c_str(), nullptr, 10);
+        else if (a == "--costs") costs = std::atoi(v.c_str());
+        else if (a == "--cost-slots") cost_slots = std::atoi(v.c_str());
+        else if (a == "--hot-extra") hot_extra = std::atoi(v.c_str());
+        else if (a == "--hot-fresh") hot_fresh = std::atoi(v.c_str()) != 0;
+        else if (a == "--side-ab") sideab = std::atoi(v.c_str()) != 0;
+        else if (a == "--ablate-ab") ablateab = std::atoi(v.c_str());
+        else if (a == "--lazy-ab") lazyab = std::atoi(v.c_str()) != 0;
+        else if (a == "--lazy-keep") {
+            lazykeeps.clear();
+            for (size_t p = 0; p < v.size();) {
+                lazykeeps.push_back(std::atoi(v.c_str() + p));
+                const size_t q = v.find(',', p);
+                p = q == std::string::npos ? v.size() : q + 1;
+            }
+        }
         else if (a == "--place-ab")
             for (size_t p = 0; p < v.size();) {
                 std::array<int, 4> t{0, 0, -1, -1};
@@ -183,7 +254,11 @@ int run(int argc, char** argv) {
     }
     int S = 1, W = 1;
     for (auto [s, w] : shapes) S = std::max(S, s), W = std::max(W, w);
-    if (S > 8 || W > 33 || reps < 1) return std::printf("FAIL slots 1..8, windows 1..33\n"), 1;
+    // windows past 33 rows (lever 15's wide copy windows): one slot's window up to 128 rows, the step's rows still at
+    // most 8 x 33 (ForwardOptions::step_rows), so the buffers stay as with copy 32
+    if (S > 8 || W > 128 || S * W > 8 * 33 || reps < 1) return std::printf("FAIL slots 1..8, windows 1..128, slots x window <= 264\n"), 1;
+    if (mtp < 1 || mtp > 3 || cost_slots < 1 || cost_slots > 8 || rec_tokens < 1) return std::printf("FAIL --mtp 1..3, --cost-slots 1..8\n"), 1;
+    if (!record.empty()) mtp_prob = true;
 
     text::Tokenizer tok;
     std::string terr;
@@ -209,6 +284,18 @@ int run(int argc, char** argv) {
             p = q + 1;
             while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
             if (line.empty() || line[0] == '#') continue;
+            if (prompts_esc) {
+                std::string u;
+                for (size_t c = 0; c < line.size(); ++c) {
+                    if (line[c] != '\\' || c + 1 == line.size()) {
+                        u += line[c];
+                        continue;
+                    }
+                    const char e = line[++c];
+                    u += e == 'n' ? '\n' : e == 't' ? '\t' : e;
+                }
+                line = std::move(u);
+            }
             rprompts.emplace_back();
             tok.encode_with_special(std::string("<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"none\"}[/MODEL_SETTINGS][INST]") + line + "[/INST]",
                                     rprompts.back());
@@ -226,6 +313,7 @@ int run(int argc, char** argv) {
     po.trunk4_file = t4file;
     po.h16_rows = 512;
     po.moe_sparse = moe_sparse;
+    po.expert_s2 = expert_s2;
     auto plan = nano::make_plan(models, po);
     if (!plan) return std::printf("FAIL %s\n", plan.error().message.c_str()), 1;
     nano::ForwardOptions fo;
@@ -233,9 +321,12 @@ int run(int argc, char** argv) {
     fo.slots = 8;
     fo.max_logit_rows = 8;
     fo.max_context = 4096;
-    fo.mtp = 1;
+    fo.mtp = mtp;
+    fo.mtp_prob = mtp_prob;
     fo.mtp_hot = mtp_hot;
-    fo.copy = 32;
+    fo.mtp_hot_extra = hot_extra;
+    fo.copy = std::max(32, W - 1);
+    fo.step_rows = 8 * 33;
     fo.head_screen = 16384;
     fo.kv8 = true;
     fo.moe_sparse = moe_sparse;
@@ -249,8 +340,8 @@ int run(int argc, char** argv) {
     auto fr = nano::Forward::create(**wr, **arena, fo, stream->get());
     if (!fr) return std::printf("FAIL %s\n", fr.error().message.c_str()), 1;
     nano::Forward& F = **fr;
-    std::printf("loaded in %.1f s (w2 re-layout %.1f s); GPU arena %.2f GiB; 8 slots, mtp 1 (hot %d), copy 32, head screen 16384, kv8, trunk4 %s%s\n",
-                ms_since(tl) / 1000, (*wr)->stats.units_s, (*arena)->device_used() / 1073741824.0, mtp_hot,
+    std::printf("loaded in %.1f s (w2 re-layout %.1f s); GPU arena %.2f GiB; 8 slots, mtp %d%s (hot %d), copy %d, head screen 16384, kv8, trunk4 %s%s\n",
+                ms_since(tl) / 1000, (*wr)->stats.units_s, (*arena)->device_used() / 1073741824.0, mtp, mtp_prob ? " with probabilities" : "", mtp_hot, fo.copy,
                 nano::trunk4_text(po.trunk4).c_str(), moe_sparse ? ", moe_sparse" : "");
     if (bytes) print_bytes(**wr, F, mtp_hot);
     if (l2probe) {
@@ -532,6 +623,139 @@ int run(int argc, char** argv) {
                         median(v1), 100.0 * (median(v1) - median(v0)) / median(v0), median(dif));
             std::fflush(stdout);
         }
+        for (const auto& fab : fuseabs) {
+            // A and B alternate step by step, each through its own cached graph (fuse is part of the key), timed on the GPU
+            static void* busy = nullptr;
+            static cudaEvent_t ev[2] = {};
+            constexpr size_t kBusy = 256u << 20;
+            if (!busy && (cudaMalloc(&busy, kBusy) != cudaSuccess || cudaEventCreate(&ev[0]) != cudaSuccess || cudaEventCreate(&ev[1]) != cudaSuccess))
+                return std::printf("FAIL --fuse-ab: GPU timer memory\n"), 1;
+            const int keep = F.fuse;
+            F.timer[0] = ev[0], F.timer[1] = ev[1];
+            std::vector<double> g0, g1, w0, w1, dif;
+            double last = 0;
+            for (int rep = 0; rep < 2 * (2 * reps + 2); ++rep) {   // the first four capture
+                const bool on = ((rep >> 1) & 1) != (rep & 1);      // A B B A A B B A ..
+                F.fuse = on ? fab[1] : fab[0];
+                for (int i = 0; i < ns; ++i)
+                    for (int j = 0; j < w; ++j)
+                        wid[static_cast<size_t>(i * w + j)] = cont[static_cast<size_t>(i)][static_cast<size_t>(4 + (rep >> 1) + j)];
+                if (cudaMemsetAsync(busy, 0, kBusy, F.stream()) != cudaSuccess) return std::printf("FAIL memset\n"), 1;
+                const auto t0 = Clock::now();
+                if (auto r = F.step(sl, wid, w); !r) return std::printf("FAIL step (fuse): %s\n", r.error().message.c_str()), 1;
+                const double ms = ms_since(t0);
+                float gms = 0.f;
+                if (cudaEventElapsedTime(&gms, ev[0], ev[1]) != cudaSuccess) return std::printf("FAIL step timer\n"), 1;
+                if (rep >= 4) {
+                    (on ? g1 : g0).push_back(gms);
+                    (on ? w1 : w0).push_back(ms);
+                    if (rep & 1) dif.push_back(on ? gms - last : last - gms);
+                }
+                last = gms;
+                for (int i = 0; i < ns; ++i)
+                    if (auto r = F.accept(i, 1); !r) return std::printf("FAIL accept: %s\n", r.error().message.c_str()), 1;
+            }
+            F.fuse = keep;
+            F.timer[0] = F.timer[1] = nullptr;
+            std::printf("       fuse %d / %d, %zu steps each, alternating: GPU A %.3f, B %.3f ms (%+.2f %%), pairs B - A median %+.3f ms; "
+                        "wall A %.3f, B %.3f\n",
+                        fab[0], fab[1], g0.size(), median(g0), median(g1), 100.0 * (median(g1) - median(g0)) / median(g0), median(dif),
+                        median(w0), median(w1));
+            std::fflush(stdout);
+        }
+        // A B B A A B B A .. step by step (the session's drift hits both alike), GPU time like --fuse-ab; set(on) picks B,
+        // whose graphs have keys of their own (routed_side, ablate)
+        auto alternate = [&](auto&& set, double& ma, double& mb, double& md, size_t& count) -> int {
+            static void* busy = nullptr;
+            static cudaEvent_t ev[2] = {};
+            constexpr size_t kBusy = 256u << 20;
+            if (!busy && (cudaMalloc(&busy, kBusy) != cudaSuccess || cudaEventCreate(&ev[0]) != cudaSuccess || cudaEventCreate(&ev[1]) != cudaSuccess))
+                return std::printf("FAIL alternating: GPU timer memory\n"), 1;
+            F.timer[0] = ev[0], F.timer[1] = ev[1];
+            std::vector<double> v0, v1, dif;
+            double last = 0;
+            for (int rep = 0; rep < 2 * (2 * reps + 2); ++rep) {   // the first four capture
+                const bool on = ((rep >> 1) & 1) != (rep & 1);
+                set(on);
+                for (int i = 0; i < ns; ++i)
+                    for (int j = 0; j < w; ++j)
+                        wid[static_cast<size_t>(i * w + j)] = cont[static_cast<size_t>(i)][static_cast<size_t>(4 + (rep >> 1) + j)];
+                if (cudaMemsetAsync(busy, 0, kBusy, F.stream()) != cudaSuccess) return std::printf("FAIL memset\n"), 1;
+                if (auto r = F.step(sl, wid, w); !r) return std::printf("FAIL step (alternating): %s\n", r.error().message.c_str()), 1;
+                float gms = 0.f;
+                if (cudaEventElapsedTime(&gms, ev[0], ev[1]) != cudaSuccess) return std::printf("FAIL step timer\n"), 1;
+                if (rep >= 4) {
+                    (on ? v1 : v0).push_back(gms);
+                    if (rep & 1) dif.push_back(on ? gms - last : last - gms);
+                }
+                last = gms;
+                for (int i = 0; i < ns; ++i)
+                    if (auto r = F.accept(i, 1); !r) return std::printf("FAIL accept: %s\n", r.error().message.c_str()), 1;
+            }
+            set(false);
+            F.timer[0] = F.timer[1] = nullptr;
+            ma = median(v0), mb = median(v1), md = median(dif), count = v0.size();
+            return 0;
+        };
+        if (sideab) {
+            const bool keep = F.routed_side;
+            double a = 0, b = 0, d = 0;
+            size_t c = 0;
+            if (alternate([&](bool on) { F.routed_side = on ? !keep : keep; }, a, b, d, c)) return 1;
+            std::printf("       side (routed branch beside the mixer: A %s, B %s; side_ok %d), %zu steps each, alternating: GPU A %.3f, B %.3f ms (%+.2f %%); pairs B - A median %+.3f ms\n",
+                        keep ? "on" : "off", keep ? "off" : "on", F.side_ok() ? 1 : 0, c, a, b, 100.0 * (b - a) / a, d);
+            std::fflush(stdout);
+        }
+        if (ablateab) {
+            double a = 0, b = 0, d = 0;
+            size_t c = 0;
+            if (alternate([&](bool on) { F.ablate = on ? ablateab : 0; }, a, b, d, c)) return 1;
+            std::printf("       ablate %d, %zu steps each, alternating: GPU A (0) %.3f, B %.3f ms (%+.2f %%); pairs B - A median %+.3f ms\n", ablateab, c,
+                        a, b, 100.0 * (b - a) / a, d);
+            std::fflush(stdout);
+        }
+        // gdp_lazy off against on (lever 28): blocks of 4 steps per form, A B B A A B B A .. over the blocks, every step
+        // accepting K rows (0: all). A lazy step pays for the rows its predecessor left pending (their replay), so a form
+        // keeps its steps together; a block's first step is not timed (it replays what the other form left). GPU time as
+        // --fuse-ab; wall time of step + accepts as well (an eager copy window's replay runs in accept()).
+        if (lazyab)
+            for (int lk : lazykeeps) {
+                static void* busy = nullptr;
+                static cudaEvent_t ev[2] = {};
+                constexpr size_t kBusy = 256u << 20;
+                if (!busy && (cudaMalloc(&busy, kBusy) != cudaSuccess || cudaEventCreate(&ev[0]) != cudaSuccess || cudaEventCreate(&ev[1]) != cudaSuccess))
+                    return std::printf("FAIL --lazy-ab: GPU timer memory\n"), 1;
+                const bool was = F.gdp_lazy;
+                const int keep = lk <= 0 || lk > w ? w : lk;
+                F.timer[0] = ev[0], F.timer[1] = ev[1];
+                std::vector<double> g0, g1, w0, w1;
+                for (int blk = 0, g = 0; blk < 2 * (2 * reps + 2); ++blk) {   // the first four warm up (and capture)
+                    const bool on = ((blk >> 1) & 1) != (blk & 1);
+                    F.gdp_lazy = on;
+                    for (int st = 0; st < 4; ++st, ++g) {
+                        for (int i = 0; i < ns; ++i)
+                            for (int j = 0; j < w; ++j)
+                                wid[static_cast<size_t>(i * w + j)] = cont[static_cast<size_t>(i)][static_cast<size_t>(4 + g % gen + j)];
+                        if (cudaMemsetAsync(busy, 0, kBusy, F.stream()) != cudaSuccess) return std::printf("FAIL memset\n"), 1;
+                        const auto t0 = Clock::now();
+                        if (auto r = F.step(sl, wid, w); !r) return std::printf("FAIL step (lazy): %s\n", r.error().message.c_str()), 1;
+                        for (int i = 0; i < ns; ++i)
+                            if (auto r = F.accept(i, keep); !r) return std::printf("FAIL accept: %s\n", r.error().message.c_str()), 1;
+                        const double ms = ms_since(t0);
+                        float gms = 0.f;
+                        if (cudaEventElapsedTime(&gms, ev[0], ev[1]) != cudaSuccess) return std::printf("FAIL step timer\n"), 1;
+                        if (blk >= 4 && st > 0) (on ? g1 : g0).push_back(gms), (on ? w1 : w0).push_back(ms);
+                    }
+                }
+                F.gdp_lazy = was;
+                F.timer[0] = F.timer[1] = nullptr;
+                const double a = median(g0), b = median(g1);
+                std::printf("       gdp_lazy off / on, keep %d of %d, %zu steps each in blocks: GPU A %.3f, B %.3f ms (%+.2f %%, %+.3f ms); "
+                            "wall with accept A %.3f, B %.3f (%+.2f %%)\n",
+                            keep, w, g0.size(), a, b, 100.0 * (b - a) / a, b - a, median(w0), median(w1),
+                            100.0 * (median(w1) - median(w0)) / median(w0));
+                std::fflush(stdout);
+            }
         if (mkab) {
             if (!F.mk_ok()) return std::printf("FAIL --mk-ab: the persistent MoE block does not cover these formats\n"), 1;
             double med[4];
@@ -607,16 +831,125 @@ int run(int argc, char** argv) {
             std::printf("\n");
         }
     }
+    if (!record.empty()) {
+        // lever 56's record: at every position the head's chain of `mtp` drafts and their probabilities, then one plain
+        // step that feeds the token (so every position gets a chain; a policy's rounds are replayed from them)
+        std::FILE* rf = std::fopen(record.c_str(), "wb");
+        if (!rf) return std::printf("FAIL cannot write %s\n", record.c_str()), 1;
+        const int D = mtp;
+        nano::Sampler sampler;
+        nano::SampleParams sp;
+        sp.temperature = static_cast<float>(temp), sp.top_p = 1.0f, sp.min_p = 0.005f, sp.top_k = 0;
+        std::vector<float> lrow(static_cast<size_t>(nano::kVocab));
+        std::vector<int32_t> hist, d(static_cast<size_t>(D));
+        std::vector<float> pr(static_cast<size_t>(D));
+        long long all_tokens = 0;
+        const auto trec = Clock::now();
+        for (int q = 0; q < static_cast<int>(rprompts.size()); ++q) {
+            const std::vector<int32_t>& pq = rprompts[static_cast<size_t>(q)];
+            if (auto r = F.reset(0); !r) return std::printf("FAIL reset\n"), 1;
+            if (hot_fresh) F.hot_reset();
+            F.screen(0, temp > 0 ? margin : 0.f);
+            sp.seed = seed + static_cast<unsigned long long>(q);
+            hist = pq;
+            auto choose = [&](int32_t& t) -> bool {
+                if (temp <= 0) return static_cast<bool>(F.argmax(std::span<int32_t>(&t, 1)));
+                if (cudaMemcpy(lrow.data(), F.logits(), lrow.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+                t = sampler.choose(lrow, sp, hist, static_cast<uint32_t>(hist.size()));
+                return true;
+            };
+            int32_t t = 0;
+            if (auto r = F.run(0, pq, 1); !r) return std::printf("FAIL prompt: %s\n", r.error().message.c_str()), 1;
+            F.hot_note(pq);
+            if (!choose(t)) return std::printf("FAIL first token\n"), 1;
+            std::fprintf(rf, "P %d %zu %.3f %llu\nI", q, pq.size(), temp, static_cast<unsigned long long>(sp.seed));
+            for (int32_t x : pq) std::fprintf(rf, " %d", x);
+            std::fprintf(rf, "\n");
+            int g = 0;
+            for (; g < rec_tokens; ++g) {
+                hist.push_back(t);
+                if (t == text::tekken::kEos || g + 1 == rec_tokens) {   // the last token: no round starts after it
+                    std::fprintf(rf, "T %d\n", t);
+                    ++g;
+                    break;
+                }
+                const int sl = 0;
+                if (auto r = F.draft(std::span<const int>(&sl, 1), std::span<const int32_t>(&t, 1), D, d, pr); !r)
+                    return std::printf("FAIL draft: %s\n", r.error().message.c_str()), 1;
+                if (auto r = F.step(std::span<const int>(&sl, 1), std::span<const int32_t>(&t, 1)); !r)
+                    return std::printf("FAIL step: %s\n", r.error().message.c_str()), 1;
+                std::fprintf(rf, "T %d", t);
+                for (int k = 0; k < D; ++k) std::fprintf(rf, " %d", d[static_cast<size_t>(k)]);
+                for (int k = 0; k < D; ++k) std::fprintf(rf, " %.5f", pr[static_cast<size_t>(k)]);
+                std::fprintf(rf, "\n");
+                if (!choose(t)) return std::printf("FAIL token\n"), 1;
+            }
+            std::fprintf(rf, "E %d\n", g);
+            std::fflush(rf);
+            all_tokens += g;
+            std::printf("record, prompt %d: %zu prompt tokens, %d written (%.0f s so far)\n", q, pq.size(), g, ms_since(trec) / 1000);
+            std::fflush(stdout);
+        }
+        std::fclose(rf);
+        std::printf("record: %zu prompts, %lld tokens to %s\n", rprompts.size(), all_tokens, record.c_str());
+    }
+    if (costs > 0) {
+        // the parts of MTP rounds by draft depth and keep: drafts of `CS` slots (pending rows = the previous round's keep),
+        // a verify window of d + 1 rows each, accept(keep); the window's rows are the drafts, the next token row keep - 1's
+        const int CS = cost_slots;
+        std::vector<int> sl(static_cast<size_t>(CS));
+        std::vector<int32_t> t(static_cast<size_t>(CS));
+        for (int i = 0; i < CS; ++i) sl[static_cast<size_t>(i)] = i, t[static_cast<size_t>(i)] = cont[static_cast<size_t>(i)].back();
+        for (int i = 0; i < CS; ++i) F.screen(i, 0.f);
+        std::vector<int32_t> d(static_cast<size_t>(CS * mtp)), win, vam;
+        std::vector<float> pr(static_cast<size_t>(CS * mtp));
+        for (int dep = 0; dep <= mtp; ++dep) {
+            for (int keep = 1; keep <= dep + 1; ++keep) {
+                std::vector<double> td, ts, ta;
+                for (int rep = 0; rep < costs + 3; ++rep) {
+                    const auto t0 = Clock::now();
+                    if (auto r = F.draft(sl, t, dep, d, mtp_prob ? std::span<float>(pr) : std::span<float>()); !r)
+                        return std::printf("FAIL draft: %s\n", r.error().message.c_str()), 1;
+                    const auto t1 = Clock::now();
+                    win.clear();
+                    for (int i = 0; i < CS; ++i) {
+                        win.push_back(t[static_cast<size_t>(i)]);
+                        for (int k = 0; k < dep; ++k) win.push_back(d[static_cast<size_t>(i * dep + k)]);
+                    }
+                    if (auto r = F.step(sl, win, dep + 1); !r) return std::printf("FAIL step: %s\n", r.error().message.c_str()), 1;
+                    vam.assign(win.size(), 0);
+                    if (auto r = F.argmax(vam); !r) return std::printf("FAIL argmax\n"), 1;
+                    const auto t2 = Clock::now();
+                    for (int i = 0; i < CS; ++i) {
+                        if (auto r = F.accept(i, keep); !r) return std::printf("FAIL accept: %s\n", r.error().message.c_str()), 1;
+                        t[static_cast<size_t>(i)] = vam[static_cast<size_t>(i * (dep + 1) + keep - 1)];
+                    }
+                    const auto t3 = Clock::now();
+                    if (rep >= 3) {   // the first rounds capture graphs and bring the pending rows to `keep`
+                        td.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+                        ts.push_back(std::chrono::duration<double, std::milli>(t2 - t1).count());
+                        ta.push_back(std::chrono::duration<double, std::milli>(t3 - t2).count());
+                    }
+                }
+                std::printf("cost slots %d depth %d keep %d: draft %.3f (pending %d) step %.3f (window %d) accept %.3f ms (medians of %d)\n", CS, dep,
+                            keep, median(td), keep, median(ts), dep + 1, median(ta), costs);
+                std::fflush(stdout);
+            }
+        }
+    }
     if (rounds > 0) {
         // greedy MTP rounds of slot 0 on each prompt: draft, verify step [t, d], keep 1 + (d taken), as the engine does
         std::vector<double> tdraft, tstep, tacc, tround;
+        std::vector<double> tdraft_hot;   // the drafts that gathered ring rows first (the rest are in tdraft too)
         long long drafted = 0, taken = 0, tokens = 0;
         uint64_t digest_all = 14695981039346656037ull;   // FNV-1a over every prompt's tokens
         for (int q = 0; q < static_cast<int>(rprompts.size()); ++q) {
             if (auto r = F.reset(0); !r) return std::printf("FAIL reset\n"), 1;
+            if (hot_fresh) F.hot_reset();
             F.screen(0, 0.f);
             int32_t t = 0, d = 0;
             if (auto r = F.run(0, rprompts[static_cast<size_t>(q)], 1); !r) return std::printf("FAIL prompt: %s\n", r.error().message.c_str()), 1;
+            F.hot_note(rprompts[static_cast<size_t>(q)]);
             if (auto r = F.argmax(std::span<int32_t>(&t, 1)); !r) return std::printf("FAIL argmax\n"), 1;
             long long qd = 0, qt = 0;
             uint64_t digest = 14695981039346656037ull;
@@ -631,10 +964,12 @@ int run(int argc, char** argv) {
             mix(t);
             for (int k = 0; k < rounds; ++k) {
                 const int sl = 0;
+                const long long fl0 = F.hot_stats().flushes;
                 const auto t0 = Clock::now();
                 if (auto r = F.draft(std::span<const int>(&sl, 1), std::span<const int32_t>(&t, 1), 1, std::span<int32_t>(&d, 1)); !r)
                     return std::printf("FAIL draft: %s\n", r.error().message.c_str()), 1;
                 const auto t1 = Clock::now();
+                const bool flushed = F.hot_stats().flushes != fl0;
                 const int32_t w2[2] = {t, d};
                 if (auto r = F.step(std::span<const int>(&sl, 1), std::span<const int32_t>(w2, 2), 2); !r)
                     return std::printf("FAIL verify: %s\n", r.error().message.c_str()), 1;
@@ -649,6 +984,7 @@ int run(int argc, char** argv) {
                 ++qd, qt += keep;
                 if (k > 2) {   // the first rounds capture graphs
                     tdraft.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+                    if (flushed) tdraft_hot.push_back(tdraft.back());
                     tstep.push_back(std::chrono::duration<double, std::milli>(t2 - t1).count());
                     tacc.push_back(std::chrono::duration<double, std::milli>(t3 - t2).count());
                     tround.push_back(std::chrono::duration<double, std::milli>(t3 - t0).count());
@@ -664,6 +1000,18 @@ int run(int argc, char** argv) {
                     drafted, 100.0 * taken / drafted, static_cast<double>(tokens) / drafted, median(tdraft), median(tstep), median(tacc), rm,
                     static_cast<double>(tokens) / drafted / rm * 1000);
         std::printf("rounds: tokens of all prompts %016llx\n", static_cast<unsigned long long>(digest_all));
+        double dmean = 0;
+        for (double x : tdraft) dmean += x;
+        dmean /= std::max<size_t>(1, tdraft.size());
+        std::printf("rounds: hot ring %d rows%s: %lld ids put in, %lld drafts gathered rows first (%lld rows); timed drafts: mean %.3f ms, "
+                    "median %.3f, of the %zu that gathered first median %.3f\n", F.hot_ring(), hot_fresh ? " (fresh per prompt)" : "",
+                    F.hot_stats().noted, F.hot_stats().flushes, F.hot_stats().rows, dmean, median(tdraft), tdraft_hot.size(), median(tdraft_hot));
+        {   // the ring's rows on the device are the head's rows of the ids it maps drafts to
+            auto hc = F.hot_check();
+            if (!hc) return std::printf("FAIL hot check: %s\n", hc.error().message.c_str()), 1;
+            std::printf("rounds: hot ring rows against the head: %s\n", *hc ? "PASS" : "FAIL");
+            if (!*hc) return 1;
+        }
         // one-row steps of the same slot for the cost of a row without drafts
         std::vector<double> t1x1;
         int32_t t = 0;

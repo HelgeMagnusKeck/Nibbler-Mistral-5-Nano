@@ -17,6 +17,7 @@ struct SlotCand {
     int lost = 0;         // tokens of the slot's idle conversation past the part the request shares: gone if it takes the
                           // slot (0 when the request is that conversation's next turn or a new version of it)
     uint64_t used = 0;    // round of the slot's last request (smaller: less recently used)
+    int copy = 0;         // tokens a copy of another slot's snapshot would let it reuse here (lever 69; 0: none)
 };
 
 // Whether a prompt is a new version of a slot's idle conversation rather than another conversation: its last
@@ -40,7 +41,10 @@ inline bool same_ending(std::span<const int32_t> cached, int last_prompt, std::s
 // earlier rule let each new conversation take an idle one's slot for a snapshot inside the shared part, though an empty
 // slot was free; the owner's next turn then read all of its own part again, or took the slot back (ping-pong). The
 // fallback - an empty slot, else the least recently used one, which a cache without reuse gives up anyway - counts
-// its reuse alone. Of equal values the fallback wins, then the least recently used.
+// its reuse alone, or what a copy of another slot's snapshot gives it (lever 69: the shared part without cutting the
+// conversation it belongs to), whichever is more. Of equal values the fallback wins, then the least recently used;
+// but a takeover that drops nothing beats a fallback that only a copy brings that far (no copy needed, and the
+// fallback's own idle conversation stays). keep 0 ignores copies.
 inline int pick_slot(std::span<const SlotCand> c, int keep) {
     const int n = static_cast<int>(c.size());
     int best = -1;
@@ -67,12 +71,15 @@ inline int pick_slot(std::span<const SlotCand> c, int keep) {
     }
     if (fb < 0) return -1;
     best = fb;
-    int64_t bv = c[static_cast<size_t>(fb)].r;
+    const SlotCand& f = c[static_cast<size_t>(fb)];
+    const bool fb_copy = f.copy > f.r;
+    int64_t bv = std::max(f.r, f.copy);
     for (int i = 0; i < n; ++i) {
         const SlotCand& a = c[static_cast<size_t>(i)];
         if (!a.free || i == fb) continue;
         const int64_t v = static_cast<int64_t>(a.r) - static_cast<int64_t>(keep) * a.lost;
-        if (v > bv || (v == bv && best != fb && a.used < c[static_cast<size_t>(best)].used)) best = i, bv = v;
+        if (v > bv || (v == bv && best == fb && fb_copy && a.lost == 0) || (v == bv && best != fb && a.used < c[static_cast<size_t>(best)].used))
+            best = i, bv = v;
     }
     return best;
 }

@@ -13,3 +13,6 @@ __pycache__/
 /lab/**/README.md
 /src/nano/LEVERS.md
 /src/nano/README.md
+/tools/ident.ps1
+/tools/identlx.ps1
+/tools/identlist.ps1

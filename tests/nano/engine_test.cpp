@@ -3,14 +3,26 @@
 // host sampling, logprobs, Sink calls, stop ids, cancel, the status snapshot, several requests at once giving each
 // exactly the tokens it gets alone). --mtp N: the engine with MTP rounds of N drafts, and first an engine without, whose
 // greedy, sampled and three-prompt tokens the MTP engine must give exactly. Last, the context auto-fit: 1,048,576
-// tokens asked for in 6 GiB of (pretended) free GPU memory give a smaller context in status, and a request runs.
+// tokens asked for in 6 GiB of (pretended) free GPU memory give a smaller context in status, and a request runs;
+// with ctx_strict the same start is an error. Then the pinned memory the fit counts on unified memory
+// (Plan::pinned_bytes) against what a load with the head screen pins.
 // --copy N: copy drafts (with or without --mtp): the same checks against the engine without drafts, and oracle copy
 // drafts (the reference's tokens, one in 11 made wrong; with --mtp also the MTP oracle's) on two 40-token requests at
-// once, so windows past the GDP banks are kept to every length and the state is replayed.
+// once, so windows past the GDP banks are kept to every length and the state is replayed. --copy-wide R (with --copy 16
+// or more, lever 15): the two requests write 160 tokens, the oracles are right past token 40 but at 68 and 129, so a
+// confirmed copy takes a wide window (a round writes more than copy + 1 tokens) beside the other slots, and is cut.
 // ThinkControl (section 10): a thinking budget ended by the engine in the same request gives exactly the tokens of the
-// server's way (the request cut at the budget, then the conversation with the wrap-up sent again). Exit 0/1.
+// server's way (the request cut at the budget, then the conversation with the wrap-up sent again). RequestSpec::one_call
+// (section 11): a [TOOL_CALLS] in a call's arguments ends the request (one in a name, or after an [ARGS] outside a call,
+// does not; a prompt that ends with [TOOL_CALLS] starts in a name), and the next turn continues the cached
+// conversation; with RequestSpec::think_calls false a call in the thinking is thinking (ThinkControl's `after` follows
+// the [/THINK], and the stop waits for a call after it).
+// Exit 0/1.
+// --mtp-auto 1 (with --mtp N): the draft depth per round by the drafts' probability (lever 56); the oracle requests of
+// section 8 get the depths 0 .. N in turn (EngineOptions::test_depth), the others the policy's.
 // Run: pwsh -File tools\gpu.ps1 -TimeoutSec 120 build\nanoeng\bin\nano_engine_test.exe [--models dir] [--blocks N] [--mtp N] [--mtp-hot K]
-//      [--copy N] [--moe-sparse 1] [--prompt-moe4 1]
+//      [--mtp-auto 1] [--copy N] [--copy-wide R] [--moe-sparse 1] [--prompt-moe4 1] [--expert-s2 0] (the engine's 2-bit
+//      expert scales are on with --moe-sparse 1; 0 turns them off)
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -23,7 +35,11 @@
 #include <thread>
 #include <vector>
 
+#include "src/gpu/arena.h"
+#include "src/gpu/gpu.h"
+#include "src/gpu/stream.h"
 #include "src/nano/engine.h"
+#include "src/nano/weights.h"
 
 namespace {
 
@@ -86,9 +102,12 @@ std::string ids_text(const std::vector<int32_t>& v) {
 const std::vector<int32_t> kPrompt = {1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 2358, 23665, 37, 3, 14603, 1460, 1327, 9056, 1398, 10188, 1063, 4};
 
 bool submit(Engine& E, TestSink& sink, Sampling sp, int max_tokens, std::vector<int32_t> stops = {}, int top_lp = -1,
-            const std::vector<int32_t>* ids = nullptr, const ThinkControl* think = nullptr) {
+            const std::vector<int32_t>* ids = nullptr, const ThinkControl* think = nullptr, bool one_call = false,
+            bool think_calls = true) {
     RequestSpec r;
     if (think) r.think = *think;
+    r.one_call = one_call;
+    r.think_calls = think_calls;
     r.ids = ids ? *ids : kPrompt;
     r.sampling = sp;
     r.max_tokens = max_tokens;
@@ -108,17 +127,23 @@ int run(int argc, char** argv) {
     o.slots = 3;
     o.test_think_open = true;   // only requests with ThinkControl (section 10) start inside the thinking
     int mtp = 0, mtp_hot = 0, copy = 0;
+    bool mtp_auto = false;
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) == "--models") o.model_dir = argv[++i];
         else if (std::string(argv[i]) == "--blocks") o.end_block = std::atoi(argv[++i]);
         else if (std::string(argv[i]) == "--mtp") mtp = std::atoi(argv[++i]);
         else if (std::string(argv[i]) == "--mtp-hot") mtp_hot = std::atoi(argv[++i]);
         else if (std::string(argv[i]) == "--copy") copy = std::atoi(argv[++i]);
+        else if (std::string(argv[i]) == "--copy-wide") o.copy_wide = std::atoi(argv[++i]);
+        else if (std::string(argv[i]) == "--mtp-auto") mtp_auto = std::atoi(argv[++i]) != 0;
         else if (std::string(argv[i]) == "--moe-sparse") o.moe_sparse = std::atoi(argv[++i]) != 0;
+        else if (std::string(argv[i]) == "--expert-s2") o.expert_s2 = std::atoi(argv[++i]) != 0;   // engine default on (with moe_sparse)
         else if (std::string(argv[i]) == "--prompt-moe4") o.prompt_moe4 = std::atoi(argv[++i]) != 0;
     }
     const bool drafting = mtp > 0 || copy > 0;
-    const std::string dname = std::format("mtp {} copy {}", mtp, copy);
+    const bool wide = copy >= 16 && o.copy_wide >= 64;
+    const int long_n = wide ? 160 : 40;   // section 9's requests
+    const std::string dname = std::format("mtp {}{} copy {}{}", mtp, mtp_auto ? " auto" : "", copy, wide ? std::format(" wide {}", o.copy_wide) : "");
     const std::vector<int32_t>& prompt = kPrompt;
     Sampling greedy;
     greedy.temperature = 0.0f;
@@ -143,7 +168,7 @@ int run(int argc, char** argv) {
         }
         for (int k = 0; k < 2; ++k) {   // the long ones of section 9: p1 greedy, p3 sampled
             TestSink t;
-            if (!submit(**e0, t, k == 0 ? greedy : sp, 40, {}, -1, ps[k == 0 ? 0 : 2]) || !t.wait(60)) return std::printf("FAIL reference long request %d\n", k), 1;
+            if (!submit(**e0, t, k == 0 ? greedy : sp, long_n, {}, -1, ps[k == 0 ? 0 : 2]) || !t.wait(60)) return std::printf("FAIL reference long request %d\n", k), 1;
             ref_long[k] = t.out;
         }
         std::printf("without MTP: greedy %s, sampled %s\n", ids_text(ref_greedy).c_str(), ids_text(ref_sampled).c_str());
@@ -157,37 +182,55 @@ int run(int argc, char** argv) {
     } oracle;
     o.mtp = mtp;
     o.mtp_hot = mtp_hot;
+    o.mtp_auto = mtp_auto;
     o.copy = copy;
-    // Oracle copy drafts for section 9: the reference's tokens, every one at index i % 11 == 7 made wrong.
+    // Oracle copy drafts for section 9: the reference's tokens, every one at index i % 11 == 7 made wrong (with
+    // --copy-wide past token 40 only 68 and 129). The engine asks once per round: the most tokens a slot wrote between
+    // two asks is the widest window kept.
     struct CopyOracle {
         std::mutex mu;
         std::map<SlotId, const std::vector<int32_t>*> ref;
-        int windows = 0;
+        std::map<SlotId, int32_t> last;
+        int windows = 0, most = 0;
     } coracle;
+    auto copy_wrong = [wide](size_t i) { return wide && i >= 40 ? i % 61 == 7 : i % 11 == 7; };
     if (copy > 0)
-        o.test_copy = [&coracle](SlotId id, int32_t gen, std::span<int32_t> d) -> int {
+        o.test_copy = [&coracle, copy_wrong](SlotId id, int32_t gen, std::span<int32_t> d) -> int {
             std::lock_guard lock(coracle.mu);
             const auto it = coracle.ref.find(id);
             if (it == coracle.ref.end()) return -1;   // the lookup
+            if (const auto l = coracle.last.find(id); l != coracle.last.end()) coracle.most = std::max(coracle.most, static_cast<int>(gen - l->second));
+            coracle.last[id] = gen;
             int k = 0;
             for (; k < static_cast<int>(d.size()); ++k) {
                 const size_t i = static_cast<size_t>(gen) + static_cast<size_t>(k);
                 if (i >= it->second->size()) break;
-                d[static_cast<size_t>(k)] = i % 11 == 7 ? ((*it->second)[i] + 1) % 262144 : (*it->second)[i];
+                d[static_cast<size_t>(k)] = copy_wrong(i) ? ((*it->second)[i] + 1) % 262144 : (*it->second)[i];
             }
             coracle.windows += k > 0;
             return k;
         };
     if (mtp > 0)
-        o.test_drafts = [&oracle](SlotId id, int32_t gen, std::span<int32_t> d) {
+        o.test_drafts = [&oracle, wide](SlotId id, int32_t gen, std::span<int32_t> d) {
             std::lock_guard lock(oracle.mu);
             const auto it = oracle.ref.find(id);
             if (it == oracle.ref.end()) return;
             ++oracle.calls;
             for (size_t k = 0; k < d.size(); ++k) {
                 const size_t i = static_cast<size_t>(gen) + k;
-                if (i < it->second->size()) d[k] = i % 5 == 3 ? ((*it->second)[i] + 1) % 262144 : (*it->second)[i];
+                if (i < it->second->size()) d[k] = i % 5 == 3 && (!wide || i < 40) ? ((*it->second)[i] + 1) % 262144 : (*it->second)[i];
             }
+        };
+    // --mtp-auto: the oracle's requests get every depth 0 .. mtp in turn (the policy's own choice on a truncated model
+    // would rarely feed a draft), the others the policy's
+    int depth_rounds[4] = {};
+    if (mtp > 0 && mtp_auto)
+        o.test_depth = [&oracle, &depth_rounds, mtp](SlotId id, int32_t gen) -> int {
+            std::lock_guard lock(oracle.mu);
+            if (oracle.ref.find(id) == oracle.ref.end()) return -1;
+            const int d = static_cast<int>((static_cast<uint64_t>(gen) * 7 + id) % static_cast<uint64_t>(mtp + 1));
+            if (d < 4) ++depth_rounds[d];
+            return d;
         };
     auto eng = nano::open_engine(o);
     if (!eng) return std::printf("FAIL open: %s\n", eng.error().message.c_str()), 1;
@@ -309,16 +352,17 @@ int run(int argc, char** argv) {
             same = same && r3[k].out == ref_alone[k];
         }
         std::printf("  oracle drafts: %d rounds for 3 x 9 tokens after the first (27 without kept drafts)\n", oracle.calls);
-        check(same && oracle.calls < 27, std::format("mtp {}: oracle drafts kept in part, the tokens of the engine without MTP", mtp));
+        if (mtp_auto) std::printf("  rounds by depth (test_depth): 0: %d, 1: %d, 2: %d, 3: %d\n", depth_rounds[0], depth_rounds[1], depth_rounds[2], depth_rounds[3]);
+        check(same && oracle.calls < 27, std::format("{}: oracle drafts kept in part, the tokens of the engine without MTP", dname));
     }
 
-    // 9. Copy drafts from the oracle: p1 greedy and p3 sampled, 40 tokens each, at once (copy windows of different
-    // widths in one step, beside a slot without copy: p2 greedy with the lookup)
+    // 9. Copy drafts from the oracle: p1 greedy and p3 sampled, 40 tokens each (--copy-wide: 160), at once (copy windows
+    // of different widths in one step, beside a slot without copy: p2 greedy with the lookup)
     if (copy > 0) {
         TestSink c[3];
         {
             std::scoped_lock lock(coracle.mu, oracle.mu);   // the hooks wait until the ids are known
-            if (!request(c[0], greedy, 40, {}, -1, ps[0]) || !request(c[1], sp, 40, {}, -1, ps[2]) || !request(c[2], greedy, 10, {}, -1, ps[1]))
+            if (!request(c[0], greedy, long_n, {}, -1, ps[0]) || !request(c[1], sp, long_n, {}, -1, ps[2]) || !request(c[2], greedy, 10, {}, -1, ps[1]))
                 return 1;
             coracle.ref[c[0].id] = &ref_long[0];
             coracle.ref[c[1].id] = &ref_long[1];
@@ -329,12 +373,13 @@ int run(int argc, char** argv) {
         }
         for (int k = 0; k < 3; ++k)
             if (!c[k].wait(60)) return std::printf("FAIL copy request %d did not finish\n", k), 1;
-        std::printf("  oracle copy windows: %d; drafts offered / kept: %d / %d and %d / %d\n", coracle.windows, c[0].fin.draft_n, c[0].fin.draft_accepted,
-                    c[1].fin.draft_n, c[1].fin.draft_accepted);
+        std::printf("  oracle copy windows: %d; drafts offered / kept: %d / %d and %d / %d; most tokens in a round %d\n", coracle.windows, c[0].fin.draft_n,
+                    c[0].fin.draft_accepted, c[1].fin.draft_n, c[1].fin.draft_accepted, coracle.most);
         std::printf("  copy greedy:  %s\n  reference:    %s\n", ids_text(c[0].out).c_str(), ids_text(ref_long[0]).c_str());
         check(c[0].out == ref_long[0] && c[1].out == ref_long[1] && c[2].out == ref_alone[1],
-              std::format("{}: oracle copy drafts, 40 greedy and 40 sampled tokens at once: the tokens of the engine without drafts", dname));
+              std::format("{}: oracle copy drafts, {} greedy and {} sampled tokens at once: the tokens of the engine without drafts", dname, long_n, long_n));
         check(coracle.windows > 4 && c[0].fin.draft_accepted > 10 && c[1].fin.draft_accepted > 10, "the copy windows were used and kept in part");
+        if (wide) check(coracle.most > copy + 1, std::format("a wide copy window was kept (a round wrote {} tokens, more than {})", coracle.most, copy + 1));
     }
 
     // 10. ThinkControl: budget 4, a wrap-up of three ids ending with [/THINK] (35). The engine's way: one request of 14
@@ -384,6 +429,83 @@ int run(int argc, char** argv) {
         }
     }
 
+    // 11. RequestSpec::one_call: a [TOOL_CALLS] in a call's arguments ends the request as a stop id does (delivered
+    // last, never fed). The engine's own ids write the calls (the truncated model writes no markers of its own): the
+    // budget's wrap-up [/THINK] after `B` thinking tokens, then ThinkControl::after with the markers of each case (with
+    // --mtp they go in as drafts, so the stop cuts a window). With one_call the request ends at the [TOOL_CALLS] `stop`
+    // of `after`; without, it goes on. A prompt that ends with a forced call's opening (its [ARGS]) starts in the
+    // arguments, one that ends with [TOOL_CALLS] (the server's pass after it) in the name; an [ARGS] before any
+    // [TOOL_CALLS] is text, a [TOOL_CALLS] before the call's [ARGS] part of its name (src/chat's Parser): neither makes
+    // the next [TOOL_CALLS] a second call. With think_calls false, a call in a wrap-up that opens the thinking again
+    // ([THINK] ... [/THINK]) is thinking: `after` follows its [/THINK] and the request ends at the second call after
+    // it, not at the first (think_calls true: that call would be one, and no `after` would follow). The next turn, the
+    // prompt and every token but the stop id and then one more, continues the cached conversation.
+    {
+        constexpr int32_t kCalls = 9, kArgsId = 32, kThinkId = 34, kThinkEndId = 35;
+        const std::vector<int32_t> close = {kThinkEndId};
+        struct Case {
+            const char* what;
+            std::vector<int32_t> ids, after;
+            int budget;
+            size_t stop;                  // the index in `after` of the [TOOL_CALLS] the request ends with
+            std::vector<int32_t> wrap{};  // the budget's wrap-up (empty: a bare [/THINK])
+            bool think_calls = true;
+        };
+        std::vector<int32_t> opened = prompt;   // [TOOL_CALLS] name [ARGS]: a forced call's opening
+        opened.insert(opened.end(), {kCalls, 1300, kArgsId});
+        std::vector<int32_t> called = prompt;   // [TOOL_CALLS]: the server's own, a pass that goes on from it
+        called.push_back(kCalls);
+        const Case cases[] = {
+            {"a call, then the next one's [TOOL_CALLS]", prompt, {kCalls, 1300, kArgsId, 1301, 1302, kCalls, 1303}, 2, 5},
+            {"after a forced opening, a [TOOL_CALLS]", opened, {1301, kCalls, 1302}, 1, 1},
+            {"an [ARGS] before the first call", prompt, {kArgsId, 1305, kCalls, 1300, kArgsId, 1301, kCalls, 1302}, 2, 6},
+            {"a [TOOL_CALLS] in the call's name", prompt, {kCalls, 1300, kCalls, 1301, kArgsId, 1302, kCalls, 1303}, 2, 6},
+            {"a prompt that ends with [TOOL_CALLS]", called, {1300, kArgsId, 1301, kCalls, 1302}, 2, 3},
+            {"a call in the thinking, think_calls false", prompt, {kCalls, 1306, kArgsId, 1307, kCalls, 1308}, 2, 4,
+             {kThinkId, kCalls, 1300, kArgsId, 1301, kThinkEndId}, false},
+        };
+        for (const Case& c : cases) {
+            for (int form = 0; form < 2; ++form) {
+                const Sampling spf = form == 0 ? greedy : sp;
+                const std::vector<int32_t>& wrap = c.wrap.empty() ? close : c.wrap;
+                ThinkControl tc;
+                tc.thinking = true, tc.budget = c.budget, tc.wrap = wrap, tc.close = close, tc.after = c.after;
+                TestSink one, next, free;
+                if (!submit(E, one, spf, 30, {}, -1, &c.ids, &tc, true, c.think_calls) || !one.wait(60))
+                    return std::printf("FAIL one_call: request\n"), 1;
+                bool markers = false;   // the model's own thinking tokens: a marker there would change the plan
+                for (int k = 0; k < c.budget && k < static_cast<int>(one.out.size()); ++k)
+                    markers = markers || one.out[static_cast<size_t>(k)] < 1000;
+                const char* name = form == 0 ? "greedy" : "sampled";
+                std::printf("  one_call %s, %s: %s\n", c.what, name, ids_text(one.out).c_str());
+                if (markers) {
+                    std::printf("  (the model's thinking tokens hold a marker: checks skipped)\n");
+                    continue;
+                }
+                const size_t B = static_cast<size_t>(c.budget), stop_at = c.stop;
+                std::vector<int32_t> want(one.out.begin(), one.out.begin() + static_cast<ptrdiff_t>(std::min(B, one.out.size())));
+                want.insert(want.end(), wrap.begin(), wrap.end());
+                want.insert(want.end(), c.after.begin(), c.after.begin() + static_cast<ptrdiff_t>(stop_at) + 1);
+                check(one.out == want && one.fin.reason == FinishReason::stop,
+                      std::format("one_call {} ({}): ends with the second call's [TOOL_CALLS], delivered last (want {})", c.what, name, ids_text(want)));
+                // the next turn right away, so it finds the conversation where it was left
+                std::vector<int32_t> cont = c.ids;
+                cont.insert(cont.end(), one.out.begin(), one.out.end() - 1);
+                cont.push_back(1304);
+                if (!submit(E, next, greedy, 2, {}, -1, &cont) || !next.wait(60)) return std::printf("FAIL one_call: next turn\n"), 1;
+                const int kept = static_cast<int>(c.ids.size() + one.out.size()) - 1;
+                check(next.fin.cached_tokens == kept,
+                      std::format("one_call {} ({}): the next turn continues the cached conversation (cached {}, want {}: all but the stop id)",
+                                  c.what, name, next.fin.cached_tokens, kept));
+                if (!submit(E, free, spf, 30, {}, -1, &c.ids, &tc, false, c.think_calls) || !free.wait(60))
+                    return std::printf("FAIL one_call: control\n"), 1;
+                const bool prefix = free.out.size() > one.out.size() && std::equal(one.out.begin(), one.out.end(), free.out.begin());
+                check(prefix, std::format("one_call {} ({}): without it the request goes on past that [TOOL_CALLS] ({} tokens)", c.what, name,
+                                          free.out.size()));
+            }
+        }
+    }
+
     // 6. refusals
     RequestSpec empty;
     TestSink z;
@@ -413,6 +535,38 @@ int run(int argc, char** argv) {
             greedy_sp.temperature = 0.0f;
             const bool sent = submit(**ef, s, greedy_sp, 5);
             check(sent && s.wait(60) && s.fin.reason == FinishReason::length && s.out.size() == 5, "auto-fit: a request runs in it");
+        }
+    }
+    {   // ctx_strict (--ctx-strict): the same context does not start rather than shrink
+        nano::EngineOptions f = o;
+        f.max_context = 1 << 20;
+        f.test_gpu_free = 6ull << 30;
+        f.ctx_strict = true;
+        auto ef = nano::open_engine(f);
+        check(!ef && ef.error().message.find("context 1048576 does not fit") != std::string::npos &&
+                  ef.error().message.find("--ctx-strict") != std::string::npos,
+              std::format("ctx_strict: 1,048,576 asked for in 6 GiB is an error: {}", ef ? std::string("it started") : ef.error().message));
+    }
+    {   // Plan::pinned_bytes, which the fit takes off the free memory on unified memory (ctx_fit.h), is what the load
+        // pins: the embedding, the K8 head of the head screen, the read ring, its piece tables and the expert counters
+        nano::PlanOptions po;
+        po.end_block = std::clamp(o.end_block, 1, 40);
+        po.head = o.end_block < 40 ? 1 : -1;
+        po.head8 = po.head_screen = true;
+        auto dev = gpu::start();
+        auto plan = dev ? nano::make_plan(o.model_dir, po) : std::unexpected(dev.error());
+        auto arena = plan ? gpu::Arena::create(plan->device_bytes()) : std::unexpected(plan.error());
+        auto stream = arena ? gpu::Stream::create() : std::unexpected(arena.error());
+        if (!stream) {
+            check(false, std::format("pinned memory: no plan, arena or stream: {}", stream.error().message));
+        } else {
+            const uint64_t want = plan->pinned_bytes();
+            const size_t before = (*arena)->mapped_total();
+            auto w = nano::load(std::move(*plan), **arena, stream->get());
+            const uint64_t got = (*arena)->mapped_total() - before;
+            check(w && got == want, std::format("pinned memory: the load pinned {} bytes, Plan::pinned_bytes {}{}", got, want,
+                                                w ? std::string() : "; load: " + w.error().message));
+            if (!w || got != want) std::printf("%s", (*arena)->budget().c_str());
         }
     }
     std::printf("%s\n", ok ? "PASS" : "FAIL");

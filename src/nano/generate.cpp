@@ -67,6 +67,7 @@ Result<std::vector<int32_t>> generate(Forward& F, int slot, std::span<const int3
     const auto tp = Clock::now();
     FP4_TRY(F.run(slot, prompt, 1));
     S.prompt_ms = ms_since(tp);
+    if (F.mtp() > 0) F.hot_note(prompt);   // as the engine does (forward.h hot_note)
     if (o.n <= 0) return out;
     FP4_TRY(argmax_rows());
     auto first = choose(0);

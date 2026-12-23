@@ -6,10 +6,12 @@
 // reply turned into each family's answer: one JSON body, or an event stream. Pictures go through vision.h first (bytes, widened prompt, the encoder's rows);
 // video is refused. The connection thread does all of this; the launch thread only fills the Job.
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -130,6 +132,9 @@ struct Params {
     std::string cache_salt;        // the conversation cache shares cells only between requests with the same salt
     bool cache_prompt = true;      // llama.cpp's cache_prompt: false reads the whole prompt cold and keeps nothing
     std::string prediction;        // OpenAI's prediction content (empty: none or unreadable)
+    // OpenAI's parallel_tool_calls (Chat Completions, Responses; Messages' tool_choice.disable_parallel_tool_use
+    // arrives as false, dialects.cpp): false allows one call, and the reply ends with its arguments' last character.
+    bool parallel_tool_calls = true;
 };
 
 // OpenAI's predicted outputs: {"type": "content", "content": "<text>" | [{"type": "text", "text": "..."}, ...]}. Only
@@ -172,6 +177,10 @@ bool read_params(const json::Value& r, Params& p, Fail& f, Api api) {
         p.return_progress = rp->as_bool();
     }
     p.timings_per_token = truthy_json(r["timings_per_token"]);
+    if (const json::Value* pc = r.find("parallel_tool_calls"); pc && !pc->is_null()) {
+        if (!pc->is_bool()) return fail(f, "parallel_tool_calls: expected a boolean, not " + show(*pc), "parallel_tool_calls");
+        p.parallel_tool_calls = pc->as_bool();
+    }
     for (std::string_view key : {std::string_view("max_completion_tokens"), std::string_view("max_tokens")}) {
         const json::Value* v = r.find(key);
         if (!v || v->is_null()) continue;
@@ -406,17 +415,60 @@ struct PassBase {
     std::vector<MediaRows> media;              // the encoder's rows of the pictures; their owners keep them alive
 };
 
+// Impl::preparing (/v1/status) while a request is checked and encoded, its pictures fetched and run through the image
+// encoder, before the engine has it: raised on arrival, lowered once, by done() at the hand-off to the engine or before
+// a refusal goes out, or by the destructor on any other way out (an exception). So a request being prepared never
+// shows the server idle, and a client holding its refusal never finds it still counted.
+// The monitor record of a request that left the handler by an exception (net/http.h answers 500): closed as an error,
+// so /api/monitor and the agents view do not show it running for ever. Every normal way out closes it itself.
+class RecordGuard {
+public:
+    explicit RecordGuard(MonitorRecord& rec) : rec_(rec) {}
+    ~RecordGuard() {
+        try {
+            std::lock_guard lock(rec_.mu);
+            if (rec_.finished_at >= 0) return;
+            rec_.finished_at = unix_now();
+            rec_.state = "error";
+            rec_.http_status = 500;
+            rec_.error = "internal error (the server log has it)";
+        } catch (...) {
+        }
+    }
+    RecordGuard(const RecordGuard&) = delete;
+    RecordGuard& operator=(const RecordGuard&) = delete;
+
+private:
+    MonitorRecord& rec_;
+};
+
+class PrepareCount {
+public:
+    explicit PrepareCount(std::atomic<int64_t>& n) : n_(&n) { ++*n_; }
+    ~PrepareCount() { done(); }
+    PrepareCount(const PrepareCount&) = delete;
+    PrepareCount& operator=(const PrepareCount&) = delete;
+    void done() {
+        if (n_) --*n_;
+        n_ = nullptr;
+    }
+
+private:
+    std::atomic<int64_t>* n_;
+};
+
 // One request from its submission to its last byte.
 class Generation {
 public:
     Generation(ApiServer::Impl& s, net::Response& res, MonitorRecord& rec, const Params& p, Api api, std::string id,
                std::string_view model, std::string_view asked, std::string_view path, PassBase base, int64_t cap,
-               ThinkPlan think, bool forced, std::unique_ptr<Writer> writer)
+               ThinkPlan think, bool one_call, std::unique_ptr<Writer> writer)
         : s_(s), res_(res), rec_(rec), p_(p), api_(api), chat_(api != Api::completions), id_(std::move(id)),
           asked_(asked), path_(path), base_(std::move(base)), prompt_tokens_(base_.ids.size()), cap_(cap),
-          think_(std::move(think)), forced_(forced), engine_ctl_(s.engine.think_control()), writer_(std::move(writer)),
+          think_(std::move(think)), one_call_(one_call), engine_ctl_(s.engine.think_control()), writer_(std::move(writer)),
           stops_(p.stops), parser_(s.tok), utf_(s.tok) {
         created_ = static_cast<int64_t>(unix_now());
+        place_ = call_place_start(base_.ids);
         JsonOut j(head_);
         head_ = "data: ";
         j.obj().kv("id", id_).kv("object", api == Api::chat ? "chat.completion.chunk" : "text_completion.chunk");
@@ -425,12 +477,58 @@ public:
         model_ = model;
     }
 
-    // `opening`: a forced call's opening at the end of the prompt. The parser must read it as if the model wrote it;
-    // run() feeds it once the stream has begun, since [ARGS] starts the call (its first chunk goes to the client).
-    void start_parser(std::span<const chat::ToolSpec> tools, std::span<const int32_t> opening) {
-        parser_.reset(false, tools);
+    // /v1/status (Impl::taken, ended): the engine took the request. Each taken request ends exactly once: finish()
+    // counts it before the end goes out, the destructor one that finish() never reached (an exception, which
+    // net/http.h answers with a 500 while the server goes on), so none stays counted as running for ever; the
+    // destructor also writes its /metrics line (finish "error"), and RecordGuard closes its monitor record.
+    void count_taken() {
+        ++s_.taken;
+        taken_ = true;
+    }
+    // An exception that left run() while the engine still had the pass: the engine is told to stop, and the Job (the
+    // engine's Sink) lives until it says done; only then the request leaves the agents view and counts as ended.
+    ~Generation() {
+        if (job_live_) {
+            s_.engine.cancel(sid_);
+            Job::Batch b;
+            do job_->wait_take(b, 10);
+            while (!b.done);
+        }
+        if (listed_) delist(sid_);
+        count_end();
+        if (taken_ && !metrics_added_) {
+            try {
+                FinishedRequest fr;
+                fr.id = rec_.id;
+                fr.path = rec_.path;
+                fr.finish = "error";
+                fr.time = rec_.started_at;
+                fr.duration_s = unix_now() - rec_.started_at;
+                fr.prompt_tokens = static_cast<int32_t>(prompt_tokens_);
+                fr.output_tokens = static_cast<int32_t>(generated_);
+                fr.ttft_s = first_token_s_;
+                s_.metrics.add(fr);
+            } catch (...) {
+            }
+        }
+    }
+    Generation(const Generation&) = delete;
+    Generation& operator=(const Generation&) = delete;
+
+    // `opening`: a forced call's opening at the end of the prompt. The parser must read it as if the model wrote it:
+    // with the first batch of the engine's ids (feed_opening), since [ARGS] starts the call (its first chunk goes to
+    // the client after the prompt's progress, at the first token's time). A call to a name outside `tools` is a call
+    // like the others (an agent answers "unknown tool" and the model corrects itself, GitHub issue #8); the text the
+    // model wrote when the request offers no tools (none sent, or tool_choice none: the client asked for no calls),
+    // when the name is no tool name at all (chat::tool_name_like), or with --unknown-calls-as-text (0.4.12's
+    // behaviour). `forced` (tool_choice required or named): the call comes after the thinking, so a [TOOL_CALLS]
+    // written inside it is thinking text, as it is without tools (RequestSpec::think_calls).
+    void start_parser(std::span<const chat::ToolSpec> tools, std::span<const int32_t> opening, bool forced) {
+        const chat::Unknown unknown = tools.empty() || s_.cfg.unknown_calls_as_text ? chat::Unknown::text
+                                                                                    : chat::Unknown::name_like;
+        think_calls_ = !forced && !tools.empty();
+        parser_.reset(false, tools, unknown, think_calls_);
         opening_.assign(opening.begin(), opening.end());
-        for (const chat::ToolSpec& t : tools) tool_names_.emplace_back(t.name);
     }
 
     // tool_choice "required" among several tools: the model may think first (it opens nearly every reply with [THINK],
@@ -453,6 +551,8 @@ public:
         spec.cache_prompt = base_.cache_prompt;
         spec.prediction = base_.prediction;
         spec.media = base_.media;
+        spec.one_call = one_call_;
+        spec.think_calls = think_calls_;
         if (engine_ctl_ && think_.active) {
             spec.think.thinking = true;
             spec.think.budget = static_cast<int32_t>(think_.budget);
@@ -464,10 +564,20 @@ public:
         return spec;
     }
 
+    // The first pass's submission. The Generation owns the Job from here until the engine says done: a way out of
+    // run() before that (an exception) cancels the request and waits in the destructor, so the engine never writes
+    // into a freed Job.
+    Result<SlotId> submit_first() {
+        job_ = std::make_unique<Job>();
+        Result<SlotId> sid = s_.engine.submit(first_spec(), job_.get());
+        if (sid) sid_ = *sid, job_live_ = true;
+        return sid;
+    }
+
     // Runs until the engine is done with the request (all passes). Returns after the answer has been sent.
-    void run(std::unique_ptr<Job> job, SlotId sid) {
+    void run() {
         started_ = unix_now();
-        enlist(sid);
+        enlist(sid_);
         {
             std::lock_guard lock(rec_.mu);
             rec_.prompt_tokens = static_cast<int32_t>(prompt_tokens_);
@@ -487,19 +597,10 @@ public:
             }
             flush_out();
         }
-        if (!opening_.empty()) {
-            std::vector<chat::Event> events;
-            out_.clear();
-            for (int32_t id : opening_) {
-                parser_.push(id, events);
-                for (const chat::Event& e : events) on_event(e);
-            }
-            flush_out();
-        }
         last_write_ = mono_ms();
         for (;;) {
-            const bool more = run_pass(*job, sid);
-            delist(sid);
+            const bool more = run_pass(*job_, sid_);
+            delist(sid_);
             if (!more) return;
             // The next pass: the prompt, everything kept so far, and what the server wrote itself.
             std::vector<int32_t> ids = base_.ids;
@@ -522,9 +623,11 @@ public:
             spec.cache_prompt = base_.cache_prompt;
             spec.prediction = base_.prediction;
             spec.media = base_.media;   // the spans lie in the old prompt: their cells stay
+            spec.one_call = one_call_;
+            spec.think_calls = think_calls_;
             ++passes_;
-            job = std::make_unique<Job>();
-            Result<SlotId> next = s_.engine.submit(spec, job.get());
+            job_ = std::make_unique<Job>();   // the last pass's Job is done (run_pass returned after b.done)
+            Result<SlotId> next = s_.engine.submit(spec, job_.get());
             if (!next) {
                 Finish f = total_;
                 f.reason = FinishReason::error;
@@ -533,8 +636,9 @@ public:
                 finish(f);
                 return;
             }
-            sid = *next;
-            enlist(sid);
+            sid_ = *next;
+            job_live_ = true;
+            enlist(sid_);
         }
     }
 
@@ -545,16 +649,33 @@ private:
     };
     struct Call {
         std::string id, name, args;
-        bool complete = false, ended = false, foreign = false;   // foreign: a name not in the request's tools
-        uint32_t shown = 0;                                       // its index for the client (foreign calls left out)
+        bool complete = false, ended = false;
     };
 
+    void count_end() {
+        if (taken_ && !end_counted_) ++s_.ended;
+        end_counted_ = true;
+    }
+
+    // The forced opening (start_parser) through the parser, once: with the pass's first ids, or at its end if none came.
+    void feed_opening() {
+        if (opening_.empty()) return;
+        std::vector<chat::Event> events;
+        for (int32_t id : opening_) {
+            parser_.push(id, events);
+            for (const chat::Event& e : events) on_event(e);
+        }
+        opening_.clear();
+    }
+
     void enlist(SlotId sid) {
+        listed_ = true;
         std::lock_guard lock(s_.active_mu);
         s_.active[sid] = ActiveRequest{started_, std::string(path_), std::string(asked_), static_cast<int32_t>(cap_),
                                        api_ == Api::messages ? "anthropic" : api_ == Api::responses ? "responses" : "openai"};
     }
     void delist(SlotId sid) {
+        listed_ = false;
         std::lock_guard lock(s_.active_mu);
         s_.active.erase(sid);
     }
@@ -586,6 +707,7 @@ private:
                     last_progress_.processed = last_progress_.total;   // the read is over: the last one says so
                     progress_chunk(last_progress_);
                 }
+                feed_opening();
                 for (size_t i = 0; i < b.ids.size(); ++i) {
                     if (ended_ || cut_) break;
                     const int32_t id = b.ids[i];
@@ -597,38 +719,66 @@ private:
                         if (!stops_.hit()) raw_token(id);
                         continue;
                     }
-                    const bool in_think = parser_.in_thinking();
-                    if (!engine_ctl_ && think_.active && in_think && id == kEos) {
-                        // The turn ended inside the thinking: close it and let the model answer (not counted).
-                        decide(think_.close);
-                        break;
+                    const TokenInfo* info = i < b.info.size() ? &b.info[i] : nullptr;
+                    if (held_) {   // the engine went on after it (one that ignores one_call): the model's, as written
+                        held_ = false;
+                        take(kToolCalls, held_info_ ? &*held_info_ : nullptr, events);
+                        if (ended_ || cut_) break;
                     }
-                    if (call_due_ && !stops_.hit()) {   // require_call: the answer opens with [TOOL_CALLS]
-                        if (id == kToolCalls) {
-                            call_due_ = false;
-                        } else if (!in_think && id != kThink) {
-                            decide({kToolCalls});
+                    if (one_call_ && !stops_.hit() && id == kToolCalls) {
+                        // A call the client gets is open (its arguments no complete JSON value yet): this
+                        // [TOOL_CALLS] would open a second, so the reply ends before it. The engine stops here when
+                        // the call was written with [ARGS]; one written name{...} without it (the parser's fallback)
+                        // is cut here all the same, while the engine writes on until the cancel.
+                        if (parser_.call_open()) {
+                            end_first_call(events);
                             break;
                         }
+                        // Where the engine stops (RequestSpec::one_call; it never feeds this id) after calls that
+                        // went out as text: it opens the first call the client gets. Held until the pass ends (the
+                        // next pass goes on from it), so it never reaches the parser as a call without a name.
+                        if (second_call(place_, id)) {
+                            held_ = true;
+                            held_info_ = info ? std::optional<TokenInfo>(*info) : std::nullopt;
+                            continue;
+                        }
                     }
-                    ++generated_;
-                    kept_.push_back(id);
-                    if (stops_.hit()) continue;
-                    if (p_.logprobs && i < b.info.size() && id != kThink && id != kThinkEnd && id != kEos)
-                        pending_.push_back({id, b.info[i]});
-                    ended_ = parser_.push(id, events);
-                    if (in_think || parser_.in_thinking()) ++reasoning_tokens_;   // [THINK] .. [/THINK], both counted
-                    for (const chat::Event& e : events) on_event(e);
-                    if (forced_done_) {
-                        cut_ = true;   // no second call after a forced one (Basalt's rule)
-                        break;
-                    }
-                    if (!engine_ctl_ && think_.active) watch_thinking(id, in_think);
+                    take(id, info, events);
                 }
+                if (first_n_ < 0) first_n_ = generated_;
+                if (s_.cfg.ids_taken) s_.cfg.ids_taken();
+            }
+            // A cut or a stop string of this batch is cancelled at once rather than after the next wait (up to 10 ms):
+            // the engine's rounds until it sees the flag write what is dropped here
+            if ((stops_.hit() || cut_) && !cancel_sent && !b.done) {
+                s_.engine.cancel(sid);
+                cancel_sent = true;
             }
             if (b.done) {
+                job_live_ = false;   // the engine is done with the Job
+                feed_opening();      // no ids came (an error, a cancel during the read)
                 log_divergence(s_.tok, writer_ ? writer_->id() : std::string_view(id_), sid, passes_, b.finish);
                 accumulate(b.finish);
+                if (held_) {
+                    // The engine stopped at the held [TOOL_CALLS]: the model goes on from it in one more pass (its
+                    // prompt is a cache hit up to that id), if the cap leaves a token after it (a call the cap cuts
+                    // in that pass is cut as any other). With none the reply ends before it, a [TOOL_CALLS] alone
+                    // would read as a call without a name, but it counts as written: a reply that reached the cap
+                    // shows max_tokens.
+                    held_ = false;
+                    if (b.finish.reason == FinishReason::stop && generated_ + 1 < cap_ && !gone_ && !stops_.hit()) {
+                        take(kToolCalls, held_info_ ? &*held_info_ : nullptr, events);
+                        flush_out();
+                        return true;
+                    }
+                    ++generated_;
+                    if (b.finish.reason == FinishReason::stop && generated_ >= cap_) {
+                        Finish f = total_;
+                        f.reason = FinishReason::length;
+                        finish(f);
+                        return false;
+                    }
+                }
                 if (!inject_.empty() && !gone_ && !stops_.hit() && b.finish.reason != FinishReason::error) {
                     write_own();
                     if (generated_ < cap_ && !ended_) {
@@ -663,6 +813,47 @@ private:
             rec_.slot = r;
             return;
         }
+    }
+
+    // A token of the model's (or the engine's ThinkControl ids) for the reply: the thinking's ends, require_call, the
+    // parser, the one-call cut.
+    void take(int32_t id, const TokenInfo* info, std::vector<chat::Event>& events) {
+        const bool in_think = parser_.in_thinking();
+        if (!engine_ctl_ && think_.active && in_think && id == kEos) {
+            // The turn ended inside the thinking: close it and let the model answer (not counted).
+            decide(think_.close);
+            return;
+        }
+        if (call_due_ && !stops_.hit()) {   // require_call: the answer opens with [TOOL_CALLS]
+            if (id == kToolCalls && !in_think) {   // in the thinking it is thinking text (think_calls_ false)
+                call_due_ = false;
+            } else if (!in_think && id != kThink) {
+                decide({kToolCalls});
+                return;
+            }
+        }
+        ++generated_;
+        kept_.push_back(id);
+        place_ = call_place(place_, id, think_calls_);
+        if (stops_.hit()) return;
+        if (p_.logprobs && info && id != kThink && id != kThinkEnd && id != kEos) pending_.push_back({id, *info});
+        ended_ = parser_.push(id, events);
+        if (in_think || parser_.in_thinking()) ++reasoning_tokens_;   // [THINK] .. [/THINK], both counted
+        for (const chat::Event& e : events) on_event(e);
+        if (calls_done_) {
+            cut_ = true;   // no second call: a named forced call (Basalt's rule) or parallel_tool_calls false
+            return;
+        }
+        if (!engine_ctl_ && think_.active) watch_thinking(id, in_think);
+    }
+
+    // one_call, at the [TOOL_CALLS] that would open a second call after one the client gets: the first ends where the
+    // model ended it. The parser closes it as it would at that [TOOL_CALLS] (arguments that were no complete JSON
+    // value until then, a bare 42 or broken JSON, end here) and opens nothing after it.
+    void end_first_call(std::vector<chat::Event>& events) {
+        parser_.finish(chat::EndReason::stop, events);
+        for (const chat::Event& e : events) on_event(e);
+        cut_ = true;
     }
 
     // The server ends the thinking with `ids`: the rest of this pass is dropped.
@@ -700,6 +891,7 @@ private:
             if (generated_ >= cap_ || ended_) break;
             ++generated_;
             kept_.push_back(id);
+            place_ = call_place(place_, id, think_calls_);
             if (id == kToolCalls) call_due_ = false;
             const bool was_in = parser_.in_thinking();
             ended_ = parser_.push(id, events);
@@ -781,7 +973,12 @@ private:
         j.obj().kv_int("cache_n", read_.cached).kv_int("prompt_n", prompt_n).kv_num("prompt_ms", round_to(pms, 1));
         j.kv_num("prompt_per_token_ms", per_token(pms, prompt_n)).kv_num("prompt_per_second", per_second(pms, prompt_n));
         j.kv_int("predicted_n", generated_).kv_num("predicted_ms", round_to(dms, 1));
-        j.kv_num("predicted_per_token_ms", per_token(dms, generated_)).kv_num("predicted_per_second", per_second(dms, generated_));
+        // The tokens after the first batch over the time since it: that batch came with the first token (after a
+        // prompt read it can hold several ids at once), so counting it over a dms near 0 gave 500,000 tok/s and
+        // more. No rate (0) until a later batch.
+        const int64_t later = first_n_ >= 0 ? generated_ - first_n_ : 0;
+        j.kv_num("predicted_per_token_ms", later > 0 ? round_to(dms / static_cast<double>(later), 3) : 0.0);
+        j.kv_num("predicted_per_second", per_second(dms, later));
         j.end_obj();
         return s;
     }
@@ -907,7 +1104,7 @@ private:
                 emit_text(Cat::content, text);
                 break;
             }
-            case chat::EventKind::tool_start: {
+            case chat::EventKind::tool_start: {   // (calls that are text came as text: start_parser)
                 flush_stops();
                 if (calls_.size() <= e.call) calls_.resize(e.call + 1);
                 Call& c = calls_[e.call];
@@ -920,24 +1117,16 @@ private:
                     else
                         rec_.calls_cut = true;
                 }
-                // A name the request's tools do not have is no call (vLLM's grammar never lets one through): the
-                // client gets the call as the text the model wrote.
-                c.foreign = std::find(tool_names_.begin(), tool_names_.end(), c.name) == tool_names_.end();
-                if (c.foreign) {
-                    emit_text(Cat::content, "[TOOL_CALLS]" + c.name + "[ARGS]");
-                    break;
-                }
-                c.shown = shown_calls_++;   // the clients' index: calls to other names are not counted
                 if (writer_) {
-                    writer_->call_start(out_, c.shown, c.id, c.name);
+                    writer_->call_start(out_, e.call, c.id, c.name);
                     break;
                 }
-                const std::string lp = take_logprobs(Cat::call, c.shown);
+                const std::string lp = take_logprobs(Cat::call, e.call);
                 if (!p_.stream) break;
                 chunk_begin();
                 JsonOut j(out_);
                 out_ += "{\"index\": 0, \"delta\": {\"tool_calls\": [";
-                j.obj().kv_int("index", c.shown).kv("id", c.id).kv("type", "function").key("function").obj();
+                j.obj().kv_int("index", e.call).kv("id", c.id).kv("type", "function").key("function").obj();
                 j.kv("name", c.name).kv("arguments", "").end_obj().end_obj();
                 out_ += "]}, \"finish_reason\": null" + lp + "}";
                 chunk_end();
@@ -950,18 +1139,14 @@ private:
                     std::lock_guard lock(rec_.mu);
                     if (e.call < rec_.calls.size()) rec_.calls[e.call].arguments.add(e.text, kMonitorChars);
                 }
-                if (calls_[e.call].foreign) {
-                    emit_text(Cat::content, e.text);
-                    break;
-                }
                 if (writer_) {
-                    writer_->call_args(out_, calls_[e.call].shown, e.text);
+                    writer_->call_args(out_, e.call, e.text);
                     break;
                 }
-                const std::string lp = take_logprobs(Cat::call, calls_[e.call].shown);
+                const std::string lp = take_logprobs(Cat::call, e.call);
                 if (!p_.stream) break;
                 chunk_begin();
-                out_ += "{\"index\": 0, \"delta\": {\"tool_calls\": [{\"index\": " + std::to_string(calls_[e.call].shown) +
+                out_ += "{\"index\": 0, \"delta\": {\"tool_calls\": [{\"index\": " + std::to_string(e.call) +
                         ", \"function\": {\"arguments\": \"";
                 append_escaped(out_, e.text);
                 out_ += "\"}}]}, \"finish_reason\": null" + lp + "}";
@@ -971,11 +1156,10 @@ private:
             case chat::EventKind::tool_end:
                 if (calls_.size() <= e.call) break;
                 calls_[e.call].ended = true;
-                calls_[e.call].complete = e.complete && !calls_[e.call].foreign;
+                calls_[e.call].complete = e.complete;
                 calls_[e.call].args = e.text;   // the spaced json.dumps form, for the answer without streaming
-                if (calls_[e.call].foreign) break;
-                if (writer_) writer_->call_end(out_, calls_[e.call].shown, e.complete);
-                if (forced_ && e.complete) forced_done_ = true;
+                if (writer_) writer_->call_end(out_, e.call, e.complete);
+                if (one_call_ && e.complete) calls_done_ = true;
                 break;
             case chat::EventKind::end:
                 flush_stops();
@@ -1023,8 +1207,11 @@ private:
         j.kv_num("prompt_ms", round_to(f.prompt_ms, 1)).kv_num("prompt_per_token_ms", per_token(f.prompt_ms, prompt_n));
         j.kv_num("prompt_per_second", per_second(f.prompt_ms, prompt_n));
         j.kv_int("predicted_n", generated_).kv_num("predicted_ms", round_to(f.predicted_ms, 1));
-        j.kv_num("predicted_per_token_ms", per_token(f.predicted_ms, f.decoded_n));
-        j.kv_num("predicted_per_second", per_second(f.predicted_ms, f.decoded_n));
+        // llama.cpp's n / ms and ms / n, which the speed tests read, but 0 for one token: predicted_ms starts at the
+        // first token, so a one-token answer has no interval to measure over
+        const int64_t rated = f.decoded_n > 1 ? f.decoded_n : 0;
+        j.kv_num("predicted_per_token_ms", per_token(f.predicted_ms, rated));
+        j.kv_num("predicted_per_second", per_second(f.predicted_ms, rated));
         j.kv_int("draft_n", f.draft_n).kv_int("draft_n_accepted", f.draft_accepted).end_obj();
         return s;
     }
@@ -1037,6 +1224,7 @@ private:
     }
 
     void finish(const Finish& f) {   // out_ may hold the chunks of the last batch: they go out with the end
+        count_end();   // before the end goes out: a client holding its answer never finds it running
         std::vector<chat::Event> events;
         std::string reason;
         if (f.reason == FinishReason::error) {
@@ -1049,10 +1237,7 @@ private:
                 parser_.finish(er, events);
                 for (const chat::Event& e : events) on_event(e);
             }
-            reason = stops_.hit() ? "stop" : forced_done_ ? "tool_calls" : std::string(parser_.finish_reason());
-            if (reason == "tool_calls" &&
-                std::none_of(calls_.begin(), calls_.end(), [](const Call& c) { return c.ended && c.complete; }))
-                reason = "stop";   // only calls to names the tools do not have: text
+            reason = stops_.hit() ? "stop" : calls_done_ ? "tool_calls" : std::string(parser_.finish_reason());
         } else {
             piece_.clear();
             utf_.finish(piece_);
@@ -1168,6 +1353,7 @@ private:
             j.end_obj();
             if (!gone_) send_json(res_, 200, body, id_);
         }
+        if (s_.cfg.answer_sent) s_.cfg.answer_sent();
 
         // The monitor record, the /metrics line and the totals.
         const double now = unix_now();
@@ -1186,7 +1372,7 @@ private:
         FinishedRequest fr;
         fr.id = rec_.id;
         fr.path = rec_.path;
-        fr.finish = f.reason == FinishReason::cancelled && !stops_.hit() && !forced_done_ && gone_ ? "cancelled" : reason;
+        fr.finish = f.reason == FinishReason::cancelled && !stops_.hit() && !calls_done_ && gone_ ? "cancelled" : reason;
         fr.slot = f.slot;
         fr.time = rec_.started_at;
         fr.duration_s = now - rec_.started_at;
@@ -1195,7 +1381,10 @@ private:
         fr.output_tokens = static_cast<int32_t>(generated_);
         fr.prompt_ms = f.prompt_ms;
         fr.decode_ms = f.predicted_ms;
-        fr.decode_tok_s = f.predicted_ms > 0 ? f.decoded_n * 1000.0 / f.predicted_ms : 0.0;
+        // The tokens after the first over the time since it, as the slots' live tok_s: the engine's predicted_ms starts
+        // at the first token (the end of the prompt's read). A one-token answer has no such interval and gets no rate
+        // (null); n / ms made it 500,000 tok/s and more, and every short answer too fast.
+        fr.decode_tok_s = f.decoded_n > 1 && f.predicted_ms > 0 ? (f.decoded_n - 1) * 1000.0 / f.predicted_ms : -1.0;
         fr.ttft_s = first_token_s_;
         fr.drafts_offered = f.draft_n;
         fr.drafts_accepted = f.draft_accepted;
@@ -1204,6 +1393,7 @@ private:
         fr.draft_len = f.draft_n > 0 ? static_cast<double>(f.draft_accepted) /
                                            std::max(1.0, static_cast<double>(f.decoded_n - 1 - f.draft_accepted)) : 0.0;
         s_.metrics.add(fr);
+        metrics_added_ = true;
     }
 
     ApiServer::Impl& s_;
@@ -1218,7 +1408,8 @@ private:
     size_t prompt_tokens_;
     int64_t cap_;
     ThinkPlan think_;
-    bool forced_, engine_ctl_;
+    bool one_call_;   // the reply ends after its first call: tool_choice named, or parallel_tool_calls false
+    bool engine_ctl_;
     std::unique_ptr<Writer> writer_;
     int64_t created_ = 0;
     StopMatcher stops_;
@@ -1229,10 +1420,11 @@ private:
     int64_t generated_ = 0, reasoning_tokens_ = 0;
     SlotId slot_of_ = 0;   // the pass whose slot the monitor record shows
     double first_token_s_ = -1, first_token_ms_ = -1, last_write_ = 0, started_ = 0;
+    int64_t first_n_ = -1;                        // generated_ after the first batch of ids (the live rate's start)
+    bool taken_ = false, end_counted_ = false;    // /v1/status: count_taken(), count_end()
+    bool metrics_added_ = false;                // finish() wrote the /metrics line (else the destructor)
     std::string content_, reasoning_;
     std::vector<Call> calls_;
-    std::vector<std::string> tool_names_;   // the request's tools (a call to another name goes out as text)
-    uint32_t shown_calls_ = 0;
     std::vector<Pending> pending_;
     Cat last_cat_ = Cat::content;
     uint32_t last_call_ = 0;
@@ -1242,7 +1434,16 @@ private:
     int passes_ = 1;
     Finish total_;
     std::vector<int32_t> kept_, inject_, opening_;
-    bool cut_ = false, forced_done_ = false, budget_spent_ = false;
+    bool cut_ = false, calls_done_ = false, budget_spent_ = false;
+    // one_call: where the reply stands in a call, as the engine reads it (engine_api.h call_place), and a [TOOL_CALLS]
+    // the engine stopped at after calls that went out as text, held until the pass ends (with its logprobs entry)
+    CallPlace place_ = CallPlace::outside;
+    bool held_ = false;
+    std::optional<TokenInfo> held_info_;
+    bool think_calls_ = true;           // RequestSpec::think_calls (start_parser)
+    std::unique_ptr<Job> job_;          // the pass's Sink; the engine writes into it until done
+    SlotId sid_ = 0;
+    bool job_live_ = false, listed_ = false;   // the engine may still write into job_; sid_ is in s_.active
     bool call_due_ = false;   // require_call: no [TOOL_CALLS] yet
     int64_t thought_ = 0, run_n_ = 0;
     int32_t run_id_ = -1;
@@ -1287,6 +1488,8 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     const bool chat = api != Api::completions;
     const std::string_view path = api_path(api);
     std::shared_ptr<MonitorRecord> rec = monitor.open(path, arrived);
+    const RecordGuard record_guard(*rec);   // after Generation's destructor: an exception's end is closed in both
+    PrepareCount preparing_count(preparing);
     thread_local json::Document doc, translated;
     thread_local chat::Prompt prompt;
     thread_local std::string translated_text;
@@ -1295,6 +1498,7 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
                       std::string_view param = {}) {
         const std::string body = api == Api::responses ? responses_error_body(message, type, param, code)
                                                        : error_body(type, message, code, {}, !code.empty());
+        preparing_count.done();   // before the answer: a client holding it never finds it still counted
         send_json(res, status, body);
         std::lock_guard lock(rec->mu);
         rec->finished_at = unix_now();
@@ -1347,6 +1551,7 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
             if (api == Api::messages) {
                 const std::string b = R"({"type": "error", "error": {"type": "not_found_error", "message": "model: )" +
                                       std::string(m->is_string() ? "blank" : "not a string") + "\"}}";
+                preparing_count.done();
                 send_json(res, 404, b);
                 std::lock_guard lock(rec->mu);
                 rec->finished_at = unix_now();
@@ -1551,17 +1756,23 @@ void ApiServer::Impl::generate(net::Request& req, net::Response& res, Api api) {
     if (api == Api::messages) writer = make_anthropic_writer(cfg.model_id, prompt_n);
     else if (api == Api::responses) writer = make_responses_writer(sent, rinfo, cfg.model_id, prompt_n);
 
+    // One call at most: a named choice (Basalt's rule; vLLM's guided arguments make it one), or parallel_tool_calls
+    // false. tool_choice required means at least one: the model may write more, as vLLM's grammar for it allows.
+    // Without tools (none sent, or tool_choice none) every call goes out as text: nothing to cut.
+    const bool one_call = chat && !prompt.tools.empty() &&
+                          (prompt.tool_choice == chat::ToolChoice::named || !p.parallel_tool_calls);
     Generation gen(*this, res, *rec, p, api, (chat ? "chatcmpl-" : "cmpl-") + random_hex(24), cfg.model_id, asked,
-                   path, std::move(base), cap, std::move(think), forced, std::move(writer));
-    if (chat) gen.start_parser(prompt.tools, opening);
+                   path, std::move(base), cap, std::move(think), one_call, std::move(writer));
+    if (chat) gen.start_parser(prompt.tools, opening, forced);
     if (call_due) gen.require_call();
-    auto job = std::make_unique<Job>();
-    Result<SlotId> sid = engine.submit(gen.first_spec(), job.get());
+    Result<SlotId> sid = gen.submit_first();
     if (!sid) {
         refuse(503, "server_error", "the engine did not take the request: " + sid.error().message);
         return;
     }
-    gen.run(std::move(job), *sid);
+    gen.count_taken();        // before it leaves preparing: never out of both counts
+    preparing_count.done();
+    gen.run();
 }
 
 void ApiServer::Impl::count_tokens(net::Request& req, net::Response& res) {

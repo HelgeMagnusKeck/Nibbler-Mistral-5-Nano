@@ -191,7 +191,11 @@ std::string Metrics::json(std::string_view engine) const {
             j.kv_null("slot");
         j.kv_num("time", r.time).kv_num("duration_s", round_to(r.duration_s, 3)).kv("finish", r.finish);
         j.kv_int("prompt_tokens", r.prompt_tokens).kv_int("reused", r.reused).kv_int("output_tokens", r.output_tokens);
-        j.kv_num("prompt_ms", round_to(r.prompt_ms, 1)).kv_num("decode_tok_s", round_to(r.decode_tok_s, 1));
+        j.kv_num("prompt_ms", round_to(r.prompt_ms, 1));
+        if (r.decode_tok_s >= 0)
+            j.kv_num("decode_tok_s", round_to(r.decode_tok_s, 1));
+        else
+            j.kv_null("decode_tok_s");   // as Basalt: no rate rather than a made-up one
         j.kv_null("hit_rate").kv_null("pcie_share").kv_null("ssd_share");
         j.kv_int("drafts_offered", r.drafts_offered).kv_int("drafts_accepted", r.drafts_accepted);
         if (r.ttft_s >= 0)

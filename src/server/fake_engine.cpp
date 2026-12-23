@@ -16,6 +16,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <deque>
 #include <mutex>
@@ -50,6 +51,11 @@ struct Job {
     std::string salt;   // RequestSpec::cache_salt: the cache matches only conversations with the same one
     bool cache = true;  // RequestSpec::cache_prompt: false matches nothing and is not kept, as the real engine
     std::vector<int32_t> prediction;   // RequestSpec::prediction: its "kept drafts" are the reply's prefix it matches
+    // RequestSpec::one_call as the real engine honours it: a [TOOL_CALLS] in a call's arguments ends the request as a
+    // stop id, and is not kept in the cached conversation (never fed); RequestSpec::think_calls for CallPlace and the
+    // thinking's end
+    bool one_call = false, stopped_at_call = false, think_calls = true;
+    CallPlace place = CallPlace::outside;
 
     // RequestSpec::think, copied when the engine honours it.
     bool watch = false;      // ThinkControl::thinking: the thinking is watched from the model's [THINK] on
@@ -238,20 +244,24 @@ struct FakeEngine::Impl {
 #endif
     }
 
-    // A call to the tool `want` (the first tool when empty) of the prompt's [AVAILABLE_TOOLS] block, with its first
-    // required (else first) parameter set to a value of its type, as the model writes it: the name and the arguments
-    // JSON (json.dumps' spacing). False without such a tool.
-    static bool call_of(std::string_view text, std::string_view want, std::string& name, std::string& args) {
+    // A call to the tool `want` of the prompt's [AVAILABLE_TOOLS] block (when empty: the tool at `index`, counted round
+    // the list, so fake:calls=N names the tools in turn), with its first required (else first) parameter set to a value
+    // of its type, as the model writes it: the name and the arguments JSON (json.dumps' spacing). False without such a
+    // tool.
+    static bool call_of(std::string_view text, std::string_view want, std::string& name, std::string& args,
+                        int64_t index = 0) {
         const size_t at = text.rfind("[AVAILABLE_TOOLS]");
         if (at == std::string_view::npos) return false;
         const size_t b = at + 17, e = text.find("[/AVAILABLE_TOOLS]", b);
         if (e == std::string_view::npos) return false;
         json::Document doc;
         if (!doc.parse(text.substr(b, e - b))) return false;
+        if (want.empty() && doc.root().size() > 0) index %= static_cast<int64_t>(doc.root().size());
         for (const json::Value& t : doc.root().items()) {
             const json::Value& fn = t["function"].is_object() ? t["function"] : t;
             const std::string_view n = fn["name"].as_string();
             if (n.empty() || (!want.empty() && want != n)) continue;
+            if (want.empty() && index-- > 0) continue;
             const json::Value& params = fn["parameters"];
             std::string_view key;
             if (params["required"].size() > 0) key = params["required"][0].as_string();
@@ -296,11 +306,57 @@ struct FakeEngine::Impl {
         const int64_t think = directive(text, "fake:think=", 0);
         j.fail_after = directive(text, "fake:fail=", -1);
         const bool nocall = text.find("fake:nocall") != std::string::npos;
+        const int64_t calls = std::max<int64_t>(1, directive(text, "fake:calls=", 1));
+        std::string call_to;   // fake:callto=NAME: the first call names NAME, which the request need not offer
+        if (const size_t ct = text.rfind("fake:callto="); ct != std::string::npos)
+            for (size_t i = ct + 12; i < text.size() && (std::isalnum(static_cast<unsigned char>(text[i])) || text[i] == '_' ||
+                                                         text[i] == '-' || text[i] == '.'); ++i)
+                call_to += text[i];
+        // fake:args=scalar | broken: the first call's arguments are no complete JSON value (42, or JSON with a trailing
+        // comma): the parser ends such a call only at the next [TOOL_CALLS] or at the reply's end.
+        std::string first_args;
+        if (text.find("fake:args=scalar") != std::string::npos) first_args = "42";
+        else if (text.find("fake:args=broken") != std::string::npos) first_args = R"({"product": "fake",})";
+        const bool stray = text.find("fake:strayargs") != std::string::npos;   // an [ARGS] in the text before the call
+        const bool noargs = text.find("fake:noargs") != std::string::npos;     // the first call as name{...}, no [ARGS]
+        std::string think_call;   // fake:thinkcall=NAME: a call to NAME written at the start of the thinking
+        if (const size_t tc = text.rfind("fake:thinkcall="); tc != std::string::npos)
+            for (size_t i = tc + 15; i < text.size() && (std::isalnum(static_cast<unsigned char>(text[i])) || text[i] == '_'); ++i)
+                think_call += text[i];
+        // The calls after the first: [TOOL_CALLS]name[ARGS]{...} to the next tools in turn.
+        const auto more_calls = [&](int64_t from) {
+            for (int64_t k = from; k < calls; ++k) {
+                std::string name, args;
+                if (!call_of(text, {}, name, args, k)) return;
+                j.head.push_back(kToolCalls);
+                tok.encode(name, j.head);
+                j.head.push_back(kArgs);
+                tok.encode(args, j.head);
+            }
+        };
+        // The first call's name and arguments: to the first tool, or fake:callto's name with no arguments.
+        const auto first_call = [&](std::string& name, std::string& args) {
+            if (call_to.empty()) {
+                if (!call_of(text, {}, name, args)) return false;
+                if (!first_args.empty()) args = first_args;
+                return true;
+            }
+            if (text.find("[AVAILABLE_TOOLS]") == std::string::npos) return false;
+            name = call_to;
+            args = "{}";
+            return true;
+        };
 
         size_t turn = j.prompt.size();
         while (turn > 0 && j.prompt[turn - 1] != kInstEnd && j.prompt[turn - 1] != kToolResultsEnd) --turn;
         const bool user = turn > 0 && j.prompt[turn - 1] == kInstEnd;
         const std::span<const int32_t> tail(j.prompt.data() + turn, j.prompt.size() - turn);
+        // The turn's calls so far: the [TOOL_CALLS] after its last [/THINK] (one before it was thinking text,
+        // RequestSpec::think_calls false; a call in the thinking ends it, and no [/THINK] follows).
+        const auto calls_so_far = [&] {
+            const auto from = std::find(tail.rbegin(), tail.rend(), kThinkEnd).base();
+            return static_cast<int64_t>(std::count(from, tail.end(), kToolCalls));
+        };
         // The model thinks at effort high and max (the settings the encoder wrote), not at low.
         const size_t settings = text.rfind("[MODEL_SETTINGS]");
         const bool effort_high = settings != std::string::npos &&
@@ -313,16 +369,25 @@ struct FakeEngine::Impl {
             while (open > 0 && tail[open - 1] != kToolCalls) --open;
             std::string want;
             if (open > 0) tok.decode(tail.subspan(open, tail.size() - 1 - open), want);
+            const int64_t k = calls_so_far() - 1;   // its index
             std::string name, args;
-            if (call_of(text, want, name, args)) tok.encode(args, j.head);
+            if (call_of(text, want, name, args)) {
+                if (k <= 0 && !first_args.empty()) args = first_args;
+                tok.encode(args, j.head);
+                more_calls(std::max<int64_t>(1, k + 1));
+            }
             return;
         }
-        if (!tail.empty() && tail.back() == kToolCalls) {   // "[TOOL_CALLS]" alone: a call to any tool
+        // "[TOOL_CALLS]" alone: the next call of the plan (a pass before may have written the first ones: the server's
+        // pass after calls that went out as text goes on from the [TOOL_CALLS] the engine stopped at)
+        if (!tail.empty() && tail.back() == kToolCalls) {
+            const int64_t k = calls_so_far() - 1;
             std::string name, args;
-            if (call_of(text, {}, name, args)) {
+            if (k == 0 ? first_call(name, args) : call_of(text, {}, name, args, k)) {
                 tok.encode(name, j.head);
                 j.head.push_back(kArgs);
                 tok.encode(args, j.head);
+                more_calls(k + 1);
             }
             return;
         }
@@ -330,6 +395,12 @@ struct FakeEngine::Impl {
         // Thinking in a fresh turn at effort high (a turn a pass before continued has thought already).
         if (tail.empty() && effort_high) {
             j.head.push_back(kThink);
+            if (!think_call.empty()) {
+                j.head.push_back(kToolCalls);
+                tok.encode(think_call, j.head);
+                j.head.push_back(kArgs);
+                tok.encode("{}", j.head);
+            }
             if (think > 0) {
                 for (int64_t k = 0; k < think; ++k) j.head.push_back(cycle_ids[static_cast<size_t>(k) % cycle_ids.size()]);
             } else {
@@ -354,11 +425,16 @@ struct FakeEngine::Impl {
                               std::find(tail.begin(), tail.end(), kThinkEnd) == tail.end();
         if (user && !nocall && !own_text) {
             std::string name, args;
-            if (call_of(text, {}, name, args)) {
+            if (first_call(name, args)) {
+                if (stray) {
+                    tok.encode("Plan:", j.head);
+                    j.head.push_back(kArgs);
+                }
                 j.head.push_back(kToolCalls);
                 tok.encode(name, j.head);
-                j.head.push_back(kArgs);
+                if (!noargs) j.head.push_back(kArgs);
                 tok.encode(args, j.head);
+                more_calls(1);
                 return;
             }
         }
@@ -427,6 +503,7 @@ struct FakeEngine::Impl {
             std::vector<int32_t> conv = j.prompt;
             for (int32_t id : j.written)
                 if (id != kEos) conv.push_back(id);
+            if (j.stopped_at_call) conv.pop_back();   // the [TOOL_CALLS] that ended it: the real engine never feeds it
             conversations.push_front(Conversation{j.salt, std::move(conv), static_cast<int32_t>(j.prompt.size())});
             while (conversations.size() > static_cast<size_t>(std::max(1, opt.cache_conversations))) {
                 conversations.pop_back();
@@ -437,6 +514,8 @@ struct FakeEngine::Impl {
             std::lock_guard lock(mu);
             by_id.erase(j.id);
             ++counters.finished;
+            for (FakeEngine::Seen& v : seen)
+                if (v.request == j.id) v.written = j.emitted, v.stopped_at_call = j.stopped_at_call;
             if (why == FinishReason::cancelled) {
                 ++counters.cancelled;
                 if (j.cancel_at > 0) counters.last_cancel_ms = now - j.cancel_at;
@@ -466,8 +545,8 @@ struct FakeEngine::Impl {
         j.pos = -1;
     }
 
-    // ThinkControl for a planned id (engine_api.h): inside the thinking from the model's [THINK] to its [/THINK] or
-    // [TOOL_CALLS]. True: the id is not written (an end token).
+    // ThinkControl for a planned id (engine_api.h): inside the thinking from the model's [THINK] to its [/THINK] or a
+    // [TOOL_CALLS] that may start a call there (RequestSpec::think_calls). True: the id is not written (an end token).
     bool think_step(Job& j, int32_t id) {
         auto put = [&](const std::vector<int32_t>& a) {
             j.inject.insert(j.inject.end(), a.begin(), a.end());
@@ -492,7 +571,7 @@ struct FakeEngine::Impl {
             ++j.pos;
             return true;
         }
-        if (id == kThinkEnd || id == kToolCalls) {
+        if (id == kThinkEnd || (id == kToolCalls && j.think_calls)) {
             j.in_think = false;
             return false;
         }
@@ -507,6 +586,16 @@ struct FakeEngine::Impl {
             put(j.close);
             skip_thinking(j, j.pos + 1);
         }
+        return false;
+    }
+
+    // RequestSpec::one_call after id was written: true when it starts a second call (the request ends with it)
+    static bool ends_call(Job& j, int32_t id) {
+        if (j.one_call && second_call(j.place, id)) {
+            j.stopped_at_call = true;
+            return true;
+        }
+        j.place = call_place(j.place, id, j.think_calls);
         return false;
     }
 
@@ -532,6 +621,11 @@ struct FakeEngine::Impl {
                 j.written.push_back(ids[n]);
                 ++n;
                 ++j.emitted;
+                if (ends_call(j, ids[n - 1])) {
+                    over = true;
+                    end = FinishReason::stop;
+                    break;
+                }
                 continue;
             }
             const int32_t id = j.at(j.pos);
@@ -555,7 +649,7 @@ struct FakeEngine::Impl {
             ++j.emitted;
             ++j.pos;
             j.written.push_back(id);
-            if (id == kEos || std::find(j.stop_ids.begin(), j.stop_ids.end(), id) != j.stop_ids.end()) {
+            if (id == kEos || std::find(j.stop_ids.begin(), j.stop_ids.end(), id) != j.stop_ids.end() || ends_call(j, id)) {
                 over = true;
                 end = FinishReason::stop;
                 break;
@@ -808,7 +902,12 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
     seen.cache_prompt = spec.cache_prompt;
     j->prediction.assign(spec.prediction.begin(), spec.prediction.end());
     seen.prediction = j->prediction;
-    if (impl_->opt.think_control) {   // ThinkControl::after is left out: the server never sets it
+    seen.one_call = spec.one_call;
+    seen.think_calls = spec.think_calls;
+    j->one_call = spec.one_call && !impl_->opt.ignore_one_call;
+    j->think_calls = spec.think_calls;
+    j->place = call_place_start(spec.ids);
+    if (impl_->opt.think_control) {   // ThinkControl::after is left out: a planned call follows its [/THINK] anyway
         const ThinkControl& t = spec.think;
         j->watch = t.thinking;
         j->budget = t.budget;
@@ -826,6 +925,7 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
         impl_->by_id[id] = j.get();
         ++impl_->counters.submitted;
         impl_->incoming.push_back(std::move(j));
+        seen.request = id;
         impl_->seen.push_back(std::move(seen));
         if (impl_->seen.size() > 64) impl_->seen.pop_front();
     }

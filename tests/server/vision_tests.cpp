@@ -1,7 +1,8 @@
 // vision_tests.cpp - pictures for Mistral 5 Nano with the CPU fake encoder: /health, /props and /v1/models say images
 // (no video); a picture in each family (chat data URL, Messages base64, Responses input_image, an earlier turn, a tool
 // result) reaches the engine as Mistral's image tokens ([IMG] x columns and [IMG_BREAK] per row, [IMG_END]) with its
-// rows; count_tokens counts them; videos, file ids, pictures in assistant messages and with --no-vision are refused.
+// rows; count_tokens counts them; videos, file ids, pictures in assistant messages and with --no-vision are refused,
+// and with fetching on, a URL to this machine without --image-fetch-private.
 #include <cstring>
 
 #include "tests/server/check.h"
@@ -202,9 +203,24 @@ void test_vision(const text::Tokenizer& tok, const std::string& repo) {
         expect(!h["images"].as_bool() && x.status == 400 && error_message(x.body).find("--no-vision") != std::string::npos,
                "no-vision: HTTP %d %s", x.status, x.body.substr(0, 200).c_str());
     }
+    {
+        // fetching on, as the server starts by default: a URL that names this machine is refused with the guard's
+        // sentence before any connection (port 9 has no listener, so a fetch that got through would fail otherwise)
+        ServerConfig on = cfg;
+        on.vision.image_fetch = true;
+        Rig rig(tok, fo, on, true);
+        const uint64_t sub0 = rig.engine->counters().submitted;
+        const HttpResult x = rig.post(chat, chat_part(R"({"type": "image_url", "image_url": {"url": "http://127.0.0.1:9/internal.png"}})"));
+        const std::string why = x.status == 400 ? error_message(x.body) : std::string();
+        ++refused;
+        expect(why.find("the URL could not be fetched: 127.0.0.1 is not a public address; --image-fetch-private allows it") !=
+                       std::string::npos &&
+                   rig.engine->counters().submitted == sub0,
+               "private URL: HTTP %d %s", x.status, x.body.substr(0, 240).c_str());
+    }
     clock.report("vision", std::to_string(accepted) + " pictures accepted with Mistral's image tokens, " + std::to_string(refused) +
-                               " refused (video, URLs without fetching, file ids, assistant, broken, --no-vision); keys, "
-                               "count_tokens, the picture first");
+                               " refused (video, URLs without fetching, file ids, assistant, broken, --no-vision, a "
+                               "private URL); keys, count_tokens, the picture first");
 }
 
 }  // namespace fp4::server::test

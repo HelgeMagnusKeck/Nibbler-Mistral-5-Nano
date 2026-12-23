@@ -33,6 +33,13 @@ __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t v) {
     asm("{ .reg .b16 h; cvt.u16.u32 h, %1; cvt.rn.f16x2.e4m3x2 %0, h; }" : "=r"(d) : "r"(v));
     return d;
 }
+// The reverse: two f16 to two E4M3 bytes (low half -> byte 0), rounded to nearest; exact for the E4M3 powers of two
+// (src/nano option expert_s2's scales).
+__device__ __forceinline__ uint32_t f16x2_to_e4m3x2(uint32_t v) {
+    uint32_t d;
+    asm("{ .reg .b16 h; cvt.rn.satfinite.e4m3x2.f16x2 h, %1; cvt.u32.u16 %0, h; }" : "=r"(d) : "r"(v));
+    return d;
+}
 // f16x2 product, round to nearest. Code times scale is exact here (at most 6 significant bits, S05 4.2).
 __device__ __forceinline__ uint32_t hmul2(uint32_t a, uint32_t b) {
     uint32_t d;

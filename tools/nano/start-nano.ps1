@@ -27,14 +27,22 @@
 #   start-nano.ps1 -Kv8                 the attention caches' K|V in the trained FP8 form (528 instead of 1,024 bytes
 #                                      per layer and token: more context per slot; --kv8)
 #   start-nano.ps1 -MoeSparse          the routed experts' w2 read only the hidden units in use (--moe-sparse)
+#   start-nano.ps1 -MoeSparse -NoExpertS2  their block scales as E4M3 bytes instead of 2-bit steps (--no-expert-s2;
+#                                      the same numbers, 4.6 GiB more memory, slower expert products)
 #   start-nano.ps1 -Trunk4 -PromptT4x2 prompt chunks' NVFP4 block linears on two-term FP4 rows instead of 16-bit rows
 #                                      (FP4 tensor cores: faster reading; --prompt-t4x2; only with -Trunk4)
 #   start-nano.ps1 -Slots 2            requests at once (default 4)
 #   start-nano.ps1 -Ctx 32768          context per request (default 131,072, fitted to the free GPU memory; caches:
 #                                      ctx x slots x about 9 KiB)
+#   start-nano.ps1 -Ctx 32768 -CtxStrict   the server stops when that context does not fit instead of taking a
+#                                      smaller one (--ctx-strict)
 #   start-nano.ps1 -Mtp 2 -MtpHot 32768  MTP drafts: 2 per round, scored over 32,768 frequent ids (options, default off)
+#   start-nano.ps1 -Best -Mtp 3 -MtpAuto  MTP drafts 0..3 per round, chosen from the drafts' probability and the
+#                                      measured costs (--mtp-auto, lever 56; option, default off)
 #   start-nano.ps1 -Copy 16           copy drafts: up to 16 per round where the text repeats earlier text (rewrites,
 #                                      edits; option, default off)
+#   start-nano.ps1 -Best -CopyWide 128  with -Copy 16 or more: a confirmed copy may verify 64 or 128 rows in one round
+#                                      (--copy-wide, lever 15; option, default off)
 #   start-nano.ps1 -SnapStride 8192    conversation cache: also a snapshot every 8,192 tokens of a long read and one
 #                                      where a prompt leaves the cached one (a new question on the same document)
 #   start-nano.ps1 -Snapshots 4        conversation cache: state snapshots per slot (0: the server's 2; 28.4 MB each)
@@ -64,15 +72,19 @@ param(
     [switch]$PromptMoe4,        # prompt chunks' routed experts on two-term FP4 rows (option, default off)
     [switch]$Kv8,               # attention K|V caches in FP8 (option, default off)
     [switch]$MoeSparse,         # routed experts' w2 over the hidden units in use (option, default off)
+    [switch]$NoExpertS2,        # with -MoeSparse: the experts' scales as E4M3 bytes, not 2-bit steps (default: 2-bit)
     [switch]$PromptT4x2,        # with -Trunk4: prompt chunks' NVFP4 block linears on two-term FP4 rows (option, default off)
     [int]$Mtp = 0,              # MTP draft tokens per round (0..3; 0 off)
     [int]$MtpHot = 0,           # with -Mtp: drafts over this many frequent ids (0: the whole head)
+    [switch]$MtpAuto,           # with -Mtp: drafts per round 0..Mtp from their probability (option, default off)
     [int]$Copy = 0,             # copy drafts per round at most (2..32; 0 off)
+    [int]$CopyWide = 0,         # with -Copy 16+: wide copy windows of up to 64 or 128 rows (0 off)
     [int]$SnapStride = 0,       # conversation cache: a snapshot every this many tokens of a read (0 off)
     [int]$Snapshots = 0,        # conversation cache: snapshots per slot (0: the server's default, 2)
     [int]$PromptChunk = 0,      # prompt rows per pass (0: the engine's default; at most 16384)
     [int]$PromptBudget = 0,     # prompt rows per round while other requests write (0: a whole chunk)
     [switch]$NoCache,           # no conversation cache
+    [switch]$CtxStrict,         # a -Ctx that does not fit stops the server instead of a smaller context
     [switch]$Best,              # every measured speed option; options given as well win
     [switch]$Hidden,            # no window (default: a minimized one that stays open if the server ends)
     [switch]$Fake,
@@ -154,6 +166,7 @@ if (-not $Fake) {
 $shell = if (Get-Command pwsh -ErrorAction SilentlyContinue) { 'pwsh' } else { 'powershell' }
 $serverArgs = "--port $Port --slots $Slots --host $Listen --models $(Q $Models)"
 if ($Ctx -gt 0) { $serverArgs += " --ctx $Ctx" }
+if ($CtxStrict) { $serverArgs += ' --ctx-strict' }
 if ($ApiKey) { $serverArgs += " --api-key $(Q $ApiKey)" }
 if ($Trunk8) { $serverArgs += ' --trunk8' }
 if ($Head8) { $serverArgs += ' --head8' }
@@ -163,7 +176,9 @@ if ($Trunk4 -and $Trunk4Skip) { $serverArgs += " --trunk4-skip $Trunk4Skip" }
 if ($Trunk4 -and $Trunk4File) { $serverArgs += " --trunk4-file $(Q $Trunk4File)" }
 if ($Mtp -gt 0) { $serverArgs += " --mtp $Mtp" }
 if ($Mtp -gt 0 -and $MtpHot -gt 0) { $serverArgs += " --mtp-hot $MtpHot" }
+if ($Mtp -gt 0 -and $MtpAuto) { $serverArgs += " --mtp-auto" }
 if ($Copy -gt 0) { $serverArgs += " --copy $Copy" }
+if ($Copy -gt 0 -and $CopyWide -gt 0) { $serverArgs += " --copy-wide $CopyWide" }
 if ($SnapStride -gt 0) { $serverArgs += " --snap-stride $SnapStride" }
 if ($Snapshots -gt 0) { $serverArgs += " --snapshots $Snapshots" }
 if ($PromptChunk -gt 0) { $serverArgs += " --prompt-chunk $PromptChunk" }
@@ -174,6 +189,7 @@ if ($PromptMoe4) { $serverArgs += " --prompt-moe4" }
 if ($PromptT4x2) { $serverArgs += " --prompt-t4x2" }
 if ($Kv8) { $serverArgs += " --kv8" }
 if ($MoeSparse) { $serverArgs += " --moe-sparse" }
+if ($NoExpertS2) { $serverArgs += " --no-expert-s2" }
 if ($NoCache) { $serverArgs += ' --no-cache' }
 if ($Fake) { $serverArgs = '--fake ' + $serverArgs }
 $title = "Nibbler Nano :$Port"
@@ -197,9 +213,9 @@ if ($NoK8Tma) { Write-Host "  no k8 tma: prompt_a8 2's products on the tiles bef
 if ($PromptMoe4) { Write-Host "  prompt_moe4: the prompt's routed experts on two-term FP4 rows" }
 if ($PromptT4x2) { Write-Host "  prompt_t4x2: the prompt's NVFP4 block linears on two-term FP4 rows$(if (-not $Trunk4) { ' - needs -Trunk4, off without it' })" }
 if ($Kv8) { Write-Host "  kv8: FP8 K|V caches" }
-if ($MoeSparse) { Write-Host "  moe_sparse: expert w2 over the hidden units in use" }
-if ($Mtp -gt 0) { Write-Host "  MTP: $Mtp drafts per round$(if ($MtpHot -gt 0) { ", over $MtpHot hot ids" })" }
-if ($Copy -gt 0) { Write-Host "  copy drafts: up to $Copy per round" }
+if ($MoeSparse) { Write-Host "  moe_sparse: expert w2 over the hidden units in use$(if ($NoExpertS2) { ', E4M3 expert scales' } else { ', 2-bit expert scales' })" }
+if ($Mtp -gt 0) { Write-Host "  MTP: $(if ($MtpAuto) { "0..$Mtp drafts per round by their probability" } else { "$Mtp drafts per round" })$(if ($MtpHot -gt 0) { ", over $MtpHot hot ids" })" }
+if ($Copy -gt 0) { Write-Host "  copy drafts: up to $Copy per round$(if ($CopyWide -gt 0) { ", wide windows up to $CopyWide rows" })" }
 if ($Fake) { Write-Host '  FAKE ENGINE' -ForegroundColor Yellow }
 $shellArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass')
 if (-not $Hidden) { $shellArgs += '-NoExit' }   # a hidden window that stayed would be left forever

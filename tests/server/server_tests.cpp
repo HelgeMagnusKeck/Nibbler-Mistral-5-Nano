@@ -2,7 +2,7 @@
 // tokens (the tokenizer from the checkpoint folder: NIBBLER_MODEL_DIR, else D:/Models/Mistral-5-Nano-95B-A7B-Preview).
 // usage: server_tests [model dir] [golden] [routes] [errors] [stream] [cancel] [parallel] [curl] [dialects] [details]
 //        [order] [think] [security] [curl2] [agents] [dashboard] [vision] [modelview] [salt] [nocache] [prediction]
-//        [divergence]
+//        [divergence] [toolrules] [fetchguard]
 //        (none: all)
 #include <cstdlib>
 #include <cstring>
@@ -14,8 +14,9 @@ int main(int argc, char** argv) {
     using namespace fp4::server::test;
     const char* names[] = {"golden", "routes",  "errors", "stream", "cancel",   "parallel", "curl",
                            "dialects", "details", "order", "think", "security", "curl2", "agents", "dashboard", "vision",
-                           "modelview", "salt", "nocache", "prediction", "divergence"};
-    constexpr int kSections = 21;
+                           "modelview", "salt", "nocache", "prediction", "divergence", "toolrules",
+                           "fetchguard"};
+    constexpr int kSections = 23;
     bool want[kSections] = {};
     bool any = false;
     const char* env = std::getenv("NIBBLER_MODEL_DIR");
@@ -58,6 +59,8 @@ int main(int argc, char** argv) {
     if (want[18]) test_cache_prompt(tok);
     if (want[19]) test_prediction(tok);
     if (want[20]) test_cache_divergence(tok);
+    if (want[21]) test_tool_rules(tok);
+    if (want[22]) test_fetch_guard();
     std::printf("server_tests: %lld checks, %lld failed (%.1f s)\n", g_tally.checks, g_tally.fails, (now_ms() - t0) / 1000);
     return g_tally.fails == 0 ? 0 : 1;
 }

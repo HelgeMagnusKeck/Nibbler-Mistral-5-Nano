@@ -1195,7 +1195,10 @@ private:
         fr.output_tokens = static_cast<int32_t>(generated_);
         fr.prompt_ms = f.prompt_ms;
         fr.decode_ms = f.predicted_ms;
-        fr.decode_tok_s = f.predicted_ms > 0 ? f.decoded_n * 1000.0 / f.predicted_ms : 0.0;
+        // The tokens after the first over the time since it (the first token ends the prompt's read; predicted_ms
+        // starts there), as the slots' live tok_s: a one-token answer has no interval and no rate (it showed
+        // 500,000 tok/s and more, issue #8), so 0, which the dashboard shows as none.
+        fr.decode_tok_s = f.decoded_n > 1 && f.predicted_ms > 0 ? (f.decoded_n - 1) * 1000.0 / f.predicted_ms : 0.0;
         fr.ttft_s = first_token_s_;
         fr.drafts_offered = f.draft_n;
         fr.drafts_accepted = f.draft_accepted;

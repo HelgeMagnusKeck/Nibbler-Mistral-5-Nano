@@ -188,6 +188,13 @@ void test_routes(const text::Tokenizer& tok, const std::string& repo) {
                m["requests"][0]["duration_s"].is_number() && m["requests"][0]["output_tokens"].as_int64() == 3 &&
                m["requests"][0].find("decode_tok_s"),
            "metrics: %s", r.body.substr(0, 400).c_str());
+    // decode_tok_s: none for a one-token answer, which has no interval to measure a rate over
+    r = rig.post("/v1/completions", R"({"prompt": "one token", "max_tokens": 1})");
+    J m1(rig.get("/metrics").body);
+    expect(r.status == 200 && m1["requests"][0]["output_tokens"].as_int64() == 1 && m1["requests"][0]["decode_tok_s"].as_double() == 0 &&
+               m1["requests"][1]["decode_tok_s"].as_double() > 0,
+           "metrics: decode_tok_s 0 for one token, %g for %lld: %s", m1["requests"][1]["decode_tok_s"].as_double(),
+           static_cast<long long>(m1["requests"][1]["output_tokens"].as_int64()), r.body.substr(0, 200).c_str());
 
     // With a key: every route but /health needs it.
     {

@@ -23,7 +23,7 @@ By hand
   3. In a terminal in the unpacked folder:
 
      bin\nibbler.exe --models D:\Models\Mistral-5-Nano --port 8086 --slots 8 --ctx 262144 --trunk8 --head8
-         --head-screen --prompt-a8 2 --prompt-moe4 --prompt-t4x2 --kv8 --moe-sparse --mtp 1 --mtp-hot 32768
+         --head-screen --prompt-a8 2 --prompt-moe4 --kv8 --moe-sparse --mtp 1 --mtp-hot 32768
          --copy 32 --snapshots 3 --snap-stride 8192
 
      (one line; these are the Nibbler App's settings). The server answers on http://127.0.0.1:8086 with the
@@ -32,6 +32,9 @@ By hand
   Pictures: the server reads them with Mistral 5's own image encoder (its 3.1 GiB of weights in host memory,
   0.8 GiB of GPU memory). --no-vision leaves the encoder out, and the engine gives that memory to the context
   (with the settings above in a 64 GiB GPU share: 135,168 tokens a slot instead of 114,688).
+  The server reads JPEG, PNG, BMP and GIF itself. WebP and other formats need FFmpeg: ffmpeg.exe and ffprobe.exe
+  on the PATH (install FFmpeg and add its bin folder to the PATH), else such a picture is refused with "not a
+  JPEG, PNG, BMP or GIF, and ffprobe is not on PATH". Browsers and chat apps often send WebP. Video is not served.
   bin\nibbler.exe --help lists every option.
 
 Files

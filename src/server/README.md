@@ -148,7 +148,8 @@ the context 400 `context_length_exceeded`, `logit_bias` 400, a malformed `respon
 
 Pictures in user messages and tool results, in all three families (chat `image_url`, Anthropic `image` with a base64
 or url source, Responses `input_image`), as the Qwen server took them (vision.h): bytes from data: URLs, base64 and
-http(s) URLs (`--no-image-fetch` refuses URLs), decoded by src/media, the encoder's rows from the embedding cache
+http(s) URLs (`--no-image-fetch` refuses URLs; on Linux they are fetched from public addresses only, checked on the
+address each connection is made to, unless `--image-fetch-private`: fetch_guard.h), decoded by src/media, the encoder's rows from the embedding cache
 (`--image-cache-mib`, 256; 6 KiB a row) or from the encoder. The encoder is Mistral 5's own (src/vision/pixtral.h:
 the Pixtral encoder of params.json's vision_encoder, its 2 x 2 patch merger and the adapter into the LM's 3072),
 loaded before the engine; `--no-vision` leaves it out.

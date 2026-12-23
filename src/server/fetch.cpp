@@ -3,6 +3,11 @@
 // list with a map into it, and failed URLs with their error and expiry in another; one short lock around each
 // lookup and each insert, never around a download. On Linux the download is fetch_linux.cpp (libcurl); the cache
 // and the failures are this file on both systems.
+// FetchLimits::private_addresses is not applied here: WinHTTP connects to any address, as before. WinHTTP has no
+// hook between its name lookup and its connect, and it follows redirects itself, so the check of fetch_linux.cpp
+// (every hop, the address connected to) would need the redirects followed by hand and the connected address
+// checked before the request is sent; until that is done and tested on Windows, --no-image-fetch is the way to keep
+// a Windows server reachable by others from fetching inside its network.
 #include "src/server/fetch.h"
 
 #ifdef _WIN32

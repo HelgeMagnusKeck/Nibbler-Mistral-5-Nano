@@ -2,16 +2,33 @@
 // thread, so the waits are ours: every wait (name lookup, connect, TLS, the answer's head, each read) gets the phase
 // limit or what is left of the total, as the WinHTTP side gives its waits. Redirects are followed here, one request
 // per hop, so WinHTTP's rule (never from https to http, at most max_redirects) holds on every hop.
+//
+// Addresses (fetch_guard.h), unless FetchLimits::private_addresses: every hop is checked where its connection is
+// made. Without a proxy, libcurl's open-socket callback sees each address it is about to connect to, after the name
+// lookup (and for each address it tries), and refuses the ones that are not public, so a name that resolves to
+// 127.0.0.1, or to another address the second time it is looked up, is refused too. With a proxy the connection is
+// the proxy's: the proxy is the machine owner's choice (http_proxy and the rest), so its address is not checked,
+// and the URL's host is checked as written (an address, or a localhost name) before the request; a name is looked
+// up by the proxy, which this server cannot see, so behind a proxy its own rules decide what a name reaches (or
+// no_proxy keeps the fetch direct and fully checked). To know which of the two a hop is, the proxy is chosen here
+// with libcurl's rules (fetch_guard.h proxy_for) and given to libcurl, never left to its own lookup.
 #include "src/server/fetch_linux.h"
 
+#include <arpa/inet.h>
 #include <curl/curl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <format>
 #include <mutex>
 #include <string>
+
+#include "src/server/fetch_guard.h"
 
 namespace fp4::server {
 
@@ -91,7 +108,40 @@ struct Hop {
     int64_t declared = -1;      // Content-Length of the head being read, -1: none
     bool redirect = false;      // the head read last is a redirect's: its body is not kept
     std::string error;          // set by a callback that ends the transfer
+    std::string refused;        // the first address the open-socket callback refused, and why
 };
+
+std::string refusal(std::string_view address, AddressKind kind) {
+    return std::format("it leads to {}, a {} address, and this server fetches from public addresses only (it was "
+                       "not started with --image-fetch-private)",
+                       address, address_kind_name(kind));
+}
+
+// libcurl's open-socket callback (no proxy, private addresses refused): the address it is about to connect to,
+// after the name lookup. CURL_SOCKET_BAD makes libcurl try the name's next address, or fail to connect.
+curl_socket_t open_public_socket(void* user, curlsocktype purpose, curl_sockaddr* a) {
+    Hop& hop = *static_cast<Hop*>(user);
+    // a->addr is declared a sockaddr, and libcurl keeps room for a sockaddr_in6 behind it
+    sockaddr_storage ss{};
+    std::memcpy(&ss, reinterpret_cast<const char*>(a) + offsetof(curl_sockaddr, addr),
+                std::min<size_t>(a->addrlen, sizeof ss));
+    AddressKind kind = AddressKind::kReserved;
+    char text[INET6_ADDRSTRLEN] = "an address of another family";
+    if (a->family == AF_INET && a->addrlen >= sizeof(sockaddr_in)) {
+        const auto& in = reinterpret_cast<const sockaddr_in&>(ss);
+        kind = ipv4_kind(reinterpret_cast<const uint8_t*>(&in.sin_addr));
+        inet_ntop(AF_INET, &in.sin_addr, text, sizeof text);
+    } else if (a->family == AF_INET6 && a->addrlen >= sizeof(sockaddr_in6)) {
+        const auto& in6 = reinterpret_cast<const sockaddr_in6&>(ss);
+        kind = ipv6_kind(reinterpret_cast<const uint8_t*>(&in6.sin6_addr));
+        inet_ntop(AF_INET6, &in6.sin6_addr, text, sizeof text);
+    }
+    if (purpose != CURLSOCKTYPE_IPCXN || kind != AddressKind::kPublic) {
+        if (hop.refused.empty()) hop.refused = refusal(text, kind);
+        return CURL_SOCKET_BAD;
+    }
+    return socket(a->family, a->socktype | SOCK_CLOEXEC, a->protocol);
+}
 
 // A head arrives line by line; an empty line ends it. What WinHTTP's caller checks after the head is checked here,
 // before a byte of the body is read: the status first, then a declared length over the limit.
@@ -267,6 +317,24 @@ Result<std::vector<uint8_t>> fetch_download(FetchSession& session, std::string_v
         curl_easy_setopt(h.easy, CURLOPT_WRITEDATA, &hop);
         // The proxy is the one of the environment (http_proxy, https_proxy, no_proxy), libcurl's default: what
         // other programs on a Linux system use, as the WinHTTP side uses the Windows proxy settings.
+        if (!lim.private_addresses) {
+            // Chosen here with libcurl's rules and set ("" for none), so it is known whether this hop connects to
+            // the URL's host (then every address is checked) or to a proxy (then the host as written).
+            Url u;
+            if (!u.h || curl_url_set(u.h, CURLUPART_URL, current.c_str(), 0) != CURLUE_OK) return fail("the URL is not valid");
+            const std::string host = u.part(CURLUPART_HOST);
+            const std::string proxy = proxy_for(u.part(CURLUPART_SCHEME), host, [](const char* name) { return std::getenv(name); });
+            curl_easy_setopt(h.easy, CURLOPT_PROXY, proxy.c_str());
+            if (proxy.empty()) {
+                curl_easy_setopt(h.easy, CURLOPT_OPENSOCKETFUNCTION, open_public_socket);
+                curl_easy_setopt(h.easy, CURLOPT_OPENSOCKETDATA, &hop);
+            } else if (localhost_name(host)) {
+                return fail("it names {}, this machine, and this server fetches from public addresses only (it was "
+                            "not started with --image-fetch-private)", host);
+            } else if (const auto kind = host_address_kind(host); kind && *kind != AddressKind::kPublic) {
+                return fail("{}", refusal(host, *kind));
+            }
+        }
 
         if (curl_multi_add_handle(h.multi, h.easy) != CURLM_OK) return fail("libcurl could not start");
         struct Remove {   // taking the request off the multi handle ends a transfer that is still running
@@ -300,6 +368,7 @@ Result<std::vector<uint8_t>> fetch_download(FetchSession& session, std::string_v
             curl_multi_poll(h.multi, nullptr, 0, static_cast<int>(std::min(total_left, phase_left)) + 1, nullptr);
         }
         if (!hop.error.empty()) return std::unexpected(Error{std::move(hop.error)});
+        if (result != CURLE_OK && !hop.refused.empty()) return std::unexpected(Error{std::move(hop.refused)});
         if (result != CURLE_OK) return fail("{}", why(result, lim));
         if (ms_since(t0) > lim.total_ms) return too_long_error();
 

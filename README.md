@@ -26,7 +26,10 @@ and Anthropic APIs, the conversation cache, copy and MTP drafts, several request
   (Pixtral, 30 layers, with its patch merger and adapter) on Nibbler's kernels, in user messages and tool results of
   all three APIs. Its weights sit in host memory and are copied to the GPU a layer at a time, so pictures cost the
   context little: 114,688 tokens a slot at 8 slots in a 64 GiB share, 135,168 with `--no-vision` (the App's Images
-  switch off).
+  switch off). Pictures sent as http(s) URLs are downloaded by the server; on Linux only from public addresses
+  (not from the machine itself, the local network or a cloud's metadata address, also not by a name or a redirect
+  that leads there) unless it is started with `--image-fetch-private`. The Windows server fetches from any address;
+  `--no-image-fetch` turns downloads off on both.
 - The numbers above are the best of the Nibbler App's speed test of server 0.4.8 with every option that measured
   faster (`tools/nano/start-nano.ps1 -Best`) and of the 0.4.11 release package with the App's options (rewriting a
   file 318, 8 requests at once 332). With the App's options, which need no side file: new code 79-81 tok/s, rewriting

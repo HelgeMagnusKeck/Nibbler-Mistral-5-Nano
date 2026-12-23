@@ -419,7 +419,7 @@ What a user sees:
 | `--model-dir`, `--source`, `--checkpoint`, `settings.json` | the same meaning on both | |
 | Signals | Ctrl+C | SIGINT, SIGTERM and SIGHUP stop cleanly; a second signal ends a stop that hangs |
 | Server's own host names | the computer name and its DNS name | the kernel's host name, its first label and `<label>.local` |
-| Picture downloads by URL | WinHTTP: system proxy; its timer fires late (a 1.5 s limit after about 3.4 s) | libcurl: proxy from `http_proxy`, `https_proxy`, `no_proxy`; limits on time; errors without a WinHTTP twin read `libcurl error N` |
+| Picture downloads by URL | WinHTTP: system proxy; its timer fires late (a 1.5 s limit after about 3.4 s); any address | libcurl: proxy from `http_proxy`, `https_proxy`, `no_proxy`; limits on time; errors without a WinHTTP twin read `libcurl error N`; public addresses only unless `--image-fetch-private` |
 | A client that pipelines a request and then closes | not noticed until the request ends | noticed at once |
 | Per-process GPU memory (dashboard) | shown | not available (it needs NVML) |
 

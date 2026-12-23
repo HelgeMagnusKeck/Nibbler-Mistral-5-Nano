@@ -236,6 +236,11 @@ void usage() {
         "  --image-size N         the longer side pictures are scaled down to (1540, the most; 55 x 55 rows)\n"
         "  --image-cache-mib N    the embedding cache of encoder rows (256; 6 KiB per row)\n"
         "  --no-image-fetch       no downloads: http(s) image URLs are refused\n"
+        "  --image-fetch-private  http(s) image URLs may lead to any address. Without it (Linux) the server connects\n"
+        "                         only to public ones: loopback, private networks (10/8, 172.16/12, 192.168/16,\n"
+        "                         fc00::/7), 100.64/10, link-local (169.254/16, fe80::/10, cloud metadata) and other\n"
+        "                         special addresses are refused, also when a name or a redirect leads there. Through a\n"
+        "                         proxy (http_proxy, https_proxy) the URL's host is checked as written\n"
         "Video is not served. The Qwen engine's options (--prompt-*, --prompt-slice-ms,\n"
         "--copy-wide, --host-cache-gib, --qsa-key16, --tables-gpu, --kv-gib, --w4-file, --drafter-dir,\n"
         "--image-max-pixels, --late-system-as-user, --no-w4, --ngram-ssd, --ngram-cache-mib, the --no-\n"
@@ -328,6 +333,7 @@ int main(int argc, char** argv) {
         else if (a == "--image-size" && has) cfg.vision.image_size = std::atoi(next().c_str());
         else if (a == "--image-cache-mib" && has) cfg.vision.cache_mib = std::atoll(next().c_str());
         else if (a == "--no-image-fetch") cfg.vision.image_fetch = false;
+        else if (a == "--image-fetch-private") cfg.vision.fetch.private_addresses = true;
         else if (a == "--fake-think-control") fo.think_control = true;
         else if (a == "--fake-speed" && has) fo.decode_tok_s = std::atof(next().c_str());
         else if (a == "--fake-read" && has) fo.prompt_tok_s = std::atof(next().c_str());
@@ -438,9 +444,15 @@ int main(int argc, char** argv) {
             std::printf("nibbler: built without src/vision: images are off\n");
 #endif
         }
+#ifdef _WIN32
+        const char* urls = cfg.vision.image_fetch ? "fetched (from any address)" : "refused (--no-image-fetch)";
+#else
+        const char* urls = !cfg.vision.image_fetch                ? "refused (--no-image-fetch)"
+                           : cfg.vision.fetch.private_addresses ? "fetched from any address (--image-fetch-private)"
+                                                                : "fetched from public addresses";
+#endif
         if (tower) std::printf("nibbler: vision: %s; pictures scaled to at most %d pixels a side; http(s) URLs %s\n",
-                               tower->describe().c_str(), cfg.vision.image_size,
-                               cfg.vision.image_fetch ? "fetched" : "refused (--no-image-fetch)");
+                               tower->describe().c_str(), cfg.vision.image_size, urls);
     } else {
         std::printf("nibbler: vision off (--no-vision)\n");
     }

@@ -1,7 +1,9 @@
 // fetch.h - pictures and videos by http(s) URL for the vision path (vision.h): one GET with WinHTTP (the system's
 // proxy settings, redirects, gzip and deflate; limits on size and time) and the bodies kept by exact URL, so an agent
 // that resends its whole history every round gets the same bytes (and so the same prompt) without a new download.
-// On Linux the GET is libcurl's (fetch_linux.cpp), with the proxy of the environment and the same limits and rules.
+// On Linux the GET is libcurl's (fetch_linux.cpp), with the proxy of the environment and the same limits and rules,
+// and connections to loopback, private, link-local and other non-public addresses refused (fetch_guard.h) unless
+// FetchLimits::private_addresses.
 #pragma once
 
 #include <cstdint>
@@ -23,6 +25,10 @@ struct FetchLimits {
     // round, and a dead link in it would otherwise cost its wait (about 12 s) on every one.
     uint32_t failure_ms = 60'000;
     uint32_t failures_kept = 256;        // the oldest failure is dropped beyond this many
+    // --image-fetch-private: connect to any address. Off (the default), connections only to public addresses
+    // (fetch_guard.h), checked on the address connected to, after the name lookup and on every redirect hop. Linux
+    // only: the WinHTTP side connects to any address either way.
+    bool private_addresses = false;
 };
 
 // A downloaded body; shared, so the cache can drop it while a request still copies from it.

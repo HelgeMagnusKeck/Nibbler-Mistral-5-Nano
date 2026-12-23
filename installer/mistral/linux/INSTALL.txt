@@ -26,6 +26,12 @@ By hand
          --copy 32 --snapshots 3 --snap-stride 8192
 
      The server answers on http://127.0.0.1:8086 with the OpenAI and Anthropic APIs. Ctrl+C stops it.
+  Pictures given as http(s) URLs are downloaded by the server, from public addresses only: a URL that leads to
+  this machine, the local network (10.x, 172.16-31.x, 192.168.x, 100.64-127.x), a link-local or metadata address
+  (169.254.x) or other special addresses is refused, also by way of a name or a redirect. --image-fetch-private
+  allows them (for pictures on your own network, when only trusted clients reach the server); --no-image-fetch
+  turns downloads off. Behind a proxy (http_proxy, https_proxy) the proxy looks names up, so the server checks
+  the URL's host as written and the proxy's own rules decide the rest.
   bin/nibbler --help lists every option.
 
 Files

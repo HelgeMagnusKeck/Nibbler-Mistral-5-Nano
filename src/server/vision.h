@@ -34,7 +34,8 @@ struct VisionConfig {
                                                  // vision_encoder.max_image_size, 1540: 55 x 55 rows)
     int64_t cache_mib = 256;                // --image-cache-mib: the embedding cache, 6 KiB per row
     // --no-image-fetch turns it off: http(s) URLs in image and video parts are refused, and tool results that carry
-    // a picture read as text stay as sent. On: both are fetched within `fetch`'s limits (the tests shorten them).
+    // a picture read as text stay as sent. On: both are fetched within `fetch`'s limits (the tests shorten them),
+    // from public addresses only unless fetch.private_addresses (--image-fetch-private).
     bool image_fetch = true;
     FetchLimits fetch;
 };

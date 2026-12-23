@@ -1,7 +1,10 @@
 // kern_gdp_tests: the GDP kernel (src/kern/gdp) against an FP64 CPU reference written from docs/nano/02-gdp.md
 // section 4 (random weights and inputs), prompt == single-row decode bit for bit, chunked prompts, batched decode with
 // a row -> state table, input and output formats, the window form (the state after every row, for speculative
-// rollback), then the decode and prompt timings. Exit 0 only if every check passed.
+// rollback), the W8A8 group codes of the output (q8) against kern/prod's quantizer, the lazy commit (pending rows
+// replayed from staged rows: windows of 1..33 rows, every kept count, several slots, flushes, decode launches, both
+// lazy forms and form switches), then the decode, window and prompt timings.
+// Exit 0 only if every check passed.
 //   kern_gdp_tests [check] [speed] [prof]      (none named: check + speed; prof: two launches for Nsight Compute)
 #include <cuda_runtime.h>
 
@@ -14,6 +17,7 @@
 #include <vector>
 
 #include "src/kern/gdp/gdp.h"
+#include "src/kern/prod/k8.h"
 
 using namespace fp4::gdp;
 
@@ -276,6 +280,185 @@ void run_decode(const Dev& D, const Layer& L, const std::vector<int32_t>& rs) {
     CK(cudaDeviceSynchronize());
 }
 
+// Section 9 (src/nano README "GDP lazy commit"). Three slots with two state banks each run rounds of windows as
+// src/nano's step() and accept() do, in three forms: 0 eager (each row's state in its bank, windows of at most 2
+// rows; Forward::gdp_lazy off), 1 (the last row's state into the other bank, rows staged, fewer kept: pending; src/nano
+// measured it and kept form 2, but its tables, a stored row beside staging and pending rows, stay legal), 2 (no row
+// stored, the kept rows always pending, committed by the next window before its own rows: Forward::gdp_lazy). A window's rows: the first
+// `keep` are the slot's true next rows, the rest other rows (refused drafts). Reference: per slot a state fed only its
+// true rows by prompt_cta (decode's kernel). Checked: every kept row's output == the reference's (so every replay left
+// the state of the true prefix), and after a flush (a window launch with no rows of its own: one slot in the run, all
+// slots in one launch at the end, as Forward's) the state itself == the reference's, bit for bit. Rounds also run 1-row decode launches with pending rows, slots left out of a
+// launch (their staged rows must survive the others' staging), 1-row windows, early state reads with PDL, and random
+// switches between the forms.
+void lazy_checks(Dev& D) {
+    std::printf("9. lazy commit: 3 slots x 2 banks, windows of 1..33 rows with every kept count (forms 1, 2), forms switched\n"
+                "   at random (0, 1, 2; windows of 1-2 rows), decode launches, slots left out, flushes: against a reference fed\n"
+                "   only the true rows (kept outputs, flushed states bit for bit)\n");
+    constexpr int kNS = 3, kWmax = 33, kScratch = 900, kSrcRows = 880, kBanks = 2;
+    constexpr int kBankBase = 70, kRefBase = 80;   // state indices: slot s bank k at 70 + 2 s + k; reference 80 + s
+    const size_t sbytes = kStateFloats * 4;
+    const int ld_stage = kStageRow;   // the least: kern/gdp's layout must fit it exactly
+    uint16_t* stage = dalloc<uint16_t>((size_t)kNS * kWmax * ld_stage);
+    CK(cudaMemset(stage, 0xFF, (size_t)kNS * kWmax * ld_stage * 2));   // NaN bits: a replay of an unstaged value shows
+    int32_t* const t_seq = D.table, *const t_out = D.table + 64, *const t_pend = D.table + 256, *const t_rows = D.table + 320;
+    const Layer base = make_layer(D, kScratch, true, false);   // f32 rows, as the engine's
+    std::mt19937 rng(9009);
+    // copies source row `src` (of the f32 rows) to scratch row `dst`
+    auto put_row = [&](int dst, int src) {
+        const size_t d = (size_t)(kScratch + dst), q = (size_t)src;
+        CK(cudaMemcpy(D.mf + d * kM, D.mf + q * kM, kM * 4, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(D.zf + d * kZ, D.zf + q * kZ, kZ * 4, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(D.abf + d * kAB, D.abf + q * kAB, kAB * 4, cudaMemcpyDeviceToDevice));
+    };
+    auto true_row = [](int s, int p) { return (37 * s + 5 * p + p / 7) % kSrcRows; };
+    auto junk_row = [](int s, int p, int j) { return (311 + 101 * s + 13 * p + 29 * j) % kSrcRows; };
+    for (int run = 0; run < 3; ++run) {   // run 0: form 1, run 1: form 2, run 2: forms switched at random (0, 1, 2)
+        CK(cudaMemset(D.state + (size_t)kBankBase * kStateFloats, 0, sbytes * 2 * kNS));
+        CK(cudaMemset(D.state + (size_t)kRefBase * kStateFloats, 0, sbytes * kNS));
+        int bank[kNS] = {}, pend[kNS] = {}, pos[kNS] = {};
+        // (W, keep) pairs: every W 2..33 with every keep 1..W, dealt to the slots in turn; run 2 windows of up to 2
+        std::vector<std::pair<int, int>> pairs;
+        if (run < 2) {
+            for (int W = 2; W <= kWmax; ++W)
+                for (int k = 1; k <= W; ++k) pairs.push_back({W, k});
+        } else {
+            for (int i = 0; i < 240; ++i) pairs.push_back({1 + (int)(rng() % 2), 0});
+        }
+        std::shuffle(pairs.begin(), pairs.end(), rng);
+        size_t next = 0;
+        int rounds = 0, out_bad = 0, flushes = 0, flush_bad = 0, decodes = 0, replays = 0, skipped = 0;
+        // the pending rows of slot s (all slots: s < 0) into their states, one launch, then the states against the reference
+        auto flush = [&](int s) {
+            int nf = 0;
+            for (int t = s < 0 ? 0 : s; t < (s < 0 ? kNS : s + 1); ++t) {
+                if (pend[t] <= 0) continue;
+                const Seq q{0, 0, kBankBase + 2 * t + bank[t], 0};
+                const Pend pe{t * kWmax, pend[t], -1, kPendStore};
+                std::memcpy(t_seq + 4 * nf, &q, sizeof q);
+                std::memcpy(t_pend + 4 * nf, &pe, sizeof pe);
+                ++nf;
+            }
+            if (nf > 0) {
+                Layer L = base;
+                L.stage = stage, L.ld_stage = ld_stage, L.pend = reinterpret_cast<const Pend*>(t_pend);
+                CK(window(L, reinterpret_cast<const Seq*>(t_seq), nf, t_out, 0, false));
+                CK(cudaDeviceSynchronize());
+            }
+            for (int t = s < 0 ? 0 : s; t < (s < 0 ? kNS : s + 1); ++t) {
+                pend[t] = 0;
+                ++flushes, ++g_checks;
+                if (std::memcmp(get_state(D, kBankBase + 2 * t + bank[t]).data(), get_state(D, kRefBase + t).data(), sbytes) != 0) ++flush_bad, ++g_fail;
+            }
+        };
+        while (next < pairs.size()) {
+            ++rounds;
+            const int lm = run == 0 ? 1 : run == 1 ? 2 : (int)(rng() % 3);
+            const bool early = rounds % 2 == 0;
+            // a 1-row decode launch of every slot now and then (with their pending rows); else a window launch, some
+            // slots left out, some with one row
+            if (rounds % 11 == 0) {
+                for (int s = 0; s < kNS; ++s) {
+                    put_row(s, true_row(s, pos[s]));
+                    t_rows[s] = kBankBase + 2 * s + bank[s];
+                    const Pend pe{s * kWmax, pend[s], -1, 0};
+                    std::memcpy(t_pend + 4 * s, &pe, sizeof pe);
+                    replays += pend[s] > 0;
+                }
+                Layer L = base;
+                L.stage = stage, L.ld_stage = ld_stage, L.pend = reinterpret_cast<const Pend*>(t_pend), L.early = early;
+                CK(decode(L, t_rows, kNS, 0, early));
+                CK(cudaDeviceSynchronize());
+                const auto got = down(D.out + (size_t)kScratch * kOut, (size_t)kNS * kOut);
+                for (int s = 0; s < kNS; ++s) {
+                    const Seq q{s, 1, kRefBase + s, 0};
+                    std::memcpy(t_seq, &q, sizeof q);
+                    CK(prompt_cta(base, reinterpret_cast<const Seq*>(t_seq), 1, 0, false));
+                    CK(cudaDeviceSynchronize());
+                    const auto want = down(D.out + (size_t)(kScratch + s) * kOut, kOut);
+                    ++g_checks;
+                    if (std::memcmp(got.data() + (size_t)s * kOut, want.data(), kOut * 4) != 0) ++out_bad, ++g_fail;
+                    pend[s] = 0, ++pos[s];
+                }
+                ++decodes;
+                continue;
+            }
+            int W[kNS], keep[kNS], r0[kNS], nseq = 0, rows = 0;
+            int ids[kNS];   // the launch's sequences: slot of each
+            for (int s = 0; s < kNS; ++s) {
+                W[s] = 0;
+                if (rounds % 5 == 0 && s == rounds % kNS) {   // left out of this launch: its pending rows wait
+                    ++skipped;
+                    continue;
+                }
+                if (rounds % 7 == 0 && s == (rounds / 7) % kNS) {
+                    W[s] = 1, keep[s] = 1;
+                } else if (next < pairs.size()) {
+                    W[s] = pairs[next].first, keep[s] = pairs[next].second;
+                    ++next;
+                    if (keep[s] == 0) keep[s] = 1 + (int)(rng() % W[s]);
+                } else {
+                    continue;
+                }
+                if (lm == 0 && W[s] > kBanks) W[s] = kBanks, keep[s] = std::min(keep[s], kBanks);
+                r0[s] = rows, rows += W[s], ids[nseq++] = s;
+            }
+            if (nseq == 0) continue;
+            for (int i = 0; i < nseq; ++i) {
+                const int s = ids[i];
+                for (int j = 0; j < W[s]; ++j) put_row(r0[s] + j, j < keep[s] ? true_row(s, pos[s] + j) : junk_row(s, pos[s], j));
+                const Seq q{r0[s], W[s], kBankBase + 2 * s + bank[s], 0};
+                std::memcpy(t_seq + 4 * i, &q, sizeof q);
+                Pend pe{s * kWmax, pend[s], -1, 0};
+                if (lm > 0 && W[s] > 1) pe.put = s * kWmax, pe.flags = pend[s] > 0 ? kPendStore : 0;
+                std::memcpy(t_pend + 4 * i, &pe, sizeof pe);
+                replays += pend[s] > 0;
+                for (int j = 0; j < W[s]; ++j) {
+                    int o = -1;
+                    if (lm == 0) o = j < kBanks ? kBankBase + 2 * s + (bank[s] + 1 + j) % kBanks : -1;
+                    else if (j == W[s] - 1 && (lm == 1 || W[s] == 1)) o = kBankBase + 2 * s + (bank[s] + 1) % kBanks;
+                    t_out[r0[s] + j] = o;
+                }
+            }
+            Layer L = base;
+            L.stage = stage, L.ld_stage = ld_stage, L.pend = reinterpret_cast<const Pend*>(t_pend), L.early = early;
+            CK(window(L, reinterpret_cast<const Seq*>(t_seq), nseq, t_out, 0, early));
+            CK(cudaDeviceSynchronize());
+            const auto got = down(D.out + (size_t)kScratch * kOut, (size_t)rows * kOut);
+            for (int i = 0; i < nseq; ++i) {   // the kept rows against the reference fed only the true rows
+                const int s = ids[i];
+                const Seq q{r0[s], keep[s], kRefBase + s, 0};
+                std::memcpy(t_seq, &q, sizeof q);
+                CK(prompt_cta(base, reinterpret_cast<const Seq*>(t_seq), 1, 0, false));
+                CK(cudaDeviceSynchronize());
+                const auto want = down(D.out + (size_t)(kScratch + r0[s]) * kOut, (size_t)keep[s] * kOut);
+                ++g_checks;
+                if (std::memcmp(got.data() + (size_t)r0[s] * kOut, want.data(), want.size() * 4) != 0) {
+                    if (out_bad < 4) std::printf("  form %d, slot %d: window of %d keeping %d after %d pending: outputs differ\n", lm, s, W[s], keep[s], pend[s]);
+                    ++out_bad, ++g_fail;
+                }
+                // accept(keep), as Forward::accept
+                pend[s] = 0;
+                if (lm > 0) {
+                    if (keep[s] == W[s] && (lm == 1 || W[s] == 1)) bank[s] = (bank[s] + 1) % kBanks;
+                    else pend[s] = keep[s];
+                } else {
+                    bank[s] = (bank[s] + keep[s]) % kBanks;
+                }
+                pos[s] += keep[s];
+            }
+            if (rounds % 13 == 0) flush((int)(rng() % kNS));
+        }
+        flush(-1);
+        const char* name = run == 0 ? "form 1" : run == 1 ? "form 2" : "forms 0 / 1 / 2 at random";
+        std::printf("  %s: %d rounds (%d decode launches), %d slot entries replayed pending rows, %d slots left out, %d flushed states\n",
+                    name, rounds, decodes, replays, skipped, flushes);
+        std::printf("  %s: kept rows' outputs == the reference's: %d differ; flushed states (S + hist) == the reference's: %d of %d differ\n",
+                    name, out_bad, flush_bad, flushes);
+    }
+    CK(cudaFree(stage));
+}
+
 void checks(Dev& D, const HostW& W, const Rows& R) {
     const int T = 48;
     const size_t sbytes = kStateFloats * 4;
@@ -516,6 +699,63 @@ void checks(Dev& D, const HostW& W, const Rows& R) {
             same(get_state(D, base_b + q), get_state(D, base_a + q), what);
         }
     }
+
+    // ---- 8. q8: the W8A8 group codes of the output from the gated norm (src/nano lever 47's int8 twin) ----
+    std::printf("8. q8: codes and scales written by the gated norm == kern/prod prod8g_quantize of out16 (the pass they\n"
+                "   replace), one-CTA and split, with and without out16; out16 and the states as without q8\n");
+    {
+        const size_t nv = (size_t)D.rows * kOut, ns = nv / 32;
+        int8_t *q_ref = dalloc<int8_t>(nv), *q_got = dalloc<int8_t>(nv);
+        float *s_ref = dalloc<float>(ns), *s_got = dalloc<float>(ns);
+        const int base = 60;   // states 60..63, from zero
+        const std::vector<Seq> seqs = {{0, 1000, base, 0}, {1000, 13, base + 1, 0}, {0, 0, base + 2, 0}, {1013, 11, base + 3, 0}};
+        for (int form = 0; form < 2; ++form) {
+            const bool split = form == 1;
+            auto run = [&](const Layer& L) {
+                CK(cudaMemset(D.state + (size_t)base * kStateFloats, 0, sbytes * 4));
+                std::memcpy(D.table, seqs.data(), seqs.size() * sizeof(Seq));
+                const Seq* tab = reinterpret_cast<const Seq*>(D.table);
+                CK(split ? prompt_split(L, tab, 4, 0, true) : prompt_cta(L, tab, 4, 0, true));
+                CK(cudaDeviceSynchronize());
+            };
+            const Layer L16 = make_layer(D, 0, false, true);
+            CK(cudaMemset(D.out16, 0, nv * 2));
+            run(L16);
+            const auto o16 = down(D.out16, nv);
+            const auto st = get_state(D, base + 3);
+            CK(fp4::kern::prod8g_quantize(fp4::kern::XFmt::x16, D.out16, kOut, kOut, q_ref, kOut, s_ref, D.rows, nullptr, 0, false));
+            CK(cudaDeviceSynchronize());
+            const auto qr = down(q_ref, nv);
+            const auto sr = down(s_ref, ns);
+            for (const bool keep16 : {true, false}) {
+                Layer L = L16;
+                L.q8 = q_got, L.ld_q8 = kOut, L.xs8 = s_got;
+                if (!keep16) L.out16 = nullptr;
+                CK(cudaMemset(D.out16, keep16 ? 0 : 0x77, nv * 2));
+                CK(cudaMemset(q_got, 0x5A, nv));
+                CK(cudaMemset(s_got, 0xFF, ns * 4));   // NaN: a scale left unwritten differs
+                run(L);
+                char what[96];
+                const char* f = split ? "split" : "one-CTA";
+                const char* w = keep16 ? "with out16" : "q8 only";
+                std::snprintf(what, sizeof what, "%s, %s: codes == prod8g_quantize(out16)", f, w);
+                same(down(q_got, nv), qr, what);
+                std::snprintf(what, sizeof what, "%s, %s: scales == prod8g_quantize(out16)", f, w);
+                same(down(s_got, ns), sr, what);
+                std::snprintf(what, sizeof what, "%s, %s: %s", f, w, keep16 ? "out16 == without q8" : "out16 untouched");
+                same(down(D.out16, nv), keep16 ? o16 : std::vector<uint16_t>(nv, 0x7777), what);
+                std::snprintf(what, sizeof what, "%s, %s: state == without q8", f, w);
+                same(get_state(D, base + 3), st, what);
+            }
+        }
+        CK(cudaFree(q_ref));
+        CK(cudaFree(q_got));
+        CK(cudaFree(s_ref));
+        CK(cudaFree(s_got));
+    }
+
+    // ---- 9. the lazy commit: pending rows replayed from staged rows ----
+    lazy_checks(D);
 }
 
 // ---- timing ----
@@ -594,6 +834,75 @@ void speed(Dev& D) {
     graph_time(8, 4, true, "decode 4 rows, 8 layers in a graph, PDL, early state");
     graph_time(8, 32, true, "decode 32 rows, 8 layers in a graph, PDL, early state");
 
+    // (b2) the lazy commit's window forms in their steady round (src/nano gdp_lazy): 2-row windows of `ns` slots, 32
+    // layers in a graph (each its own states, 2 banks per slot, and staged rows), PDL, early; the same tables every
+    // round. Eager: both rows' states stored. Form 1 keeping 2: the last row's state only; keeping 1: one row replayed
+    // and committed in place, then the last row's state. Form 2: the kept rows replayed and committed, no row stored.
+    // Only the GDP core: in the engine the replay and its store run before the PDL wait, beside the input product.
+    {
+        constexpr int kL = 32;
+        const int nsm = 8;
+        float* st = dalloc<float>((size_t)kL * nsm * 2 * kStateFloats);
+        uint16_t* stg = dalloc<uint16_t>((size_t)kL * nsm * 2 * kStageRow);
+        CK(cudaMemset(st, 0, (size_t)kL * nsm * 2 * kStateBytes));
+        CK(cudaMemset(stg, 0, (size_t)kL * nsm * 2 * kStageRow * 2));
+        int32_t* const t_seq = D.table, *const t_out = D.table + 64, *const t_pend = D.table + 256;
+        auto lazy_time = [&](int ns, int form, int keep, const char* what) {
+            for (int q = 0; q < ns; ++q) {
+                const Seq sq{2 * q, 2, 2 * q, 0};
+                std::memcpy(t_seq + 4 * q, &sq, sizeof sq);
+                Pend pe{2 * q, 0, -1, 0};
+                if (form == 0) {
+                    t_out[2 * q] = 2 * q + 1, t_out[2 * q + 1] = 2 * q;
+                } else {
+                    pe.put = 2 * q;
+                    pe.nrows = form == 1 ? (keep == 2 ? 0 : keep) : keep;
+                    pe.flags = pe.nrows > 0 ? kPendStore : 0;
+                    t_out[2 * q] = -1, t_out[2 * q + 1] = form == 1 ? 2 * q + 1 : -1;
+                }
+                std::memcpy(t_pend + 4 * q, &pe, sizeof pe);
+            }
+            cudaGraph_t g;
+            cudaGraphExec_t ge;
+            CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+            for (int l = 0; l < kL; ++l) {
+                Layer L = make_layer(D, 0, true, true);
+                L.state_base = st + (size_t)l * nsm * 2 * kStateFloats;
+                L.stage = stg + (size_t)l * nsm * 2 * kStageRow, L.ld_stage = kStageRow;
+                L.pend = reinterpret_cast<const Pend*>(t_pend);
+                L.early = true;
+                CK(window(L, reinterpret_cast<const Seq*>(t_seq), ns, t_out, s, true));
+            }
+            CK(cudaStreamEndCapture(s, &g));
+            CK(cudaGraphInstantiate(&ge, g, 0));
+            CK(cudaGraphUpload(ge, s));
+            std::vector<float> t;
+            for (int it = 0; it < 15; ++it) {
+                CK(cudaEventRecord(e0, s));
+                CK(cudaGraphLaunch(ge, s));
+                CK(cudaEventRecord(e1, s));
+                CK(cudaEventSynchronize(e1));
+                float ms;
+                CK(cudaEventElapsedTime(&ms, e0, e1));
+                if (it >= 3) t.push_back(ms * 1000.0f / kL);
+            }
+            std::sort(t.begin(), t.end());
+            std::printf("  window %d x 2, %-44s best %6.1f us, median %6.1f us per layer\n", ns, what, t[0], t[t.size() / 2]);
+            CK(cudaGraphExecDestroy(ge));
+            CK(cudaGraphDestroy(g));
+        };
+        for (const int ns : {1, 8}) {
+            lazy_time(ns, 0, 2, "eager (2 states stored)");
+            lazy_time(ns, 1, 2, "form 1 keeping 2 (1 state, no replay)");
+            lazy_time(ns, 1, 1, "form 1 keeping 1 (replay 1 + 2 stores)");
+            lazy_time(ns, 2, 2, "form 2 keeping 2 (replay 2 + 1 store)");
+            lazy_time(ns, 2, 1, "form 2 keeping 1 (replay 1 + 1 store)");
+            lazy_time(ns, 0, 2, "eager again");
+        }
+        CK(cudaFree(st));
+        CK(cudaFree(stg));
+    }
+
     // (c) prompt: one sequence of D.rows rows, one layer per launch, both forms in the order cta split split cta (the
     // GPU's clock drifts), f32 input rows as the engine's.
     for (int k = 0; k < 4; ++k) {
@@ -616,6 +925,50 @@ void speed(Dev& D) {
         std::sort(t.begin(), t.end());
         std::printf("  prompt %d rows, one layer, %-7s best %4.0f us = %.3f us per token and layer (%.1f us per token for 32)\n",
                     T, split_form ? "split:" : "one-CTA:", t[0], t[0] / T, 32.0 * t[0] / T);
+    }
+    // (d) q8 (src/nano qcore8): the split prompt writing bf16 rows and kern/prod's int8 group pass over them, against the
+    // prompt writing the int8 rows itself (no bf16 rows); the three launches in turn, medians.
+    {
+        const int T = D.rows;
+        int8_t* q8 = dalloc<int8_t>((size_t)T * kOut);
+        float* xs8 = dalloc<float>((size_t)T * kOut / 32);
+        const Seq q{0, T, 0, 0};
+        std::memcpy(D.table, &q, sizeof(Seq));
+        const Seq* tab = reinterpret_cast<const Seq*>(D.table);
+        const Layer L16 = make_layer(D, 0, true, true);
+        Layer L8 = L16;
+        L8.out16 = nullptr, L8.q8 = q8, L8.ld_q8 = kOut, L8.xs8 = xs8;
+        cudaEvent_t e2, e3;
+        CK(cudaEventCreate(&e2));
+        CK(cudaEventCreate(&e3));
+        std::vector<float> tc, tp, tq;
+        for (int it = 0; it < 16; ++it) {
+            CK(cudaEventRecord(e0, s));
+            CK(prompt_split(L16, tab, 1, s, false));
+            CK(cudaEventRecord(e1, s));
+            CK(fp4::kern::prod8g_quantize(fp4::kern::XFmt::x16, D.out16, kOut, kOut, q8, kOut, xs8, T, nullptr, s, false));
+            CK(cudaEventRecord(e2, s));
+            CK(prompt_split(L8, tab, 1, s, false));
+            CK(cudaEventRecord(e3, s));
+            CK(cudaEventSynchronize(e3));
+            float a, b, c;
+            CK(cudaEventElapsedTime(&a, e0, e1));
+            CK(cudaEventElapsedTime(&b, e1, e2));
+            CK(cudaEventElapsedTime(&c, e2, e3));
+            if (it >= 1) tc.push_back(a * 1000.0f), tp.push_back(b * 1000.0f), tq.push_back(c * 1000.0f);
+        }
+        auto med = [](std::vector<float> v) {
+            std::sort(v.begin(), v.end());
+            return v[v.size() / 2];
+        };
+        const float c = med(tc), p = med(tp), w = med(tq);
+        std::printf("  prompt %d rows, split, q8 (medians of %zu): bf16 rows %.0f us + int8 pass %.1f us = %.0f us; int8 rows "
+                    "written by the prompt %.0f us (%+.1f us, %+.2f %% of the two)\n",
+                    T, tc.size(), c, p, c + p, w, w - c - p, 100.0 * (w - c - p) / (c + p));
+        CK(cudaEventDestroy(e2));
+        CK(cudaEventDestroy(e3));
+        CK(cudaFree(q8));
+        CK(cudaFree(xs8));
     }
     CK(cudaFree(flush));
     CK(cudaEventDestroy(e0));

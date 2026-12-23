@@ -1,7 +1,9 @@
 # nano_ctalog.py - reads the CTA records of nano_rows --ctalog (src/kern/prod/ctalog.h: SM, start and end of every CTA
 # of the product kernels in one decode step) and prints how each kernel's CTAs spread over the SMs: per kind of launch
 # the time from its first PDL wait release to its last CTA's end ("work"), the CTAs per SM (min / max), SMs left empty
-# and the most CTAs one SM held at once (min / max over the SMs).
+# and the most CTAs one SM held at once (min / max over the SMs). "tail": the time at a launch's end in which fewer
+# than half of its usual number of CTAs still run (half-empty waves, lever 45/6), from the last moment at least half
+# ran to its last CTA's end; "sum tail" adds it over the launches of a kind.
 # Run: python -I tools\nano_ctalog.py <records.bin> [--launches 1]
 import sys
 from collections import defaultdict
@@ -27,6 +29,33 @@ def peak(iv):
         c += d
         m = max(m, c)
     return m
+
+
+def tail_us(recs, tw):
+    """Time from the last moment at least half the launch's median concurrency ran to its last CTA's end (us)."""
+    ev = sorted([(max(int(x["tw"]) or int(x["t0"]), tw), 1) for x in recs] + [(int(x["t1"]), -1) for x in recs])
+    c, t_prev, segs = 0, ev[0][0], []
+    for t, d in ev:
+        if t > t_prev:
+            segs.append((t_prev, t, c))
+        c += d
+        t_prev = t
+    if not segs:
+        return 0.0
+    # the median concurrency over time
+    tot = sum(b - a for a, b, _ in segs)
+    acc, med = 0, 0
+    for a, b, k in sorted(segs, key=lambda s: s[2]):
+        acc += b - a
+        if acc >= tot / 2:
+            med = k
+            break
+    half = max(1, med / 2)
+    last = segs[0][0]
+    for a, b, k in segs:
+        if k >= half:
+            last = b
+    return (segs[-1][1] - last) / 1e3
 
 
 def main():
@@ -64,22 +93,26 @@ def main():
         busy = [p for p in pk if p > 0]
         st = {"t0": (t0 - t00) / 1e3, "us": (t1 - t0) / 1e3, "work": (t1 - tw) / 1e3, "n": len(recs), "cmin": min(cnt), "cmax": max(cnt),
               "empty": cnt.count(0), "pmin": min(busy) if busy else 0, "pmax": max(pk),
-              "first": sum(1 for x in recs if int(x["t0"]) - t0 < 2000)}
+              "first": sum(1 for x in recs if int(x["t0"]) - t0 < 2000), "tail": tail_us(recs, tw)}
         kinds[L["key"]].append(st)
         if show:
             print(f"  {st['t0']:9.1f} us {st['us']:7.1f} us work {st['work']:7.1f}  {kind_name(*L['key']):40s} CTAs {st['n']:5d} per SM "
-                  f"{st['cmin']}-{st['cmax']} empty {st['empty']:2d} at once {st['pmin']}-{st['pmax']} in 2 us {st['first']}")
+                  f"{st['cmin']}-{st['cmax']} empty {st['empty']:2d} at once {st['pmin']}-{st['pmax']} in 2 us {st['first']} tail {st['tail']:.1f}")
     print(f"\n{'kind':44s} {'n':>4s} {'span us':>8s} {'work us':>8s} {'all work':>8s} {'CTAs':>6s} {'per SM':>9s} {'empty':>6s} "
-          f"{'at once':>8s} {'first 2us':>9s}")
-    tot = 0.0
+          f"{'at once':>8s} {'first 2us':>9s} {'tail us':>8s} {'sum tail':>8s}")
+    tot = ttot = 0.0
     for key, v in sorted(kinds.items(), key=lambda kv: -sum(s["work"] for s in kv[1])):
         us = sum(s["us"] for s in v)
         wk = sum(s["work"] for s in v)
         tot += wk
+        tl = sum(s["tail"] for s in v)
+        ttot += tl
         m = lambda f: sum(s[f] for s in v) / len(v)
         print(f"{kind_name(*key):44s} {len(v):4d} {us / len(v):8.1f} {wk / len(v):8.1f} {wk:8.0f} {m('n'):6.0f} "
-              f"{m('cmin'):4.1f}-{m('cmax'):<4.1f} {m('empty'):6.1f} {m('pmin'):3.1f}-{m('pmax'):<4.1f} {m('first'):9.0f}")
-    print(f"sum of the instrumented launches' work (first wait release to last end): {tot / 1e3:.2f} ms")
+              f"{m('cmin'):4.1f}-{m('cmax'):<4.1f} {m('empty'):6.1f} {m('pmin'):3.1f}-{m('pmax'):<4.1f} {m('first'):9.0f} "
+              f"{tl / len(v):8.1f} {tl:8.0f}")
+    print(f"sum of the instrumented launches' work (first wait release to last end): {tot / 1e3:.2f} ms, of it half-empty tails "
+          f"{ttot / 1e3:.2f} ms")
 
 
 if __name__ == "__main__":

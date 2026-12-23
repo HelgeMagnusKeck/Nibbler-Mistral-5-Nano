@@ -12,6 +12,7 @@
 #include "src/nano/dims.h"
 #include "src/nano/moe_prompt.h"
 #include "src/nano/pdl.cuh"
+#include "src/nano/route.cuh"
 
 namespace fp4::nano::k {
 
@@ -19,15 +20,16 @@ namespace {
 
 using kern::prodcore::kNVFP4;
 using kern::prodcore::tile_nvfp4;
+using kern::prodcore::tile_nvfp4s2;
 using kern::prodcore::TileRef;
 using kern::tilecore::Job;
 
 constexpr int kSMs = 48;
 // 8 x 1 warps, each one m16 tile x 4 n8 tiles: 128 weight rows x 32 pairs per job, 4 stages, 2 CTAs per SM, 2 K steps
 // per barrier (Qwen's expert tiles: at about 100 pairs per expert, wider column tiles would run mostly empty).
-// C = the K-plan of the first product, C2 that of the fused kernel's w2 jobs.
-template <int C, int C2 = C>
-using GCfg = kern::tilecore::Cfg<kNVFP4, C, 8, 1, 1, 4, 4, 2, C2, 2>;
+// C = the K-plan of the first product, C2 that of the fused kernel's w2 jobs. S2: w1's scales in expert_s2's 2-bit form.
+template <int C, int C2 = C, bool S2 = false>
+using GCfg = kern::tilecore::Cfg<kNVFP4, C, 8, 1, 1, 4, 4, 2, C2, 2, S2>;
 constexpr int kW1Chains = 1, kW2Chains = 8;   // prod_chains of 4096 x 768 and 768 x 4096 at 10 matrices per call
 constexpr int kBM = 128, kM16 = kBM / 16;
 constexpr int kW1Jobs = kExpertHidden / kBM;   // m-tiles of w1 per column tile
@@ -75,6 +77,75 @@ __global__ void __launch_bounds__(kExperts) group_kernel(const int32_t* __restri
     }
 }
 
+// Decode (lever 1): the router's choice of each row and then the grouping of all rows' pairs, in one launch. A CTA per
+// row runs route.cuh's route_row (the bits of route()); the last CTA to finish (a ticket: each CTA's ids are visible
+// before it counts) groups the n x 10 pairs as group_kernel does, with one barrier for the three scans (warp scans,
+// then the warp totals) instead of nine pairs. One row (a step without drafts) needs no ticket: its ids stay in shared
+// memory. The order of the pairs inside an expert's range depends on the atomics, as in group_kernel. With x, CTA r
+// also writes row r's f16 latent row (gather_f16's value), so the latent rounding needs no launch of its own.
+struct GroupOut {
+    ExpertTile* qt;
+    int* nq;
+    int* qdone;
+    int32_t* spair;
+    ExpertTile* qt2;
+    int* nq2;
+    int32_t* sexp;
+};
+
+__global__ void __launch_bounds__(kExperts) route_group_kernel(const float* __restrict__ z, const float* __restrict__ bias,
+                                                               int32_t* __restrict__ ids, float* __restrict__ wts, GroupOut g,
+                                                               int* __restrict__ ticket, const float* __restrict__ x,
+                                                               uint16_t* __restrict__ x16) {
+    __shared__ route::Smem rs;
+    __shared__ int cnt[kExperts];
+    __shared__ int ws[3][kExperts / 32];
+    __shared__ int32_t mine[kExpertsPerToken];
+    __shared__ bool last;
+    const int e = threadIdx.x, lane = e & 31, w = e >> 5, r = blockIdx.x, n = gridDim.x;
+    const float b = bias[e];   // a weight: before the wait
+    pdl_begin();
+    route::route_row(z + static_cast<size_t>(r) * kExperts, b, rs, ids + r * kExpertsPerToken, wts + r * kExpertsPerToken, mine);
+    if (x)
+        for (int c = e; c < kLatent; c += kExperts)
+            x16[static_cast<size_t>(r) * kLatent + c] = act::to_h(act::rbf(x[static_cast<size_t>(r) * kLatent + c]));
+    if (n > 1) {
+        if (w == 0) __threadfence();   // warp 0 wrote this row's ids
+        __syncthreads();
+        if (e == 0) last = atomicAdd(ticket, 1) == n - 1;
+        __syncthreads();
+        if (!last) return;
+        __threadfence();
+        if (e == 0) *ticket = 0;   // every CTA has counted; the next launch starts after this grid ends
+    }
+    const int npairs = n * kExpertsPerToken;
+    auto id = [&](int p) { return n > 1 ? __ldcg(ids + p) : mine[p]; };
+    cnt[e] = 0;
+    __syncthreads();   // also: warp 0's `mine` is written
+    for (int p = e; p < npairs; p += kExperts) atomicAdd(&cnt[id(p)], 1);
+    __syncthreads();
+    const int c = cnt[e], tiles = (c + kGroupCols - 1) / kGroupCols, tiles2 = (c + kGroupCols2 - 1) / kGroupCols2;
+    int ic = c, it = tiles, it2 = tiles2;   // inclusive scans over the experts
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int a = __shfl_up_sync(0xffffffffu, ic, o), t = __shfl_up_sync(0xffffffffu, it, o), t2 = __shfl_up_sync(0xffffffffu, it2, o);
+        if (lane >= o) ic += a, it += t, it2 += t2;
+    }
+    if (lane == 31) ws[0][w] = ic, ws[1][w] = it, ws[2][w] = it2;
+    __syncthreads();
+    for (int v = 0; v < w; ++v) ic += ws[0][v], it += ws[1][v], it2 += ws[2][v];
+    const int base = ic - c, q0 = it - tiles, q2 = it2 - tiles2;
+    for (int k = 0; k < tiles; ++k) g.qt[q0 + k] = ExpertTile{e, k * kGroupCols, c, base}, g.qdone[q0 + k] = 0;
+    for (int k = 0; k < tiles2; ++k) g.qt2[q2 + k] = ExpertTile{e, k * kGroupCols2, c, base};
+    if (e == kExperts - 1) *g.nq = it, *g.nq2 = it2;
+    cnt[e] = base;   // the scatter cursor (only thread e read cnt[e] since the counting barrier)
+    __syncthreads();
+    for (int p = e; p < npairs; p += kExperts) {
+        const int x = id(p), slot = atomicAdd(&cnt[x], 1);
+        g.spair[slot] = p, g.sexp[slot] = x;
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ products
 
 // What every policy needs: where an expert's tiles, a column's input row and its output are.
@@ -88,8 +159,10 @@ struct Base {
     const uint16_t* x;   // w1 input: f16 latent rows [rows][768]
     uint16_t* h;         // w1 output, w2 input: f16 [slots][4096]
     uint16_t* y;         // w2 output: bf16 [pairs][768] (the combine reads bf16(y): moe_combine16)
+    bool s2;             // expert_s2 (lever 61): w1's scales in the 2-bit form (the kernel's Cfg has S2); no w2 tiles
 
     __device__ TileRef w1_tile(int e, int m16) const {
+        if (s2) return tile_nvfp4s2(codes + static_cast<size_t>(e) * kExpertCodes, scales + static_cast<size_t>(e) * kExpertS2, kLatent, m16);
         return tile_nvfp4(codes + static_cast<size_t>(e) * kExpertCodes, scales + static_cast<size_t>(e) * kExpertScales, kLatent, m16);
     }
     __device__ TileRef w2_tile(int e, int m16) const {
@@ -437,6 +510,7 @@ struct GroupA4W1Q : GroupA4W1 {
 // quantizer, so the same bits of hq.
 template <class G>
 struct GroupA4W1W : Base {
+    using Cfg = G;
     static constexpr int BM = G::BM, BN = G::BN, kJ = kExpertHidden / BM, kMt = BM / 16, kSt = BM / 64, kItems = BN * kSt * 8;
     static_assert(kExpertHidden % BM == 0 && BM % 64 == 0 && BN == kGroupCols2 && kItems % G::NT == 0);
     const ExpertTile* qt2;
@@ -485,27 +559,45 @@ struct GroupA4W1W : Base {
     __device__ void store(const Ep4& e, Col v, int m16, int, int r, float a, float b) const {
         if (v.v < 0) return;
         uint16_t* o = e.xs + v.v * XR + (16 * m16 + r - 16 * e.m0);
-        o[0] = act::to_h(act::sqrelu(__fmul_rn(__fmul_rn(a, e.s), v.u)));
-        o[8] = act::to_h(act::sqrelu(__fmul_rn(__fmul_rn(b, e.s), v.u)));
+        const uint32_t h = act::sqrelu_h2(__fmul_rn(__fmul_rn(a, e.s), v.u), __fmul_rn(__fmul_rn(b, e.s), v.u));
+        o[0] = static_cast<uint16_t>(h), o[8] = static_cast<uint16_t>(h >> 16);
     }
     // Steps m0 / 4 .. m0 / 4 + kSt - 1 of the job's columns, 8 lanes per column and step (whole warps: the quantizer's
     // shuffles). Columns past the expert's pairs are skipped by whole warps (half the wide tiles are partly empty).
-    __device__ void tile_out(const Ep4& e, uint8_t*) const {
-        const int live_cols = min(e.nend - e.n0, BN), it1 = (live_cols * kSt * 8 + 31) & ~31;
-        for (int it = static_cast<int>(threadIdx.x); it < it1; it += G::NT) {
-            const int col = it / (kSt * 8), st = (it >> 3) % kSt, jj = it & 7;
-            const bool live = col < live_cols;
-            const uint4 q = *reinterpret_cast<const uint4*>(e.xs + col * XR + st * 64 + 8 * jj);
-            const uint32_t w[4] = {q.x, q.y, q.z, q.w};
-            float v[8];
+    __device__ int out_items(const Ep4& e) const { return (min(e.nend - e.n0, BN) * kSt * 8 + 31) & ~31; }
+    __device__ void out_item(const Ep4& e, int it) const {
+        const int live_cols = min(e.nend - e.n0, BN);
+        const int col = it / (kSt * 8), st = (it >> 3) % kSt, jj = it & 7;
+        const bool live = col < live_cols;
+        const uint4 q = *reinterpret_cast<const uint4*>(e.xs + col * XR + st * 64 + 8 * jj);
+        const uint32_t w[4] = {q.x, q.y, q.z, q.w};
+        float v[8];
 #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const __half2 h2 = *reinterpret_cast<const __half2*>(&w[k]);
-                v[2 * k] = __low2float(h2), v[2 * k + 1] = __high2float(h2);
-            }
-            uint8_t* row = hq + static_cast<size_t>(e.base + (live ? e.n0 + col : 0)) * kA4H;
-            kern::a4::put(v, kA4UnitH, row, kExpertHidden, e.m0 / 4 + st, live);
+        for (int k = 0; k < 4; ++k) {
+            const __half2 h2 = *reinterpret_cast<const __half2*>(&w[k]);
+            v[2 * k] = __low2float(h2), v[2 * k + 1] = __high2float(h2);
         }
+        uint8_t* row = hq + static_cast<size_t>(e.base + (live ? e.n0 + col : 0)) * kA4H;
+        kern::a4::put(v, kA4UnitH, row, kExpertHidden, e.m0 / 4 + st, live);
+    }
+    __device__ void tile_out(const Ep4& e, uint8_t*) const {
+        const int it1 = out_items(e);
+        for (int it = static_cast<int>(threadIdx.x); it < it1; it += G::NT) out_item(e, it);
+    }
+};
+
+// GroupA4W1W with its requantization deferred (tile_core kOutPieces): item round k of tile_out runs in the next job's
+// phase k, before its compute, so the quantizer's ~900 instructions per thread and job overlap that job's loads and mma
+// instead of leaving the tensor cores idle (lever 23: 2.5-3.5 % of the w1 call by nano_w1_a4). The same items, so the
+// same bits of hq.
+template <class G>
+struct GroupA4W1WD : GroupA4W1W<G> {
+    using Base4 = GroupA4W1W<G>;
+    static constexpr int kOutPieces = Base4::kItems / G::NT;
+    static_assert(Base4::kItems % G::NT == 0 && kLatent / 64 / G::kU - 1 >= kOutPieces, "every piece before the job's last phase");
+    __device__ void tile_out_piece(const typename Base4::Ep4& e, uint8_t*, int k) const {
+        const int it = static_cast<int>(threadIdx.x) + k * G::NT;
+        if (it < this->out_items(e)) this->out_item(e, it);   // warp-uniform (out_items is a multiple of 32)
     }
 };
 
@@ -524,7 +616,15 @@ cudaError_t per_sm(int& per) {
 }
 
 Base base(const ExpertSet& e, const MoeGroup& g, const uint16_t* x, uint16_t* a16, uint16_t* y) {
-    return Base{g.qt, g.nq, g.spair, e.codes, e.scales, e.scale2, x, a16, y};
+    return Base{g.qt, g.nq, g.spair, e.codes, e.scales, e.scale2, x, a16, y, e.s2};
+}
+
+// Policy P on Cfg G: as many CTAs as fit (at most G::kMinB per SM).
+template <class G, class P>
+cudaError_t run_tiles(const P& p, int K, cudaStream_t s) {
+    int per = 0;
+    if (const cudaError_t r = per_sm<G, P>(per); r != cudaSuccess) return r;
+    return kern::tilecore::launch<G>(p, K, kSMs * std::min(per, G::kMinB), s, true);
 }
 
 bool plans_ok(const ExpertSet& e) { return e.w1_chains == kW1Chains && e.w2_chains == kW2Chains; }
@@ -532,11 +632,15 @@ bool plans_ok(const ExpertSet& e) { return e.w1_chains == kW1Chains && e.w2_chai
 // prompt_moe4: one chain over K for both products (the sums are not decode's anyway), 128 x 32 tiles as the A16 form,
 // but 4 warps of two m16 tiles each (16 mma per K step and warp): 2.4 % faster than 8 warps of one in the same run
 // (nsys, 11.09 against 11.36 ms per 4,096-row chunk); 5 stages instead of 4 gained nothing.
-using A4Cfg = kern::tilecore::Cfg<kern::prodcore::kFP4x2, 1, 4, 1, 2, 4, 4, 2, 1, 2>;
+template <bool S2>
+using A4CfgT = kern::tilecore::Cfg<kern::prodcore::kFP4x2, 1, 4, 1, 2, 4, 4, 2, 1, 2, S2>;
+using A4Cfg = A4CfgT<false>;
 // The wide A4 w1 (GroupA4W1W): 8 x 2 warps, each 2 m16 x 4 n8 tiles: 256 weight rows x 64 pairs per job, 4 stages, 2 K
 // steps per barrier, 1 CTA per SM (16 warps: registers). Against A4Cfg's 128 x 32 it reads x rows and weights from L2
 // half as often (3.9 GB of L2 reads per chunk instead of 7.3) and has twice the warps per SM (README: A4 w1 wide).
-using W1WideCfg = kern::tilecore::Cfg<kern::prodcore::kFP4x2, 1, 8, 2, 2, 4, 4, 1, 1, 2>;
+template <bool S2>
+using W1WideCfgT = kern::tilecore::Cfg<kern::prodcore::kFP4x2, 1, 8, 2, 2, 4, 4, 1, 1, 2, S2>;
+using W1WideCfg = W1WideCfgT<false>;
 static_assert(A4Cfg::BM == kBM && A4Cfg::BN == kGroupCols && (kGroupCols * 16) % A4Cfg::NT == 0);
 
 }  // namespace
@@ -573,17 +677,23 @@ cudaError_t moe_group_build(const int32_t* ids, int npairs, const MoeGroup& g, c
     return cudaGetLastError();
 }
 
-cudaError_t experts_w1_grouped(const ExpertSet& e, const MoeGroup& g, const uint16_t* x, uint16_t* a16, cudaStream_t s) {
-    if (!plans_ok(e)) return cudaErrorInvalidValue;
-    using G = GCfg<kW1Chains>;
-    GroupT<false> p{base(e, g, x, a16, nullptr)};
-    int per = 0;
-    if (const cudaError_t r = per_sm<G, GroupT<false>>(per); r != cudaSuccess) return r;
-    return kern::tilecore::launch<G>(p, kLatent, kSMs * std::min(per, G::kMinB), s, true);
+cudaError_t route_group(const float* z, int n, const float* bias, int32_t* ids, float* wts, const MoeGroup& g, int* ticket, cudaStream_t s,
+                        const float* x, uint16_t* x16) {
+    if (n <= 0) return cudaSuccess;
+    if ((n > 1 && !ticket) || (x && !x16)) return cudaErrorInvalidValue;
+    go(route_group_kernel, n, kExperts, 0, s, z, bias, ids, wts, GroupOut{g.qt, g.nq, g.qdone, g.spair, g.qt2, g.nq2, g.sexp}, ticket, x, x16);
+    return cudaGetLastError();
 }
 
-cudaError_t experts_w2_grouped(const ExpertSet& e, const MoeGroup& g, const uint16_t* a16, uint16_t* y, cudaStream_t s) {
+cudaError_t experts_w1_grouped(const ExpertSet& e, const MoeGroup& g, const uint16_t* x, uint16_t* a16, cudaStream_t s) {
     if (!plans_ok(e)) return cudaErrorInvalidValue;
+    const GroupT<false> p{base(e, g, x, a16, nullptr)};
+    return e.s2 ? run_tiles<GCfg<kW1Chains, kW1Chains, true>>(p, kLatent, s) : run_tiles<GCfg<kW1Chains>>(p, kLatent, s);
+}
+
+// The dense w2 tiles below read fragment-order w2 (no moe_sparse), which expert_s2 does not have.
+cudaError_t experts_w2_grouped(const ExpertSet& e, const MoeGroup& g, const uint16_t* a16, uint16_t* y, cudaStream_t s) {
+    if (!plans_ok(e) || e.s2) return cudaErrorInvalidValue;
     using G = GCfg<kW2Chains>;
     GroupT<true> p{base(e, g, nullptr, const_cast<uint16_t*>(a16), y)};
     int per = 0;
@@ -592,7 +702,7 @@ cudaError_t experts_w2_grouped(const ExpertSet& e, const MoeGroup& g, const uint
 }
 
 cudaError_t experts_grouped_fused(const ExpertSet& e, const MoeGroup& g, const uint16_t* x, uint16_t* a16, uint16_t* y, cudaStream_t s) {
-    if (!plans_ok(e)) return cudaErrorInvalidValue;
+    if (!plans_ok(e) || e.s2) return cudaErrorInvalidValue;
     using G = GCfg<kW1Chains, kW2Chains>;
     int per = 0;
     if (const cudaError_t r = per_sm<G, FusedT>(per); r != cudaSuccess) return r;
@@ -612,6 +722,7 @@ cudaError_t experts_a4_x(const float* x, int n, uint8_t* xq, float* xu, cudaStre
 
 cudaError_t experts_grouped_fused_a4(const ExpertSet& e, const MoeGroup& g, const uint8_t* xq, const float* xu, uint8_t* hq,
                                      uint16_t* y, cudaStream_t s) {
+    if (e.s2) return cudaErrorInvalidValue;
     int per = 0;
     if (const cudaError_t r = per_sm<A4Cfg, FusedA4T>(per); r != cudaSuccess) return r;
     const int grid = kSMs * std::min(per, A4Cfg::kMinB);   // every CTA resident (w2 jobs wait for w1 jobs)
@@ -624,31 +735,27 @@ cudaError_t experts_grouped_fused_a4(const ExpertSet& e, const MoeGroup& g, cons
 }
 
 cudaError_t experts_w1_grouped_a4(const ExpertSet& e, const MoeGroup& g, const uint8_t* xq, const float* xu, uint16_t* a16, cudaStream_t s) {
-    int per = 0;
-    if (const cudaError_t r = per_sm<A4Cfg, GroupA4W1>(per); r != cudaSuccess) return r;
     GroupA4W1 p{};
     static_cast<Base&>(p) = base(e, g, nullptr, a16, nullptr);
     p.xq = xq, p.xu = xu;
-    return kern::tilecore::launch<A4Cfg>(p, kLatent, kSMs * std::min(per, A4Cfg::kMinB), s, true);
+    return e.s2 ? run_tiles<A4CfgT<true>>(p, kLatent, s) : run_tiles<A4Cfg>(p, kLatent, s);
 }
 
 cudaError_t experts_w1_grouped_a4q(const ExpertSet& e, const MoeGroup& g, const uint8_t* xq, const float* xu, uint8_t* hq, cudaStream_t s,
-                                   bool wide) {
-    if (wide) {
-        using P = GroupA4W1W<W1WideCfg>;
-        int per = 0;
-        if (const cudaError_t r = per_sm<W1WideCfg, P>(per); r != cudaSuccess) return r;
+                                   int form) {
+    auto wide = [&](auto pol) {
+        using P = decltype(pol);
         P p{};
         static_cast<Base&>(p) = base(e, g, nullptr, nullptr, nullptr);
         p.qt2 = g.qt2, p.nq2 = g.nq2, p.xq = xq, p.xu = xu, p.hq = hq;
-        return kern::tilecore::launch<W1WideCfg>(p, kLatent, kSMs * std::min(per, W1WideCfg::kMinB), s, true);
-    }
-    int per = 0;
-    if (const cudaError_t r = per_sm<A4Cfg, GroupA4W1Q>(per); r != cudaSuccess) return r;
+        return run_tiles<typename P::Cfg>(p, kLatent, s);
+    };
+    if (form == kW1Defer) return e.s2 ? wide(GroupA4W1WD<W1WideCfgT<true>>{}) : wide(GroupA4W1WD<W1WideCfg>{});
+    if (form == kW1Wide) return e.s2 ? wide(GroupA4W1W<W1WideCfgT<true>>{}) : wide(GroupA4W1W<W1WideCfg>{});
     GroupA4W1Q p{};
     static_cast<Base&>(p) = base(e, g, nullptr, nullptr, nullptr);
     p.xq = xq, p.xu = xu, p.hq = hq;
-    return kern::tilecore::launch<A4Cfg>(p, kLatent, kSMs * std::min(per, A4Cfg::kMinB), s, true);
+    return e.s2 ? run_tiles<A4CfgT<true>>(p, kLatent, s) : run_tiles<A4Cfg>(p, kLatent, s);
 }
 
 }  // namespace fp4::nano::k

@@ -40,7 +40,37 @@ go through `Sink::tokens` like generated ones (TokenInfo with logprob 0 and no a
 filled: the server then cancels the pass at the budget, the loop or an end token inside the thinking, drops what came
 after, and submits a further pass whose prompt is the old one plus the ids kept plus its own ids (`segments` gain one
 segment for them). That costs a prompt read per pass unless the engine reuses the earlier pass's cache (the FakeEngine
-does, A17). The Nano engine has no think control today, so the server's passes do it.
+does, A17). The Nano engine honours it (lever 42; `NIBBLER_THINK_CONTROL=0` falls back to the server's passes).
+
+Fifth addition (2026-12-23, GitHub issue #8): `RequestSpec::one_call`, set when the reply may hold one tool call at
+most (`tool_choice` naming a function, `parallel_tool_calls: false`) and the request has tools (without them every
+call goes out as text). A `[TOOL_CALLS]` in a call's arguments would open a second call, so it ends the request as a
+stop id does (delivered last, `FinishReason::stop`, never fed). Where the reply stands in a call is read from the
+markers as src/chat's Parser reads them (engine_api.h `CallPlace`): a `[TOOL_CALLS]` opens a call's name, the `[ARGS]`
+after it the arguments, an `[ARGS]` outside a call is text; a prompt that ends with a forced call's opening starts in
+the arguments, one that ends with `[TOOL_CALLS]` (the server's pass after it) in the name. The stop needs the `[ARGS]`:
+a call written `name{...}` without it (the parser's fallback) leaves the engine writing until the server's cancel.
+The server cuts the reply at the first call's end either way; the engine-side stop keeps the second call's tokens,
+which the engine would write until it saw the cancel, out of the conversation cache, so the client's next turn
+continues the cached conversation instead of re-reading the prompt's last chunk. The server follows the same reading
+(generate.cpp) and decides what that `[TOOL_CALLS]` means; it never reaches the parser as a call of its own:
+- While a call the client gets is open (`Parser::call_open`: its arguments no complete JSON value yet, a bare value,
+  broken JSON, `name{...}` without `[ARGS]`), the call ends there as written; after a complete one the reply has
+  already ended.
+- After calls that went out as text (`--unknown-calls-as-text`, a name no client could offer), it opens the first call
+  the client gets. It is held until the pass ends, and one more pass goes on from it, with one_call still set; its
+  prompt is a cache hit up to that id.
+- With no token left after it (the cap), the reply ends before it (`length`); the held id counts as written, so
+  `completion_tokens` and `predicted_n` show `max_tokens`.
+
+The Nano engine and the FakeEngine honour it; engines may ignore it (the server's cut and cancel then do the work;
+the FakeEngine's `ignore_one_call` tests that path).
+
+Sixth addition (2026-12-23): `RequestSpec::think_calls`, false under `tool_choice` required or named and without
+tools: the call comes after the thinking, so a `[TOOL_CALLS]` inside `[THINK]` ... `[/THINK]` is thinking text, as the
+Parser reads it (`chat::Parser::reset`). `CallPlace` follows the thinking for it (`thinking`), and the engine's
+ThinkControl leaves the thinking only at `[/THINK]` (its budget and `after` still apply); with it true (auto with
+tools) a `[TOOL_CALLS]` there ends the thinking and opens a call, as the model writes it.
 
 Fourth addition (vision, design section 4; the Qwen form, this server never fills it): `RequestSpec::media`, one `MediaRows` per image or video frame group:
 `cell` (the prompt index of its first pad), the merged grid `gh` x `gw`, `key` (the span's content key, below),
@@ -57,16 +87,17 @@ FakeEngine checks it again.
 | `GET /health`, `/api/health` | `{"status": "ok", "max_context", "model", "images": false, "image_fetch": false}`, and with the Nano engine `"memory": {"device", "pinned"}` (bytes the server holds by its own count, `gpu::held`: the engine's arena and its pinned mapped memory; a Qwen server's `--plan` beside it on Linux counts them as free); no API key needed. |
 | `GET /props`, `/v1/models`, `/models`, `/v1/models/<id>` | Model id `mistral-5-nano` (`--alias`), n_ctx, slots, `build_info`, `chat_template` "mistral tekken v15 encoder (src/chat)", `eos_ids` `[2]`. `/props`: `default_generation_settings.params` Mistral's recommended sampling (below), `modalities: {"vision": false, "video": false}`; `/v1/models`: `architecture.input_modalities` `["text"]`. Same shape as the Qwen server's. |
 | `GET /slots` | Basalt's field names, one row per slot, from the snapshot. |
-| `GET /metrics` | Basalt's JSON: the 12 newest finished requests and the totals (llmtop reads it because `build_info` starts with "basalt"); `engine.cache` the conversation cache's counters (below); `engine.vision` the image path's counters (vision.h `stats_json`: pictures seen, encoder calls and ms, the embedding cache). |
+| `GET /v1/status` | The part of Basalt's object that tools read to wait for an idle server (the key rule of `/slots`): `{"engine": "nibbler <version>", "model", "concurrency": {"running", "queued", "serving"}, "activity": {"requests", "in_flight"}, "context": {"native", "max_positions"}, "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"]}`. `running`: requests in a slot; `queued`: every other request being handled (still being prepared before the engine: checks, encoding, a picture fetched or run through the encoder; in the engine's queue; between two passes; or finished by the engine with its end not yet processed by the connection thread); `serving`: the slots; `requests`: every request the engine took, so it only grows (once they have ended, `/metrics` `totals.requests`); `in_flight`: running + queued, as Basalt's. The server counts them itself (api.h `preparing`, `taken`, `ended`: a request is taken when its first pass is submitted, ended before the answer's end goes out, or after an exception), so a client holding its answer never finds it running, which the engine's snapshot, a round behind, could still show; the snapshot only splits the count into running and queued. A request refused before the engine is queued while it is checked, never in `requests`. `/status` is not served: Basalt's is another object (its page's status). |
+| `GET /metrics` | Basalt's JSON: the 12 newest finished requests and the totals (llmtop reads it because `build_info` starts with "basalt"); a request's `decode_tok_s` is the tokens after the first over the time since it (as `/slots` `tok_s`), null for an answer of one token or none; `engine.cache` the conversation cache's counters (below); `engine.vision` the image path's counters (vision.h `stats_json`: pictures seen, encoder calls and ms, the embedding cache). |
 | `GET /api/monitor`, `?id=`; `POST /api/monitor/clear` | Last 100 requests; detail with input (indented as Basalt, so llmtop splits the messages), reasoning, answer, tool calls, usage, as they stream. |
 | `GET /api/agents?window=S` | The monitor's requests as agents (agents.h, for the dashboard page), conversations active in the last S seconds (default 10800): `{"now", "agents": [{key, title, state, kind, requests, tools, ctx_tokens, slot, started_at, last_at, active}]}`, working ones first. 400 for a window that is not a number >= 0. |
 | `GET /api/agents/detail?key=K` | One agent's task, latest instruction, error, and its latest request's thinking, answer and tool calls (main argument), unwrapped: `{"key", "lines": [{"kind": "text\|thinking\|answer\|call\|info", "s"}]}`; `info` lines head the sections. 404 for an unknown key, 400 without one. |
 | `GET /api/routes?since=N` | The model view (below): the routed experts of the tokens the engine ran after record N, `{"layers": 28, "experts": 512, "next", "dropped", "tokens": [{"seq", "request", "slot", "id", "text", "experts": [280 ints]}]}`. since 0 or absent: the newest 64. At most 512 tokens per answer. 400 for a since that is not a number. |
-| `POST /v1/chat/completions` | Plain and streamed; `image_url` parts (data: URLs, base64, http(s) URLs), `video_url` refused (400); reasoning_effort (low / high / max, below), tools/tool_choice (forced call), stop strings, logprobs/top_logprobs, return_progress, stream_options.include_usage, seed, sampling ranges as Basalt; keep-alive comments while the prompt is read. |
+| `POST /v1/chat/completions` | Plain and streamed; `image_url` parts (data: URLs, base64, http(s) URLs), `video_url` refused (400); reasoning_effort (low / high / max, below), tools/tool_choice (forced call)/parallel_tool_calls (below), stop strings, logprobs/top_logprobs, return_progress, stream_options.include_usage, seed, sampling ranges as Basalt; keep-alive comments while the prompt is read. |
 | `POST /v1/completions` | Raw prompt (control-token names such as `[INST]` parsed), plain and streamed; `<s>` is put in front unless the text starts with it. `logprobs: true` / `top_logprobs` (master's lever 46) in the chat form, `"logprobs": {"content": [...]}` in the choice and the stream chunks (not OpenAI's legacy `logprobs: <n>` form, which stays a 400). |
-| `POST /v1/messages` (also `/v1/v1/...`) | Anthropic Messages as Basalt 0.7.1 (dialects.cpp rewrites it as a chat request, writers.cpp answers): system blocks, text/image (base64 source)/thinking/tool_use/tool_result blocks, tools with `input_schema`, `tool_choice` auto/any/tool/none, `thinking` disabled/enabled with `budget_tokens`, `output_config.effort`, `stop_sequences` (no limit; `stop_reason` `stop_sequence` with the string), typed SSE events (`message_start`, `content_block_*`, `message_delta` with usage and timings, `message_stop`, `error`). Unknown model 404 `not_found_error`. |
+| `POST /v1/messages` (also `/v1/v1/...`) | Anthropic Messages as Basalt 0.7.1 (dialects.cpp rewrites it as a chat request, writers.cpp answers): system blocks, text/image (base64 source)/thinking/tool_use/tool_result blocks, tools with `input_schema`, `tool_choice` auto/any/tool/none (and its `disable_parallel_tool_use`), `thinking` disabled/enabled with `budget_tokens`, `output_config.effort`, `stop_sequences` (no limit; `stop_reason` `stop_sequence` with the string), typed SSE events (`message_start`, `content_block_*`, `message_delta` with usage and timings, `message_stop`, `error`). Unknown model 404 `not_found_error`. |
 | `POST /v1/messages/count_tokens` | `{"input_tokens": N}`: the prompt the same request would get (tool order included), without the engine. |
-| `POST /v1/responses` | OpenAI Responses, stateless (`previous_response_id`, `conversation`, `background`, `prompt` 400): input items (message with `input_text` / `input_image` (data: URL), reasoning with `reasoning_text` or our `encrypted_content`, function_call, custom_tool_call, function_call_output; namespaces flattened), function/custom/namespace tools (hosted ones dropped), `reasoning.effort`, `max_output_tokens`, `include: ["reasoning.encrypted_content"]`; events with `sequence_number`, `response.in_progress` as keep-alive; `incomplete` at the cap. `GET`/`POST /v1/responses/<id>...` 404 `not_found`. |
+| `POST /v1/responses` | OpenAI Responses, stateless (`previous_response_id`, `conversation`, `background`, `prompt` 400): input items (message with `input_text` / `input_image` (data: URL), reasoning with `reasoning_text` or our `encrypted_content`, function_call, custom_tool_call, function_call_output; namespaces flattened), function/custom/namespace tools (hosted ones dropped), `tool_choice`, `parallel_tool_calls`, `reasoning.effort`, `max_output_tokens`, `include: ["reasoning.encrypted_content"]`; events with `sequence_number`, `response.in_progress` as keep-alive; `incomplete` at the cap. `GET`/`POST /v1/responses/<id>...` 404 `not_found`. |
 | `POST /apply-template`, `/tokenize`, `/detokenize` | As llama.cpp/Basalt (`/apply-template` with the stable tool order). |
 | other known families (`/v1/embeddings`, `/v1/audio`, ...) | 501 with a JSON error. Unknown paths 404, wrong method 405 with `Allow`. |
 
@@ -90,13 +121,27 @@ Beyond the route table (S14 2.2, 2.8):
   `reasoning_budget` or `thinking.budget_tokens` set a smaller budget; a value <= 0 opts out. An end token inside the
   thinking becomes `[/THINK]` and the model answers; 256 equal tokens in a row (`--thinking-loop N`) close it too. A
   named forced call (`tool_choice` named, or required with one tool) puts its opening `[TOOL_CALLS]name[ARGS]` at the
-  end of the prompt, so the model writes the arguments without thinking first. Required among several tools: the
-  model may think, and its answer must open with `[TOOL_CALLS]` (ThinkControl `after`, or the server writes it in
-  place of the answer's first id with one more pass). A `[TOOL_CALLS]` alone at the end of the prompt made the model
-  write its thinking as the tool's name: it opens nearly every reply with `[THINK]`, also at effort low
-  (tools/nano/toolgate_nano.py, 2026-12-21: 4 of 117 greedy and 8 of 234 sampled required calls). A call to a name
-  the request's tools do not have is no call: it goes out as the text the model wrote (`[TOOL_CALLS]name[ARGS]...`),
-  and later calls keep their client indexes 0, 1, ... After a forced call the reply ends (`tool_calls`), as Basalt. Call ids are 9 letters and digits, Mistral's form.
+  end of the prompt, so the model writes the arguments without thinking first. Required among several tools: the model
+  may think, and its answer must open with `[TOOL_CALLS]` (ThinkControl `after`, or the server writes it in place of the
+  answer's first id with one more pass). A `[TOOL_CALLS]` alone at the end of the prompt made the model write its
+  thinking as the tool's name: it opens nearly every reply with `[THINK]`, also at effort low
+  (tools/nano/toolgate_nano.py, 2026-12-21: 4 of 117 greedy and 8 of 234 sampled required calls). A call to a name the
+  request's tools do not have is a call like the others, so an agent can answer "unknown tool" and the model correct
+  itself (issue #8: as text it ended the agent's task with the control token in front of its user). It goes out as the
+  text the model wrote (`[TOOL_CALLS]name[ARGS]...`, with the white space around it, in the answer or the thinking where
+  it stood) when the request has no tools (or `tool_choice` none), when the name is no tool name (letters, digits, `_`,
+  `-`, `.`; the model's thinking written after a `[TOOL_CALLS]` is not one), or with `--unknown-calls-as-text` (0.4.12's
+  behaviour); the Parser decides it (`chat::Unknown`), and calls after such text keep their client indexes 0, 1, ...
+  Under `tool_choice` required or named, and without tools, a `[TOOL_CALLS]` in the thinking is thinking
+  (`RequestSpec::think_calls`): the thinking goes on, its budget counts it, and the call must still come after it. A
+  Messages answer without streaming gives a call whose arguments are no JSON object (`42`, broken JSON) as a text block
+  with the model's text (a `tool_use` input must be an object), and says `stop_reason` `tool_use` only when a `tool_use`
+  block remains (else `end_turn`). How many calls: `tool_choice` required means at least one, the model may write more
+  (vLLM's grammar for it allows a list); a named choice gets one, and the reply ends after it (`tool_calls`), as Basalt;
+  `parallel_tool_calls: false` (chat and Responses; Anthropic's `tool_choice.disable_parallel_tool_use`, which the
+  Messages dialect turns into it) ends the reply when the first call's arguments are complete, and the engine stops at
+  the second call's `[TOOL_CALLS]` (`RequestSpec::one_call`, above; calls that went out as text do not count). Each must
+  be a boolean or null, else 400. Call ids are 9 letters and digits, Mistral's form.
 - **Host and Origin** (no API key only): `Host` must be an IP, `localhost`, `*.localhost`, one of the server's names
   (listen address, PC name and `.local`, `host.docker.internal` when bound beyond loopback) or `--allowed-host`
   (`"*"`, `.example.org`), else 403 `forbidden` (also /health). A POST under `/v1/`, `/tokenize` or `/detokenize` with
@@ -148,7 +193,8 @@ the context 400 `context_length_exceeded`, `logit_bias` 400, a malformed `respon
 
 Pictures in user messages and tool results, in all three families (chat `image_url`, Anthropic `image` with a base64
 or url source, Responses `input_image`), as the Qwen server took them (vision.h): bytes from data: URLs, base64 and
-http(s) URLs (`--no-image-fetch` refuses URLs), decoded by src/media, the encoder's rows from the embedding cache
+http(s) URLs (`--no-image-fetch` refuses URLs; without `--image-fetch-private` only from public addresses, every
+redirect hop too: fetch_guard.h says how each system checks), decoded by src/media, the encoder's rows from the embedding cache
 (`--image-cache-mib`, 256; 6 KiB a row) or from the encoder. The encoder is Mistral 5's own (src/vision/pixtral.h:
 the Pixtral encoder of params.json's vision_encoder, its 2 x 2 patch merger and the adapter into the LM's 3072),
 loaded before the engine; `--no-vision` leaves it out.
@@ -210,7 +256,10 @@ goes. Status routes never wait for the engine. The monitor records are filled by
 ## What the server costs (measured 2026-12-08, real engine, build srv)
 
 The speed test's tok/s is the final chunk's `timings.predicted_per_second`: the engine's own `decoded_n /
-predicted_ms`, where `predicted_ms` runs from the end of the prompt read to the end of the last round. A client
+predicted_ms`, where `predicted_ms` runs from the end of the prompt read to the end of the last round.
+`predicted_per_second` (and `predicted_per_token_ms`) is 0 for a one-token answer, which has no such interval; while
+a request runs (`timings_per_token`, the monitor) it counts the tokens after the first batch over the time since it,
+0 until a later batch. A client
 that times the streamed events itself (`tests/server/stream_speed.py`, the speed test's request) sees the same
 within 0.3 %: C++ new code 131.6 tok/s engine / 131.7 client, C++ think-then-code 98.1 / 98.1, C# 91.5 / 91.5,
 JS 97.8 / 97.8. The same prompt ids and sampling (T 1, top-p 0.95, top-k 20, seed 42) through `nibbler-run` (the
@@ -238,16 +287,23 @@ through tools\gpu.ps1 (`-Is`, because gpu.ps1 takes a bare `-I` for one of its o
 `nibbler [--fake] [--host 127.0.0.1] [--port 8086] [--alias id] [--models dir] [--model-dir dir] [--api-key k]
 [--ctx n] [--slots n] [--kv-gib g] [--prompt-chunk n] [--trunk8] [--head8] [--build-info text] [--answer-room n]
 [--thinking-loop n] [--allowed-host name] [--trusted-origin url] [--fake-speed tok/s] [--fake-read tok/s]
-[--fake-round n] [--fake-reply n] [--fake-think-control]`. Without `--fake` it opens the Nano engine
-(`nano::open_engine` with `nano::EngineOptions`; a build without src/nano refuses and says so). Defaults: `--ctx 2048`
-(what the engine holds until its sparse attention index exists; it caps a larger value), `--slots 4` (1..32), the
-fake engine the same. `--trunk8` and `--head8` (default off) are the Nano engine's 8-bit block linears and output head.
+[--fake-round n] [--fake-reply n] [--fake-think-control] [--unknown-calls-as-text]`. Without `--fake` it opens the Nano engine
+(`nano::open_engine` with `nano::EngineOptions`; a build without src/nano refuses and says so). Defaults: `--ctx 131072`
+(2 .. 2,097,152 tokens: a value outside, or one that is not a whole number, stops the start with exit code 2 rather
+than being clamped; the Nano engine fits it to the free GPU memory), `--slots 4` (1..32), the fake engine the same. `--trunk8` and `--head8` (default off) are the Nano engine's 8-bit block linears and output head.
 `--kv-gib` is accepted for the Nibbler App and unused. (`--mtp N` follows once the engine has it.) The Qwen engine's
 options (`--kv8`, `--prompt-r16`, `--prompt-gdnc`, `--prompt-k4x2`, `--no-prompt-k4x2`, `--prompt-a16`,
 `--prompt-k8-min`, `--copy-wide`, `--snap-stride`, `--host-cache-gib`, `--qsa-key16`, `--image-max-pixels`,
 `--image-cache-mib`, `--late-system-as-user`) stop the start with exit code 2 and a sentence; `--w4-file`,
-`--drafter-dir`, `--no-vision` and `--no-image-fetch` are accepted and ignored with a note (the Nibbler App passes some
-of them).
+`--drafter-dir` are accepted and ignored with a note (the Nibbler App passes some of them). `--no-vision`,
+`--no-image-fetch` and `--image-fetch-private` act as described under Images.
+
+`--ctx-strict` (2026-12-23, GitHub issue 8): when the `--ctx` asked for does not fit, the Nano engine refuses to
+start (exit code 1, `nibbler: the engine did not start: context N does not fit the free GPU memory (...): the largest
+that fits is M; ...`, or `not even 8192 fits`, then what to do: on Windows the GPU share that would hold it) instead
+of starting with M and saying so; for clients set up for a fixed length. The free memory it fits into is MemAvailable
+less the pinned host memory and 4 GiB more on unified memory (the DGX Spark), as before elsewhere (src/nano README
+"Context").
 
 Model files: the checkpoint folder holds `tekken.json` (the tokenizer) and, for the real engine, `params.json` and the
 weights. `--models DIR` or `--model-dir DIR`: DIR is the checkpoint, or holds it as `mistral-5-nano\` or
@@ -381,7 +437,15 @@ conversations (cancelled ones kept). Replies in tekken ids, as Mistral writes th
 `[TOOL_CALLS]name[ARGS]{"key": "fake"}</s>` to the first tool of `[AVAILABLE_TOOLS]` when the last turn is the user's;
 else "Fake reply to a prompt of N tokens. " and a repeating paragraph, then `</s>`. A prompt that ends with a forced
 opening gets the rest of that call. Directives in the prompt text: `fake:tokens=N`, `fake:nocall`, `fake:fail=N`,
-`fake:think=N`, `fake:thinkend` (the thinking ends with `</s>`), `fake:loop` (one token forever inside the thinking).
+`fake:think=N`, `fake:thinkend` (the thinking ends with `</s>`), `fake:loop` (one token forever inside the thinking),
+`fake:calls=N` (N calls, to the first N tools, wrapping), `fake:callto=NAME` (the first call to NAME, a tool or not;
+letters, digits, `_`, `-`, `.`), `fake:args=scalar` / `fake:args=broken` (the first call's arguments are `42`, or JSON
+with a trailing comma), `fake:strayargs` ("Plan:" and an `[ARGS]` before the first call), `fake:noargs` (the first
+call written `name{...}` without `[ARGS]`), `fake:thinkcall=NAME` (the thinking opens with `[TOOL_CALLS]NAME[ARGS]{}`).
+It honours `RequestSpec::one_call` and `think_calls` as the Nano engine does (`seen()` records both, the request's
+id, its tokens written and whether it ended at the one-call stop; `FakeOptions::ignore_one_call` ignores one_call as
+an engine may), and a prompt that ends with `[TOOL_CALLS]` gets the plan's next call (the turn's calls after its last
+`[/THINK]` counted), so a pass that goes on from it writes what one request would.
 With `FakeOptions::think_control` (`--fake-think-control`) it honours `RequestSpec::think` as described above.
 `script(prompt, reply, info)` replays exact ids and logprobs (the golden tests). It checks media against Mistral's
 image layout, and `seen()` gives the last 64 submissions (prompt length, ids, ThinkControl, `cache_salt`,
@@ -392,10 +456,12 @@ tokens_reused, evictions and conversations, and reports cache divergences (`Fini
 `Finish::prediction_accepted` is the prefix of its reply that equals
 `RequestSpec::prediction`.
 
-## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard|vision|modelview|salt|nocache|prediction|divergence]`, 10 s)
+## Tests (`server_tests [model dir] [golden|routes|errors|stream|cancel|parallel|curl|dialects|details|order|think|security|curl2|agents|dashboard|vision|modelview|salt|nocache|prediction|divergence|toolrules|fetchguard]`, 10 s)
 
 The model dir is the Mistral 5 Nano checkpoint folder (only its `tekken.json` is read; default `NIBBLER_MODEL_DIR`,
-else `D:/Models/Mistral-5-Nano-95B-A7B-Preview`). 2026-12-18: 3,622 checks, 0 failed, 10.1 s.
+else `D:/Models/Mistral-5-Nano-95B-A7B-Preview`). 2026-12-23: 4,280 checks, 0 failed, 12-15 s (Linux 4,291). Two hooks of
+`ServerConfig` serve the tests only: `answer_sent` (called right after an answer went out) and `ids_taken` (after each
+batch of the engine's ids).
 
 - golden: the 27 captured Basalt requests (tests/golden/basalt/agent and chat) encoded by the Mistral encoder, each
   with a scripted Mistral reply made from Basalt's answer (`[THINK]reasoning[/THINK]`, content,
@@ -404,12 +470,15 @@ else `D:/Models/Mistral-5-Nano-95B-A7B-Preview`). 2026-12-18: 3,622 checks, 0 fa
   kinds against Basalt's, monitor records and llmtop's message split. 1,957 checks.
 - routes (/props and the sampling a request gets: Mistral's defaults, a request's own fields; apply-template against the six prompts of tools/nano/chat_examples.json made by the Python reference,
   tokenize `</s>` = 2, detokenize), errors (32 refusals, none reaching the engine), stream (progress, keep-alive, stop
-  strings, caps, thinking, calls, a forced named call scripted after `[TOOL_CALLS]read_file[ARGS]`, a call to a name
-  not in the tools as text (alone and before a real call, plain and streamed), logprobs, errors
-  mid-stream, raw completions in Mistral form with and without a leading `<s>`, Basalt's answer shape), cancel (6
-  disconnects: slot free after median 11 ms, slowest 20 ms with 20 ms rounds; queued and plain; shutdown), parallel
-  (12 streams on 4 slots; 400 status reads during a 32K-token read: median 0.24 ms), curl.exe (HTTP/1.1 and 1.0
-  streams, plain, 2 MB body with `Expect: 100-continue`, aborted stream).
+  strings, caps, thinking, calls, a forced named call scripted after `[TOOL_CALLS]read_file[ARGS]`, its opening
+  streamed after the prompt's progress, a call whose name is no tool name as text (alone and before a real call, plain
+  and streamed), logprobs, errors mid-stream, raw completions in Mistral form with and without a leading `<s>`,
+  Basalt's answer shape), cancel (6 disconnects: slot free after median 17-19 ms, slowest 20 ms with 20 ms rounds,
+  limit 250 ms; queued and plain; an exception on the request's thread while the engine writes: 500, one cancel,
+  nothing left running, the next request 200; shutdown), parallel (12 streams on 4 slots; at least 100 status reads
+  while a 32K-token read runs, a new connection each: median 0.3-0.4 ms, limits median 25 ms and p99 500 ms),
+  curl.exe (HTTP/1.1 and 1.0 streams, plain, 2 MB body with `Expect: 100-continue`, aborted stream). routes also
+  holds the request's thread 300 ms after its answer (`answer_sent`): /v1/status shows nothing in flight.
 - dialects: the 27 goldens rewritten as Messages and Responses requests, plain and streamed (108 requests): the
   scripts match only identical prompt ids, so each must encode to the chat request's prompt; content, reasoning,
   calls, stop reason, input/output tokens; event order and sequence numbers; count_tokens equals the prompt ids. 1,164
@@ -433,11 +502,32 @@ else `D:/Models/Mistral-5-Nano-95B-A7B-Preview`). 2026-12-18: 3,622 checks, 0 fa
   without a body), the routes it reads answer, it knows every agent state (error in red), it names no other site, a
   foreign Host gets 403 without a key; with a key the page loads without it while its data routes answer 401 without
   and 200 with it.
-- vision (19 checks, the CPU fake encoder): /health, /props and /v1/models say images; 6 picture requests (chat data
+- vision (20 checks, the CPU fake encoder): /health, /props and /v1/models say images; 6 picture requests (chat data
   URL and string forms, two pictures, a picture in an earlier turn, Anthropic base64, Responses `input_image`) reach
   the engine in Mistral's image layout; text then a picture renders the picture first; the same picture keeps its
   key, another gets another; count_tokens counts the widened prompt; video, an https URL without fetching, file ids,
-  a picture in an assistant message, broken bytes and `--no-vision` are 400 without reaching the engine.
+  a picture in an assistant message, broken bytes and `--no-vision` are 400 without reaching the engine; with
+  fetching on, a loopback URL is 400 with the guard's sentence ("... 127.0.0.1 is not a public address;
+  --image-fetch-private allows it"), before any connection and without reaching the engine.
+- fetchguard (`fetch_guard_tests.cpp`, the same file as in the Qwen repo; 337 checks on Windows, 348 on Linux, about 2
+  s): the address classifier on IPv4, IPv6 and every IPv6 form that carries an IPv4 address (mapped, translated,
+  compatible, NAT64, 6to4; Teredo refused whole), this machine's own networks (interface addresses, on-link prefixes,
+  the /64 around an IPv6 address, routes without a gateway; the system's list, one given in its place, and none, which
+  refuses every address) and the list's cache (a failed read not kept, a stale list dropped), international names in
+  their ASCII form, pin texts, IPv4-mapped proxy addresses, lookups, the guard's one sentence to the client and the
+  address and its kind to the log, `proxy_for` against libcurl's rules, `resolve_redirect` against RFC 3986; then the
+  fetcher with two picture servers of its own (127.0.0.1 as a private address, 127.0.0.2 taken as public by a test hook)
+  and a recorder that plays proxy: twelve spellings of a private host refused with no request reaching the server, a
+  name and an international name pinned to the checked address, https to a name sent to its checked address with the
+  name as SNI, five redirects from the public server to private places refused on their hop, a connection to another
+  address than the checked one refused (Windows after the one request, Linux at connect), this machine's addresses
+  refused, `allow_private` fetching both, no network list refusing a public host; a TLS server (aia_tls_server.py, needs
+  `python` / `python3` on the PATH or NIBBLER_PYTHON) whose certificate names issuer, OCSP and CRL URLs on the private
+  picture server, which must get no request, by name and with `allow_private`; a lookup cut at its time limit, the limit
+  of 32 lookups at once, and refusals from either not kept in the failure cache (an ordinary refusal kept); through a
+  proxy unresolved and slow names refused, plain http asked for the checked address, https by its CONNECT target on
+  Linux (by name on Windows); and on Linux `http_proxy` / `no_proxy`, a direct hop redirecting to a proxied one, and
+  SOCKS 4, 4a, 5 and 5h.
 - modelview (`routes_view_tests.cpp`): `/api/routes` with the FakeEngine: the form (28 x 10 distinct ids < 512 per
   record), one request's records against its written text (the prompt's last token first, then every written token
   but the end token), seq continuity while polling during a 600-token request, since 0 (newest 64), the 512 cap, a
@@ -459,6 +549,37 @@ else `D:/Models/Mistral-5-Nano-95B-A7B-Preview`). 2026-12-18: 3,622 checks, 0 fa
   conversation sent back as written resumes at the ideal point and counts nothing; a retry counts nothing; an edited
   earlier assistant turn counts one divergence at its first changed token; another conversation sharing the opening
   counts nothing; `/metrics` shows the counters.
+- toolrules (`tool_rules_tests.cpp`, GitHub issue #8, 247 checks): how many calls a reply gets, with the FakeEngine
+  writing three (`fake:calls=3`): on chat, `tool_choice` auto / required / named against `parallel_tool_calls`
+  true / false / null / absent and one tool or several, at effort low and high (the thinking first), plain and
+  streamed, with the server's passes and with the engine's ThinkControl, and that `one_call` reaches the engine; on
+  Messages `tool_choice` auto / any / tool with and without `disable_parallel_tool_use`, on Responses
+  `parallel_tool_calls`, plain and streamed (the streamed items against the completed response); non-booleans 400 on
+  all three. The next turn after a cut reply continues the cached conversation (cached = prompt + reply, no
+  divergence), where the cut without the engine's stop costs one. A call to an unknown tool (`terminal`) is a call on
+  all three APIs, plain and streamed, and its text with `--unknown-calls-as-text`; also a name over several tokens, a
+  dotted one, after the thinking under `required`, and as the first of three under `parallel_tool_calls: false`. Calls
+  stay text without tools and under `tool_choice` none. Where the one-call stop meets the rest, on all three APIs, plain
+  and streamed:
+  - A first call that went out as text (`--unknown-calls-as-text`, a 130-character name): its text, then the next
+    call, from a second pass whose prompt ends with the `[TOOL_CALLS]` and still has one_call.
+  - The cap right at that `[TOOL_CALLS]`: the text alone, `length`, `completion_tokens` = `max_tokens`.
+  - First-call arguments that are no JSON (`fake:args=scalar`, `fake:args=broken`), also under a named choice: the
+    call as written, no second one (the engine's stop used); on Messages without streaming the model's text and
+    `end_turn`.
+  - An `[ARGS]` in the text before the call (`fake:strayargs`): the text, then the call, in one pass.
+  - A first call written `name{...}` without `[ARGS]` (`fake:noargs`, JSON and broken JSON): cut by the server at the
+    second call's `[TOOL_CALLS]`, the engine's stop unused.
+  - A pass that starts at the server's `[TOOL_CALLS]` (required, `fake:nocall`, two calls): the stop at the second.
+  - An engine that ignores one_call (`ignore_one_call`): the server's own cut, one pass.
+  - The server's thinking pass keeps one_call.
+  - No one_call without tools or under `tool_choice` none.
+
+  A call in the thinking (`fake:thinkcall`) under `required`, with the server's passes and with ThinkControl, one call
+  or several: thinking text, the call after it, `think_calls` false at the engine; text after such thinking still gets
+  the server's `[TOOL_CALLS]`; without tools the thinking budget still ends the thinking and `reasoning_tokens` counts
+  it. A call to a name no client offered without tools, between
+  "Let me look.\n\n" and "\n\nDone.": the answer as written, white space included, plain and streamed.
 
 The GPU scripts below were written for the Qwen server and are not ported to Mistral 5 Nano.
 

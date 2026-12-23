@@ -28,6 +28,17 @@ enum class EventKind : uint8_t {
 
 enum class EndReason : uint8_t { stop, length, cancelled };
 
+// What a call to a name outside the request's tools becomes, decided when its name is complete (at [ARGS], at a `{`
+// that opens the arguments without it, or at the end): `call` a call like the others; `name_like` a call if a client
+// could have offered the name (tool_name_like), else text; `text` text.
+enum class Unknown : uint8_t { call, name_like, text };
+
+// Whether a client could have offered a tool of this name: OpenAI's and Anthropic's names are letters, digits, _ and
+// -, '.' joins a Responses namespace to its tool (ns.name), hence twice their 64 characters. What the model writes
+// after a [TOOL_CALLS] that starts no call (its thinking, "I should read it.[/THINK][TOOL_CALLS]read_file", read as
+// one name up to [ARGS]) fails this.
+bool tool_name_like(std::string_view name) noexcept;
+
 struct Event {
     EventKind kind = EventKind::content;
     EndReason reason = EndReason::stop;   // end
@@ -46,9 +57,14 @@ public:
     Parser(const Parser&) = delete;
     Parser& operator=(const Parser&) = delete;
 
-    // A new reply. Both arguments are kept for the server's sake and change nothing: a reply always starts as answer
-    // text (the model opens [THINK] itself), and calls are read without the tools' schemas.
-    void reset(bool thinking, std::span<const ToolSpec> tools);
+    // A new reply. A reply always starts as answer text (the model opens [THINK] itself): `thinking` is kept for the
+    // server's sake and changes nothing; calls are read without the tools' schemas. `tools` (they must outlive the
+    // reply) and `unknown` decide which calls are text: such a call goes out as the text the model wrote, white space
+    // before it included ("[TOOL_CALLS]" + the name as written + "[ARGS]" when there was one), and the reply goes on
+    // where it was, in the answer or in the thinking, as if the [TOOL_CALLS] had opened nothing; it does not count as
+    // a call. `think_calls` false: a [TOOL_CALLS] in the thinking is thinking text (the request forces its call after
+    // the thinking: tool_choice required or named); with no tools and Unknown::text it is text anyway.
+    void reset(bool thinking, std::span<const ToolSpec> tools, Unknown unknown = Unknown::call, bool think_calls = true);
 
     // One generated token. `out` is cleared and receives the token's events; their text stays valid until the next
     // call. Returns true when the token ended the reply (</s>): the end event is in `out`.
@@ -62,8 +78,9 @@ public:
     bool in_thinking() const noexcept;      // inside [THINK] ... [/THINK]: the next text would be reasoning
     uint32_t calls_complete() const noexcept;
     bool call_cut() const noexcept;          // a call was left incomplete
+    bool call_open() const noexcept;         // a call's tool_start was sent and its tool_end not yet
     // OpenAI's finish_reason for the reply so far: "length" when it ended by the token cap; "tool_calls" when it
-    // ended on </s> after at least one call; else "stop".
+    // ended on </s> after at least one call (calls that became text do not count); else "stop".
     std::string_view finish_reason() const noexcept;
 
     struct Impl;

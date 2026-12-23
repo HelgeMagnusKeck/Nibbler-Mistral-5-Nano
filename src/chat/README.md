@@ -33,11 +33,11 @@ for that reason and do nothing now; they are marked.
 
 | What | Meaning |
 |---|---|
-| `Parser(tok)`, `reset(thinking, tools)` | One per generation, reused. Both arguments are ignored: a reply always starts as answer text, and calls are read without the tools' schemas (arguments are JSON as the model writes them). |
+| `Parser(tok)`, `reset(thinking, tools, unknown, think_calls)` | One per generation, reused. `thinking` is ignored (a reply always starts as answer text), and calls are read without the tools' schemas (arguments are JSON as the model writes them). `unknown` says which calls are text: `call` (the default) none; `name_like` one to a name not in `tools` that is no tool name at all (`tool_name_like`: letters, digits, `_`, `-`, `.`, at most 128); `text` every one to a name not in `tools`. A text call comes out as the text the model wrote, where it stood (answer or thinking), and is no call (the indices of later calls skip it). `think_calls` false: a `[TOOL_CALLS]` in the thinking is thinking text (tool_choice required or named: the call comes after it); so it is when no call could be one (no tools, `unknown` text). |
 | `push(id, events)` | `events` is cleared and gets what the token produced; the views stay valid until the next call. Returns true on `</s>`. |
 | `finish(reason, events)` | The reply ends without `</s>` (`length`, `cancelled`): flushes held bytes, closes an open call, sends `end`. |
 | `Event` | `reasoning` / `content` (text), `tool_start` (text = the stripped name, sent when `[ARGS]` arrives), `tool_args` (the next piece of the arguments as written; all pieces joined equal `tool_end`'s text), `tool_end` (text = the arguments: the first complete JSON value, `{}` when empty, the stripped text when it is no JSON; sent as soon as the value is complete; `complete` false for a call cut by the cap, then `raw` = `"[TOOL_CALLS]name[ARGS]"` + the text written), `end` (`reason`). |
-| `finish_reason()` | `"length"` when cut by the cap (even with calls); `"tool_calls"` when it ended on `</s>` after a call; else `"stop"`. Also `ended()`, `in_thinking()`, `calls_complete()`, `call_cut()`. |
+| `finish_reason()` | `"length"` when cut by the cap (even with calls); `"tool_calls"` when it ended on `</s>` after a call (a text call is none); else `"stop"`. Also `ended()`, `in_thinking()`, `calls_complete()`, `call_cut()`, `call_open()` (a call's arguments have begun and hold no complete JSON value yet). |
 
 `media.h` / `media.cpp` (widening Qwen's image pads) are unchanged and unused: tekken has no pad tokens, and the
 encoder refuses image and video parts.
@@ -71,7 +71,10 @@ no transition is its name as text; other control tokens are dropped without cutt
 unfinished character (U+FFFD). Trailing white space of reasoning and content is held until more text follows;
 reasoning's is dropped at its end, content's when a call starts. Arguments: leading white space skipped, strings and
 nesting tracked, the value checked with `src/json` when its last bracket closes; numbers and literals are held to the
-end and cut as Python's `raw_decode` cuts them. Linear in the reply (hostile cases in the tests).
+end and cut as Python's `raw_decode` cuts them. Linear in the reply (hostile cases in the tests). A call that is text
+(reset's `unknown`) is decided when its name is complete (at `[ARGS]`, at a `{` without it, or at the call's end): the
+`[TOOL_CALLS]`, the name as written and its opener go out as text with the white space held before them, and the reply
+goes on in the state it had before the `[TOOL_CALLS]` (the arguments are text there, a later `[TOOL_CALLS]` a new call).
 
 ## Choices where Nibbler differs from mistral-common / vLLM
 
@@ -124,7 +127,8 @@ dir default `NIBBLER_MODEL_DIR`, else `D:/Models/Mistral-5-Nano-95B-A7B-Preview`
   characters, broken and partial JSON, `name{`, text after `</s>`, cut by the cap) must stream to its parsed values,
   with every call's streamed pieces equal to its final arguments.
 - **parser**: when tool_start and tool_end come, cut calls and `raw`, scalars as `raw_decode` reads them, held white
-  space, characters and markers, the forced opening, reset.
+  space, characters and markers, the forced opening, reset; text calls (each `unknown` mode, white space before and
+  after them, one in the thinking, the indices of the calls after one) and `think_calls`.
 - **speed**: the table above; fails if encoding costs 10 ms beyond tokenizing, the parser falls below 2 M tokens/s,
   20,000 results take 0.5 s, or a hostile kind grows faster than linear.
 

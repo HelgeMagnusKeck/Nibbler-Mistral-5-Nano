@@ -60,8 +60,9 @@ struct TokenInfo {
 // Ids the engine writes on its own are delivered through Sink::tokens like generated ones (TokenInfo logprob 0,
 // n_top 0), count against max_tokens and in Finish::predicted_n, and are read by the model before it goes on.
 // "Inside the thinking" (docs/nano/11-chat.md 6.5): a Mistral prompt never ends inside it; the model opens it itself
-// with [THINK] (34, at any effort, or not at all) and leaves it with [/THINK] (35) or [TOOL_CALLS] (9). The markers
-// are not counted. The model may open it more than once: the counts go on over all its thinking.
+// with [THINK] (34, at any effort, or not at all) and leaves it with [/THINK] (35) or, where a call may start there
+// (RequestSpec::think_calls), [TOOL_CALLS] (9). The markers are not counted. The model may open it more than once: the
+// counts go on over all its thinking.
 struct ThinkControl {
     bool thinking = false;                // watch the thinking (the server sets it for every chat request it plans
                                           // an end for); false: nothing of this struct applies
@@ -73,8 +74,8 @@ struct ThinkControl {
                                           // `loop_tokens` equal tokens in a row inside the thinking
     int32_t loop_tokens = 0;              // > 0: the repeat limit
     std::span<const int32_t> after;       // written right after every [/THINK] (the model's, `wrap`'s or `close`'s).
-                                          // This server leaves it empty: a forced call's opening ends the prompt
-                                          // (the model cannot think before a forced call)
+                                          // The server sets [TOOL_CALLS] for tool_choice required among several
+                                          // tools (the call follows the thinking), else leaves it empty
 };
 
 // One image, or one frame group of a video, in the prompt (the Qwen form of docs/design/vision.md 5, kept for a
@@ -116,7 +117,52 @@ struct RequestSpec {
     // against the tokens the model chooses, so the tokens never change. Empty: none. Engines without copy drafts
     // ignore it.
     std::span<const int32_t> prediction;
+    // One tool call at most (2026-12-23: tool_choice naming a function, parallel_tool_calls false): a [TOOL_CALLS]
+    // in a call's arguments (CallPlace below) would open a second call, so it ends the request as a stop id does:
+    // delivered as the last id, FinishReason::stop, never fed. The server cuts the reply at the first call's end
+    // anyway; this keeps the engine from writing past it until the cancel arrives, and keeps the overrun out of the
+    // conversation cache, so the client's next turn, which goes on after that call, continues the cached conversation
+    // instead of reading its end again. The server decides what that [TOOL_CALLS] is (generate.cpp): never shown
+    // after a call it counted, the start of the next pass after calls that went out as text. Engines may ignore it.
+    // The stop needs the [ARGS]: a call written name{...} without it (the parser's fallback) is cut by the server only.
+    bool one_call = false;
+    // Whether a [TOOL_CALLS] inside the thinking opens a call (src/chat Parser::reset's think_calls). False when the
+    // request forces its call after the thinking (tool_choice required or named) or offers no tools: such a
+    // [TOOL_CALLS] is thinking text and the thinking goes on. ThinkControl and one_call (CallPlace) read it alike.
+    bool think_calls = true;
 };
+
+// Where a reply stands, as src/chat's Parser reads the markers: [THINK] outside a call opens the thinking, [/THINK]
+// closes it; a [TOOL_CALLS] opens a call (its name), outside a call or in the arguments, and inside the thinking only
+// where calls may start there (RequestSpec::think_calls); the [ARGS] after it opens the arguments; every other marker
+// is text where it stands. RequestSpec::one_call stops at a [TOOL_CALLS] in the arguments. One reading for the engines
+// and for the server, which follows it to know where the engine stops. A call that the parser turns into text (a name
+// no client offered) is still a call here: the server knows it is none (generate.cpp).
+enum class CallPlace : uint8_t { outside, thinking, name, args };
+
+inline CallPlace call_place(CallPlace at, int32_t id, bool think_calls) {
+    switch (id) {
+        case text::tekken::kThink: return at == CallPlace::outside ? CallPlace::thinking : at;
+        case text::tekken::kThinkEnd: return at == CallPlace::thinking ? CallPlace::outside : at;
+        case text::tekken::kToolCalls: return at == CallPlace::thinking && !think_calls ? at : CallPlace::name;
+        case text::tekken::kArgs: return at == CallPlace::name ? CallPlace::args : at;
+        default: return at;
+    }
+}
+
+// Where a request starts: its prompt's last id says it. A forced call's opening ([TOOL_CALLS]name[ARGS]) leaves it in
+// the arguments, the server's own [TOOL_CALLS] (tool_choice required, or the pass after calls that went out as text)
+// in a name; any other prompt outside a call and outside the thinking (no prompt ends inside it: the model opens it,
+// and the server's passes start after a [/THINK] or a [TOOL_CALLS] it wrote).
+inline CallPlace call_place_start(std::span<const int32_t> prompt) {
+    if (prompt.empty()) return CallPlace::outside;
+    return prompt.back() == text::tekken::kArgs        ? CallPlace::args
+           : prompt.back() == text::tekken::kToolCalls ? CallPlace::name
+                                                       : CallPlace::outside;
+}
+
+// RequestSpec::one_call's stop: token `id` written where the reply stands at `at`.
+inline bool second_call(CallPlace at, int32_t id) { return at == CallPlace::args && id == text::tekken::kToolCalls; }
 
 enum class FinishReason : uint8_t {
     stop,       // an end token or a stop id: it was delivered as the last id

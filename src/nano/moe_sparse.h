@@ -20,7 +20,8 @@ struct MoeGroup;   // moe_prompt.h
 //          which the NVFP4 conversion wrote into both of its 16-value blocks)
 // Value of (r, j): e2m1 x e4m3 x scale2 (scale2 as before), exactly the fragment-order value.
 // In place for experts [0, n): w2 codes at codes + e kExpertCodes + kExpertMatCodes, scales likewise. `scratch` holds
-// `batch` w2 matrices (codes, then scales: batch x (kExpertMatCodes + kExpertMatScales) bytes).
+// `batch` w2 matrices (codes, then scales: batch x (kExpertMatCodes + kExpertMatScales) bytes). scales nullptr
+// (expert_s2, whose loader writes the 2-bit form straight from the E8M0 bytes): the codes only.
 cudaError_t experts_w2_to_units(uint8_t* codes, uint8_t* scales, int n, uint8_t* scratch, int batch, cudaStream_t s);
 
 // w2 products of every pair of the grouping (after moe_group_build on the same stream; h f16 [slots][4096] by the

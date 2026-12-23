@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 
 #include "src/kern/prod/k8_core.cuh"
 #include "src/kern/prod/prod_core.cuh"
@@ -94,13 +95,20 @@ __device__ __forceinline__ void e2m1x8_to_f16x2(uint32_t w, uint32_t (&o)[4]) {
 // persistent kernel, e.g. an expert's gate+up and its down product).
 // U (optional): K steps per barrier, 1 or 2 (then every chain needs an even number of K steps). The loads run ST - U
 // steps ahead.
-template <int FMT, int C, int WM, int WN, int MI, int NI, int ST, int MINB = 1, int C2 = C, int U = 1>
+// S2 (optional, kNVFP4 / kFP4x2 weights; src/nano option expert_s2, lever 61): the weight tiles' scales in the 2-bit form
+// of prod_core's tile_nvfp4s2 (TileRef::s = the tile's K/8 step bytes, then its 16 base bytes). A tile's ring entry per
+// group of 4 steps is 48 bytes (that quad's 32 step bytes, the bases) instead of 256; the scales computed from them are
+// the E4M3 values of the form without S2, so the same bits.
+template <int FMT, int C, int WM, int WN, int MI, int NI, int ST, int MINB = 1, int C2 = C, int U = 1, bool S2 = false>
 struct Cfg {
     // MINB: CTAs per SM the registers must allow (__launch_bounds__).
     static constexpr int kFmt = FMT, kC = C, kC2 = C2, kWM = WM, kWN = WN, kMI = MI, kNI = NI, kST = ST, kMinB = MINB;
     static constexpr int kU = U;
     static_assert((U == 1 || U == 2) && ST > U);
     static constexpr bool kFP4W = FMT == kNVFP4 || FMT == kFP4x2;   // NVFP4 weight tiles (codes, scale ring)
+    static constexpr bool kS2 = S2;
+    static_assert(!S2 || kFP4W, "S2: NVFP4 weight tiles only");
+    static constexpr int SCH = S2 ? 3 : 16;   // 16-byte scale chunks per tile and group of 4 steps
     static_assert(!kFP4W || ST <= 5, "the scale ring holds 2 groups of 4 steps: loads at most 4 steps ahead");
     static constexpr int BM = WM * MI * 16, BN = WN * NI * 8, NT = 32 * WM * WN;
     static constexpr int M16 = BM / 16;
@@ -113,7 +121,7 @@ struct Cfg {
     static constexpr int SBYTES = FMT == kI8G ? BN * 8 : 0;   // kI8G: the two group scales of each row and K step
     using Acc = std::conditional_t<FMT == kI8A8, int, float>;   // accumulator (raw sums the store receives)
     static constexpr int STAGE = ABYTES + BBYTES + SBYTES;
-    static constexpr int SRINGA = kFP4W ? M16 * 256 : 0;
+    static constexpr int SRINGA = kFP4W ? M16 * SCH * 16 : 0;
     static constexpr int SRING = SRINGA + (FMT == kFP4x2 ? BN * 32 : 0);   // one scale slot (the ring has two)
     static constexpr int ST_BYTES = ST * STAGE + 2 * SRING;
     static constexpr int LC = C == 1 ? 0 : C == 2 ? 1 : C == 4 ? 2 : 3;
@@ -212,11 +220,31 @@ struct Prep {
 };
 // A policy may ask for shared memory of its own (static constexpr int kXSmem): epilogue(job, xs) gets it, and after
 // the job's stores and a barrier every thread calls tile_out(e, xs) (e.g. to requantize the job's outputs).
+// Deferred (static constexpr int kOutPieces = N as well, and tile_out_piece(e, xs, k) for k < N, whose pieces together
+// do what tile_out does): the job's tile_out runs in N pieces inside the CTA's next job, one in each of its first N
+// phases, so its work overlaps that job's loads and mma instead of holding the CTA up (the tensor cores idle through an
+// epilogue). xs is safe: the next job's first phase follows a barrier after the stores, and its own stores follow its
+// last phase's barrier (N < its phases; a shorter job finishes the pieces before it stores). The CTA's last job runs
+// its pieces after the loop. Not with finish(): it would publish a job whose tile_out has not run.
 template <class P>
 __host__ __device__ constexpr int xsmem() {
     if constexpr (requires { P::kXSmem; }) return P::kXSmem;
     else return 0;
 }
+template <class P>
+__host__ __device__ constexpr int out_pieces() {
+    if constexpr (requires { P::kOutPieces; }) return P::kOutPieces;
+    else return 0;
+}
+// The type of epilogue(job, xs) (int for policies without shared memory of their own).
+template <class P, bool = (xsmem<P>() > 0)>
+struct OutCtx {
+    using type = int;
+};
+template <class P>
+struct OutCtx<P, true> {
+    using type = decltype(std::declval<const P&>().epilogue(std::declval<const Job&>(), std::declval<uint8_t*>()));
+};
 template <class G>
 __host__ __device__ constexpr int prep_offset() {
     return (G::ST_BYTES + 2 * static_cast<int>(sizeof(Prep<G>)) + 15) & ~15;
@@ -237,6 +265,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
     constexpr bool kWait = requires(const P& q, const Job& j) { q.wait(j); };
     constexpr bool kFinish = requires(const P& q, const Job& j) { q.finish(j); };
     constexpr bool kOut = xsmem<P>() > 0;   // epilogue(job, xs), then all threads: barrier, tile_out(e, xs)
+    constexpr int kPieces = kOut ? out_pieces<P>() : 0;   // > 0: tile_out deferred into the next job's phases
     constexpr bool kCtx = kOut || requires(const P& q, const Job& j) { q.epilogue(j); };
     auto ksteps = [&](const Job& j) -> int {
         if constexpr (kKsteps) return pol.ksteps(j);
@@ -316,7 +345,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
     constexpr int AROWS = (AITEMS + NT - 1) / NT;
     constexpr int ADST = FMT == kBF16 ? 32 : G::kFP4W ? 16 : G::I8X ? 32 : 64;
     constexpr int ASTEP = FMT == kBF16 ? 128 : G::kFP4W ? 512 : 1024;   // source bytes per K step
-    constexpr int SITEMS = G::kFP4W ? M16 * 16 : 0;
+    constexpr int SITEMS = G::kFP4W ? M16 * G::SCH : 0;   // S2: chunk q % 3 of tile q / 3 (0, 1: steps, 2: bases)
     static_assert(FMT != kFP4x2 || 2 * BN <= NT, "kFP4x2: one thread per 16 bytes of activation scales");
     constexpr int SROWS = (SITEMS + NT - 1) / NT;
     static_assert(FMT != kBF16 || NT % 64 == 0, "BF16 items of one thread must share g, ih and t");
@@ -355,6 +384,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
     const uint8_t* asrc[AROWS];
     const uint8_t* asrc8[FMT == kBF16 ? AROWS : 1];   // BF16: row g + 8
     const uint8_t* ssrc[SROWS > 0 ? SROWS : 1];
+    uint32_t sstep[G::kS2 && SROWS > 0 ? SROWS : 1];   // S2: source bytes per group of 4 steps (32 steps, 0 bases)
     bool bok[BROWS], aok[AROWS], aok8[FMT == kBF16 ? AROWS : 1], sok[SROWS > 0 ? SROWS : 1];
     const uint8_t* gsrc = nullptr;   // kI8G: row tid's group scales
     bool gok = false;
@@ -403,9 +433,15 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
         }
 #pragma unroll
         for (int j = 0; j < SROWS; ++j) {
-            const int q = tid + j * NT, ti = q >> 4;
+            const int q = tid + j * NT, ti = q / G::SCH;
             sok[j] = (SITEMS % NT == 0 || q < SITEMS) && p.arows[ti] > 0;
-            ssrc[j] = sok[j] ? p.as[ti] + (q & 15) * 16 : safe;
+            if constexpr (G::kS2) {
+                const int c = q - ti * 3;
+                sstep[j] = c < 2 ? 32 : 0;
+                ssrc[j] = sok[j] ? p.as[ti] + (c < 2 ? 16 * c : kj >> 3) : safe;
+            } else {
+                ssrc[j] = sok[j] ? p.as[ti] + (q & 15) * 16 : safe;
+            }
         }
     };
     auto load_next = [&]() {
@@ -441,7 +477,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
 #pragma unroll
                 for (int j = 0; j < SROWS; ++j)
                     if (SITEMS % NT == 0 || tid + j * NT < SITEMS)
-                        cp16(d + j * NT * 16, ssrc[j] + static_cast<uint32_t>(lst >> 2) * 256, sok[j]);
+                        cp16(d + j * NT * 16, ssrc[j] + static_cast<uint32_t>(lst >> 2) * (G::kS2 ? sstep[j] : 256u), sok[j]);
                 if constexpr (FMT == kFP4x2)
                     if (tid < 2 * BN) cp16(d + G::SRINGA, bssrc + static_cast<uint32_t>(lst >> 2) * 32, bsok);
                 ++lgrp;
@@ -514,8 +550,17 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
             for (int mi = 0; mi < MI; ++mi) {
                 const int tl = wm * MI + mi;
                 wv[mi] = *reinterpret_cast<const uint4*>(As + tl * 512 + lane * 16);
-                const uint8_t* sr = ring + tl * 256 + (st & 3) * 4;
-                sfa[mi] = fp4_sfa(*reinterpret_cast<const uint32_t*>(sr + 2 * g * 16), *reinterpret_cast<const uint32_t*>(sr + (2 * g + 1) * 16), t);
+                if constexpr (G::kS2) {
+                    // lane t = 0 / 1: row g / g + 8, its blocks 0, 1 (the step's first 32 values) and 2, 3 as E4M3 bytes
+                    // of 2^(E - 15 + step), from f16 by an exact conversion
+                    const uint8_t* sr = ring + tl * 48;
+                    const uint32_t d = sr[4 * g + (st & 3)] >> (4 * (t & 1)), e = sr[32 + 2 * g + (t & 1)];
+                    const uint32_t f = ((e + (d & 3u)) | ((e + ((d >> 2) & 3u)) << 16)) << 10;
+                    sfa[mi] = __byte_perm(ptx::f16x2_to_e4m3x2(f), 0, 0x1100);
+                } else {
+                    const uint8_t* sr = ring + tl * 256 + (st & 3) * 4;
+                    sfa[mi] = fp4_sfa(*reinterpret_cast<const uint32_t*>(sr + 2 * g * 16), *reinterpret_cast<const uint32_t*>(sr + (2 * g + 1) * 16), t);
+                }
             }
             uint4 xv[NI];
             uint2 sv[NI];
@@ -638,11 +683,20 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
                 for (int mi = 0; mi < MI; ++mi) {
                     const int tl = wm * MI + mi;
                     wv[mi] = *reinterpret_cast<const uint4*>(As + tl * 512 + lane * 16);
-                    const uint8_t* sr = smem + ST * G::STAGE + (cgrp & 1) * G::SRING + tl * 256;
-                    const uint32_t s4 = *reinterpret_cast<const uint32_t*>(sr + (2 * g + (t >> 1)) * 16 + (st & 3) * 4);
-                    const uint32_t c01 = ptx::e4m3x2_to_f16x2(s4), c23 = ptx::e4m3x2_to_f16x2(s4 >> 16);
-                    sc[mi][0] = __byte_perm(c01, 0, 0x1010), sc[mi][1] = __byte_perm(c23, 0, 0x1010);
-                    sc[mi][2] = __byte_perm(c01, 0, 0x3232), sc[mi][3] = __byte_perm(c23, 0, 0x3232);
+                    if constexpr (G::kS2) {   // f16x2 of 2^(E - 15 + step) in both halves (prod_core's kNVFP4S2)
+                        const uint8_t* sr = smem + ST * G::STAGE + (cgrp & 1) * G::SRING + tl * 48;
+                        const uint32_t d = sr[4 * g + (st & 3)], sb = *reinterpret_cast<const uint16_t*>(sr + 32 + 2 * g);
+                        constexpr uint32_t kOne = 0x04000400u;
+                        const uint32_t hg = (sb & 0xFFu) * kOne, hg8 = (sb >> 8) * kOne;
+                        sc[mi][0] = hg + (d & 3u) * kOne, sc[mi][1] = hg8 + ((d >> 4) & 3u) * kOne;
+                        sc[mi][2] = hg + ((d >> 2) & 3u) * kOne, sc[mi][3] = hg8 + ((d >> 6) & 3u) * kOne;
+                    } else {
+                        const uint8_t* sr = smem + ST * G::STAGE + (cgrp & 1) * G::SRING + tl * 256;
+                        const uint32_t s4 = *reinterpret_cast<const uint32_t*>(sr + (2 * g + (t >> 1)) * 16 + (st & 3) * 4);
+                        const uint32_t c01 = ptx::e4m3x2_to_f16x2(s4), c23 = ptx::e4m3x2_to_f16x2(s4 >> 16);
+                        sc[mi][0] = __byte_perm(c01, 0, 0x1010), sc[mi][1] = __byte_perm(c23, 0, 0x1010);
+                        sc[mi][2] = __byte_perm(c01, 0, 0x3232), sc[mi][3] = __byte_perm(c23, 0, 0x3232);
+                    }
                 }
             }
             sfor<2>([&](auto hh) {
@@ -765,6 +819,15 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
         for (int u = 0; u < U; ++u) permute(slot + u < ST ? slot + u : slot + u - ST);
         __syncthreads();
     };
+    // kPieces: the last job's tile_out context and how many of its pieces ran (kPieces: none left).
+    static_assert(kPieces == 0 || !kFinish, "finish() would publish a job before its deferred tile_out wrote");
+    uint8_t* const xs_out = smem + prep_offset<G>();
+    typename OutCtx<P>::type pend{};
+    int pdone = kPieces, jsteps = 0;   // jsteps: K steps of the current job
+    auto piece = [&]() {
+        if constexpr (kPieces > 0)
+            if (pdone < kPieces) pol.tile_out_piece(pend, xs_out, pdone++);
+    };
     // K steps st .. st + U - 1 of the current job.
     auto phase = [&](int st) {
         if (st > 0) publish();
@@ -773,6 +836,10 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
             if (lj < mine) load_next();
             cp_commit();
         }
+        // Before the compute (nano_w1_a4: 1 % faster than after it, the same as after its first step): the piece's
+        // stores leave while the mma run. Never in the last phase: the job's stores into xs follow its barrier.
+        if constexpr (kPieces > 0)
+            if (st + U < jsteps) piece();
 #pragma unroll
         for (int u = 0; u < U; ++u) {
             compute(slot, st + u);
@@ -795,6 +862,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
         if constexpr (kSkip) na = __shfl_sync(0xffffffffu, (pol.ncols(jb) - wn * NI * 8 + 7) >> 3, 0);
         // The job's chains, each S steps in ascending k (S a multiple of U), then the tree step.
         const int nst = ksteps(jb);
+        jsteps = nst;
         if constexpr (kAlt) {
             // Two K-plans: one loop for both, so the step's code exists once; the tree step is chosen at each
             // chain's end.
@@ -818,8 +886,14 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
                 chain_done(cc, std::integral_constant<int, C>{});
             });
         }
+        if constexpr (kPieces > 0) {
+            if (pdone < kPieces) {   // a job too short for the last job's pieces: the rest before its stores
+                while (pdone < kPieces) piece();
+                __syncthreads();
+            }
+        }
         if constexpr (kCtx) {
-            uint8_t* const xs = smem + prep_offset<G>();
+            uint8_t* const xs = xs_out;
             const auto ec = [&] {
                 if constexpr (kOut) return pol.epilogue(jb, xs);
                 else return pol.epilogue(jb);
@@ -840,7 +914,10 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
                         pol.store(ec, cv[ni][p], m16, jb.n0 + wn * NI * 8 + ni * 8 + 2 * t + p, g, cur[mi][ni][p],
                                   cur[mi][ni][p + 2]);
             }
-            if constexpr (kOut) {   // the job's stores into xs are complete; the next job's stores follow a barrier
+            if constexpr (kPieces > 0) {   // tile_out in the next job's phases (its first barrier orders the stores)
+                pend = ec;
+                pdone = 0;
+            } else if constexpr (kOut) {   // the job's stores into xs are complete; the next job's stores follow a barrier
                 __syncthreads();
                 pol.tile_out(ec, xs);
             }
@@ -862,6 +939,10 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
     if constexpr (kFinish) {
         __syncthreads();
         if (tid == NT - 32) pol.finish(prev);
+    }
+    if constexpr (kPieces > 0) {   // the CTA's last job
+        __syncthreads();
+        while (pdone < kPieces) piece();
     }
     cp_wait<0>();
     if constexpr (kGate) pol.gate_exit();

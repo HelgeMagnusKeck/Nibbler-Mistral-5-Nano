@@ -1,6 +1,7 @@
 // parser.cpp - Mistral 5 Nano's reply, token by token, into reasoning, answer and tool-call events: the state machine
 // of docs/nano/11-chat.md 6.2 on the marker ids, white space held back so that the streamed pieces join to the final
-// values of 6.3, and a call's arguments cut after their first complete JSON value. Linear in the reply's bytes.
+// values of 6.3, a call's arguments cut after their first complete JSON value, and calls to names the request could
+// not mean given back as the model's text. Linear in the reply's bytes.
 #include "src/chat/parser.h"
 
 #include <algorithm>
@@ -66,6 +67,9 @@ struct Parser::Impl {
     const text::Tokenizer& tok;
     text::Utf8Stream utf8;
     std::string piece;
+    std::span<const ToolSpec> tools;   // reset's: which calls are text (is_text)
+    Unknown unknown = Unknown::call;
+    bool think_calls = true;
 
     State state = State::content;
     EndReason end_reason = EndReason::stop;
@@ -76,6 +80,8 @@ struct Parser::Impl {
 
     // the open call
     uint32_t call_index = 0;
+    bool from_thinking = false; // its [TOOL_CALLS] came in the thinking
+    std::string call_hold;      // the content's held white space before it: dropped for a call, text for a text call
     bool started = false;       // tool_start sent
     std::string name_text;      // as written
     std::string name;           // stripped
@@ -115,16 +121,32 @@ struct Parser::Impl {
         raw.push_back(r);
     }
 
-    void reset() {
+    void reset(std::span<const ToolSpec> t, Unknown u, bool tc) {
+        tools = t;
+        unknown = u;
+        think_calls = tc;
         utf8 = text::Utf8Stream(tok);
         state = State::content;
         end_reason = EndReason::stop;
         content_hold.clear();
         reason_hold.clear();
+        call_hold.clear();
         calls_started = calls_done = 0;
-        cut = started = false;
+        cut = started = from_thinking = false;
         name_text.clear();
         args.clear();
+    }
+
+    // Whether a [TOOL_CALLS] in the thinking may open a call: not when the request's call must come after the thinking
+    // (reset's think_calls false), nor when no call could be one (no tools, and every unknown name is text).
+    bool calls_in_thinking() const { return think_calls && !(unknown == Unknown::text && tools.empty()); }
+
+    // Whether the call to `n` is text (reset's `unknown`).
+    bool is_text(std::string_view n) const {
+        if (unknown == Unknown::call) return false;
+        for (const ToolSpec& t : tools)
+            if (t.name == n) return false;
+        return unknown == Unknown::text || !tool_name_like(n);
     }
 
     // Text with its trailing white space held back: the held part goes out before the next text that is not all
@@ -153,8 +175,8 @@ struct Parser::Impl {
                 const size_t brace = t.find('{');
                 name_text += t.substr(0, brace);
                 if (brace == std::string_view::npos) return;
-                open_args();
-                args_text(t.substr(brace));
+                open_args({});
+                on_text(t.substr(brace));   // the arguments, or more text when the call is none
                 return;
             }
             case State::args: args_text(t); return;
@@ -172,8 +194,10 @@ struct Parser::Impl {
     // ---- calls ----
 
     void start_call() {
+        from_thinking = state == State::reasoning;
         if (state == State::name || state == State::args) end_call(true);
-        content_hold.clear();   // white space before a call is not part of the answer
+        call_hold = std::move(content_hold);   // white space before a call is not part of the answer (open_args)
+        content_hold.clear();
         state = State::name;
         call_index = calls_started++;
         started = false;
@@ -185,11 +209,32 @@ struct Parser::Impl {
         in_string = escape = false;
     }
 
-    void open_args() {
+    // The name is complete (at [ARGS], given as `opener`; at a `{` without it; at the end): the call starts, or it is
+    // text.
+    void open_args(std::string_view opener) {
         name.assign(py::strip(name_text));
+        if (is_text(name)) {
+            text_call(opener);
+            return;
+        }
+        call_hold.clear();
         event(EventKind::tool_start, name);
         started = true;
         state = State::args;
+    }
+
+    // A call that is none: the text the model wrote, and the reply back where it was before the [TOOL_CALLS] (what
+    // follows is read there: the arguments as text, a later [TOOL_CALLS] as a new call).
+    void text_call(std::string_view opener) {
+        --calls_started;
+        state = from_thinking ? State::reasoning : State::content;
+        if (!from_thinking) content_hold = std::move(call_hold);
+        call_hold.clear();
+        tmp.assign(kCallsText);
+        tmp += name_text;
+        tmp += opener;
+        if (from_thinking) held_text(EventKind::reasoning, reason_hold, tmp);
+        else held_text(EventKind::content, content_hold, tmp);
     }
 
     void send_args(size_t upto) {
@@ -278,7 +323,10 @@ struct Parser::Impl {
 
     // The call ends without a complete JSON value: at the next [TOOL_CALLS], at </s> or at the end of the output.
     void end_call(bool complete) {
-        if (!started) open_args();   // no [ARGS]: the name as written, no arguments
+        if (!started) {   // no [ARGS]: the name as written, no arguments
+            open_args({});
+            if (!started) return;   // text
+        }
         if (phase == Phase::done) return;
         const std::string_view rest = py::strip(std::string_view(args).substr(begin));
         if (phase == Phase::lead || rest.empty()) {
@@ -307,6 +355,7 @@ struct Parser::Impl {
             case State::content:
             case State::reasoning:
                 if (id == tk::kArgs) break;
+                if (id == tk::kToolCalls && state == State::reasoning && !calls_in_thinking()) break;
                 flush();
                 if (id == tk::kThink) state = State::reasoning;
                 else if (id == tk::kThinkEnd) state = State::content;
@@ -315,7 +364,7 @@ struct Parser::Impl {
             case State::name:
                 if (id != tk::kArgs) break;
                 flush();
-                open_args();
+                open_args(kArgsText);
                 return;
             case State::args:
                 if (id != tk::kToolCalls) break;
@@ -357,10 +406,20 @@ struct Parser::Impl {
     }
 };
 
-Parser::Parser(const text::Tokenizer& tok) : impl_(std::make_unique<Impl>(tok)) { impl_->reset(); }
+bool tool_name_like(std::string_view name) noexcept {
+    if (name.empty() || name.size() > 128) return false;
+    for (const char c : name)
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
+            return false;
+    return true;
+}
+
+Parser::Parser(const text::Tokenizer& tok) : impl_(std::make_unique<Impl>(tok)) { impl_->reset({}, Unknown::call, true); }
 Parser::~Parser() = default;
 
-void Parser::reset(bool, std::span<const ToolSpec>) { impl_->reset(); }
+void Parser::reset(bool, std::span<const ToolSpec> tools, Unknown unknown, bool think_calls) {
+    impl_->reset(tools, unknown, think_calls);
+}
 
 bool Parser::push(TokenId id, std::vector<Event>& out) {
     Impl& p = *impl_;
@@ -399,6 +458,9 @@ bool Parser::ended() const noexcept { return impl_->state == Impl::State::ended;
 bool Parser::in_thinking() const noexcept { return impl_->state == Impl::State::reasoning; }
 uint32_t Parser::calls_complete() const noexcept { return impl_->calls_done; }
 bool Parser::call_cut() const noexcept { return impl_->cut; }
+bool Parser::call_open() const noexcept {
+    return impl_->state == Impl::State::args && impl_->phase != Impl::Phase::done;
+}
 
 std::string_view Parser::finish_reason() const noexcept {
     const Impl& p = *impl_;

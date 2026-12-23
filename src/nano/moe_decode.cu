@@ -18,20 +18,27 @@ namespace {
 
 using kern::prodcore::TileRef;
 
-template <bool kW1>
+// kS2 (expert_s2): w1's 2-bit form (kNVFP4S2); w2 never comes here then (moe_sparse's own kernels read it).
+template <bool kW1, bool kS2 = false>
 __device__ __forceinline__ TileRef expert_tile(const uint8_t* codes, const uint8_t* scales, int e, int t) {
     constexpr int K = kW1 ? kLatent : kExpertHidden;
     const size_t x = static_cast<size_t>(e);
-    return kern::prodcore::tile_nvfp4(codes + x * kExpertCodes + (kW1 ? 0 : kExpertMatCodes),
-                                      scales + x * kExpertScales + (kW1 ? 0 : kExpertMatScales), K, t);
+    if constexpr (kS2) {
+        static_assert(kW1);
+        return kern::prodcore::tile_nvfp4s2(codes + x * kExpertCodes, scales + x * kExpertS2, K, t);
+    } else {
+        return kern::prodcore::tile_nvfp4(codes + x * kExpertCodes + (kW1 ? 0 : kExpertMatCodes),
+                                          scales + x * kExpertScales + (kW1 ? 0 : kExpertMatScales), K, t);
+    }
 }
 
 // Grouped: item i = (column tile q, weight tile t), t fastest, so consecutive items stream one expert's matrix. The
 // tile's columns are the pairs at slots base + n0 .. base + min(nend, n0 + 8 NT) - 1 (the host picks NT so that every
 // expert's pairs of the step fit, up to the grouping's 32 per column tile).
-template <bool kW1, int NT>
+template <bool kW1, int NT, bool kS2 = false>
 struct GroupPol {
     static constexpr bool kStaticWeights = false;   // the tiles depend on the router's output
+    static constexpr int kFmt = kS2 ? kern::prodcore::kNVFP4S2 : kern::prodcore::kNVFP4;
     static constexpr int M = kW1 ? kExpertHidden : kLatent, K = kW1 ? kLatent : kExpertHidden, kTiles = M / 16;
     const uint8_t* codes;
     const uint8_t* scales;
@@ -51,7 +58,7 @@ struct GroupPol {
     }
     __device__ TileRef tile(int i) const {
         const int q = i / kTiles;
-        return expert_tile<kW1>(codes, scales, qt[q].e, i - q * kTiles);
+        return expert_tile<kW1, kS2>(codes, scales, qt[q].e, i - q * kTiles);
     }
     __device__ const uint16_t* xrow(int i, int col) const {
         const ExpertTile t = qt[i / kTiles];
@@ -81,6 +88,7 @@ struct GroupPol {
 template <bool kW1>
 struct PairPol {
     static constexpr bool kStaticWeights = false;   // the tiles depend on the router's output
+    static constexpr int kFmt = kern::prodcore::kNVFP4;
     static constexpr int M = kW1 ? kExpertHidden : kLatent, K = kW1 ? kLatent : kExpertHidden, kTiles = M / 16;
     const uint8_t* codes;
     const uint8_t* scales;
@@ -122,7 +130,7 @@ struct PairPol {
 template <class P, int NT, int RB>
 __global__ void __launch_bounds__(256) experts_kernel(P p, int chains) {
     extern __shared__ float sm[];
-    kern::prodcore::run<kern::prodcore::kNVFP4, NT, 4, uint16_t, RB>(p, P::K, chains, sm);
+    kern::prodcore::run<P::kFmt, NT, 4, uint16_t, RB>(p, P::K, chains, sm);
 }
 
 constexpr int kSMs = 48;
@@ -164,12 +172,22 @@ cudaError_t launch_items(const P& pol, int C, int max_items, int waves, cudaStre
     });
 }
 
-template <bool kW1, int NT>
-cudaError_t go_grouped_nt(const ExpertSet& e, const MoeGroup& g, int npairs, const uint16_t* x, void* y, cudaStream_t s) {
-    using P = GroupPol<kW1, NT>;
+template <bool kW1, int NT, bool kS2>
+cudaError_t go_grouped_s2(const ExpertSet& e, const MoeGroup& g, int npairs, const uint16_t* x, void* y, cudaStream_t s) {
+    using P = GroupPol<kW1, NT, kS2>;
     const P pol{e.codes, e.scales, e.scale2, g.qt, g.nq, g.spair, x, y};
     // every column tile has a pair: at most npairs of them
     return launch_items<P, NT>(pol, kW1 ? e.w1_chains : e.w2_chains, npairs * P::kTiles, kGridWaves, s);
+}
+
+template <bool kW1, int NT>
+cudaError_t go_grouped_nt(const ExpertSet& e, const MoeGroup& g, int npairs, const uint16_t* x, void* y, cudaStream_t s) {
+    if constexpr (kW1) {
+        if (e.s2) return go_grouped_s2<kW1, NT, true>(e, g, npairs, x, y, s);
+    } else {
+        if (e.s2) return cudaErrorInvalidValue;   // expert_s2's w2 is unit-major: moe_sparse's kernels
+    }
+    return go_grouped_s2<kW1, NT, false>(e, g, npairs, x, y, s);
 }
 
 template <bool kW1>
@@ -185,6 +203,7 @@ cudaError_t go_grouped(const ExpertSet& e, const MoeGroup& g, int npairs, const 
 template <bool kW1>
 cudaError_t go_pairs(const ExpertSet& e, const int32_t* ids, int npairs, const uint16_t* x, void* y, cudaStream_t s) {
     if (npairs <= 0) return cudaSuccess;
+    if (e.s2) return cudaErrorInvalidValue;   // expert_s2 runs with moe_sparse: grouped only
     using P = PairPol<kW1>;
     const P pol{e.codes, e.scales, e.scale2, ids, npairs, x, y};
     return launch_items<P, 1>(pol, kW1 ? e.w1_chains : e.w2_chains, npairs * P::kTiles, 0, s);

@@ -10,6 +10,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -264,6 +265,7 @@ void ApiServer::Impl::dispatch(net::Request& req, net::Response& res) {
         if (path == "/props") return props(res);
         if (path == "/slots") return slots(res);
         if (path == "/metrics") return metrics_route(res);
+        if (path == "/v1/status") return status_route(res);   // not /status: Basalt's is another object
         if (path == "/api/monitor") return monitor_route(req, res);
         if (path == "/api/agents" || path == "/api/agents/detail") return agents_route(req, res, path);
         if (path == "/api/routes") return routes_route(req, res);
@@ -407,6 +409,37 @@ void ApiServer::Impl::models(net::Response& res, std::string_view id) {
     std::string s;
     JsonOut j(s);
     j.obj().kv("object", "list").key("data").arr().raw(row).end_arr().key("models").arr().raw(row).end_arr().end_obj();
+    send_json(res, 200, s);
+}
+
+// GET /v1/status: the part of Basalt's object that tools read to wait until the server is idle or to see whether
+// others used it meanwhile. concurrency: running (requests in a slot), queued (every other request being handled: still
+// being prepared before the engine, in the engine's queue, not yet picked up, between two passes, or finished by the
+// engine with its end not yet processed by the connection thread), serving (the slots). activity: requests (every
+// request the engine took, so it only grows; equal to /metrics totals.requests once those have ended) and in_flight
+// (running + queued, as Basalt's). The counts are the server's own (Impl::preparing, taken, ended), which a client's
+// answer cannot outrun; the engine's snapshot only splits them into running and queued. A request refused before the
+// engine is in queued while it is checked, never in requests.
+void ApiServer::Impl::status_route(net::Response& res) {
+    // In this order: a request moves from preparing to taken to ended, so it is never missed, at worst counted twice
+    // for a moment.
+    const int64_t preparing_n = preparing.load();
+    const int64_t ended_n = ended.load();
+    const int64_t taken_n = taken.load();
+    const int64_t in_engine = taken_n - ended_n;
+    const StatusSnapshot st = engine.status();
+    int64_t busy = 0;
+    for (int32_t r = 0; r < st.total_slots && r < kMaxSlots; ++r) busy += st.slots[static_cast<size_t>(r)].request != 0;
+    const int64_t running = std::min(busy, in_engine);   // a slot the snapshot still shows after the answer went out
+    const int64_t queued = in_engine - running + preparing_n;
+    std::string s;
+    JsonOut j(s);
+    j.obj().kv("engine", std::string("nibbler ") + kVersion).kv("model", cfg.model_id);
+    j.key("concurrency").obj().kv_int("running", running).kv_int("queued", queued).kv_int("serving", st.total_slots);
+    j.end_obj().key("activity").obj().kv_int("requests", taken_n).kv_int("in_flight", running + queued).end_obj();
+    j.key("context").obj().kv_int("native", n_ctx).kv_int("max_positions", n_ctx).end_obj();
+    j.key("dialects").arr().str("/v1/chat/completions").str("/v1/messages").str("/v1/responses").end_arr();
+    j.end_obj();
     send_json(res, 200, s);
 }
 

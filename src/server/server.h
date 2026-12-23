@@ -20,7 +20,7 @@ namespace fp4::server {
 
 // The product version, as released: /props (build_info and nibbler.version) and the first line of nibbler --help.
 // tools/release/package.ps1 -Version writes the same number into package.json; keep the two equal.
-inline constexpr const char* kVersion = "0.4.12";
+inline constexpr const char* kVersion = "0.4.13";
 
 struct ServerConfig {
     std::string address = "127.0.0.1";              // "0.0.0.0" for the LAN
@@ -36,6 +36,11 @@ struct ServerConfig {
     // cap of 32 or more), 0 off, N that many tokens kept for the answer.
     int32_t answer_room = -1;
     int32_t thinking_loop_tokens = 256;              // one token this often in a row inside the thinking ends it; 0 off
+    // A call to a tool the request does not offer: false (the default) a tool call like the others, so an agent can
+    // answer that the tool does not exist; true the text the model wrote ("[TOOL_CALLS]name[ARGS]{...}", 0.4.12's
+    // behaviour; --unknown-calls-as-text). A request without tools (or with tool_choice none), and a name no client
+    // could have offered, get the text either way (generate.cpp start_parser, src/chat Parser).
+    bool unknown_calls_as_text = false;
     // Without an API key (S14 2.2): Host names allowed besides IPs, localhost, *.localhost and the server's own names
     // ("*" any; ".example.com" it and below), and web origins allowed to POST ("*" any page).
     std::vector<std::string> allowed_hosts;
@@ -46,6 +51,11 @@ struct ServerConfig {
     // --plan of the Qwen server beside this one on Linux counts it as free (gpu.h server_on_port). Empty: no
     // "memory" (the FakeEngine).
     std::function<gpu::Held()> held_memory;
+    // Tests only (tests/server), called on a request's connection thread: answer_sent right after its answer, or its
+    // stream's end, went out (/v1/status counts the end before); ids_taken after each batch of the engine's ids was
+    // handled (a hook that throws stands for any exception while the engine still runs the request). Empty: nothing.
+    std::function<void()> answer_sent;
+    std::function<void()> ids_taken;
 };
 
 class ApiServer {

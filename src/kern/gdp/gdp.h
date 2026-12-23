@@ -39,6 +39,23 @@ inline constexpr size_t kStateBytes = kStateFloats * 4;                    // 88
 // values give the same bits.
 enum class Fmt : uint8_t { bf16 = 0, f32 = 1 };
 
+// Lazy commit (decode and window launches; src/nano README "GDP lazy commit"). A staged row holds the bf16 bits of the
+// projection values a row's state update reads: q | k | v at their conv channels (kConv), then a (kA), then b (kB); no
+// z, which only the output needs. A pending row is replayed from its staged row (conv, gates, norms, the three
+// updates; no read, no output) with the row's own arithmetic, so the state after the replay has the bits the row gave
+// when it ran first.
+inline constexpr int kStageRow = kConv + kA + kB;  // 16,992 bf16: the least Layer::ld_stage
+inline constexpr int32_t kPendStore = 1;          // Pend::flags: S and hist after the replay into the read state
+
+// Per launch row (decode) or sequence (window), host-written, read before the PDL wait with `early`.
+struct Pend {
+    int32_t row0;    // staged row of the first pending row
+    int32_t nrows;   // pending rows, replayed before the launch's own rows (0: none)
+    int32_t put;     // staged row for the launch's row 0 of this sequence (row j at put + j); < 0: not staged
+    int32_t flags;   // kPendStore: after the replay, S and hist into the sequence's own state (in place)
+};
+static_assert(sizeof(Pend) == 16);
+
 // Weights of one layer as stored in the checkpoint (BF16 bits), device pointers.
 struct Weights {
     const uint16_t* q_conv;    // attention.q_conv1d.weight [3072][4], tap 3 multiplies the current token
@@ -66,15 +83,27 @@ struct Layer {
     size_t state_stride;           // floats from one state index to the next (kStateFloats, or x layers if slot-major);
                                    // a multiple of 4
     // Output, the input of wo: n = rmsnorm(o * silu(z)) * o_norm. out16 set: bf16(n) (RN, the reference's rounding)
-    // there; else f32 n in out. Rows 4-byte (out16) / 8-byte (out) aligned, strides even.
+    // there; else f32 n in out (if set). Rows 4-byte (out16) / 8-byte (out) aligned, strides even.
     uint16_t* out16 = nullptr;  int ld_out16 = 0;
     float* out = nullptr;       int ld_out = 0;
+    // q8 set (prompt forms only): also the W8A8 group codes of bf16(n), as kern/prod's prod8g_quantize would write them
+    // (q8g.cuh): codes [rows][ld_q8] bytes in group order, scales xs8 [rows][kOut / 32]; a head's 64 values are one
+    // 64-value step, lanes 16 i .. 16 i + 15 of the gated norm's warp its group i. Rows 2-byte aligned.
+    int8_t* q8 = nullptr;       int ld_q8 = 0;
+    float* xs8 = nullptr;
     float* o_debug = nullptr;   int ld_o = 0;   // optional [rows][1536]: o before the gated norm, f32 (tests)
     bool round_o = true;           // o rounded to bf16 before the gate (reference, spec 02 step 7 / 9.3); false: f32
     // false: the kernel reads the row table, S and hist only after griddepcontrol.wait. true: before it (overlaps the
     // state load with the previous kernel's tail); legal only if the table is host-written before the launch and no
-    // kernel that writes this layer's state can still be running in the same graph launch.
+    // kernel that writes this layer's state can still be running in the same graph launch. With `pend` the replay
+    // (and its kPendStore store) also runs before the wait: the staged rows must come from an earlier launch.
     bool early = false;
+    // Lazy commit (decode and window only; null: none): pend[blockIdx.y] (device or mapped) says which staged rows to
+    // replay first and where the launch's own rows go; rows at stage + r * ld_stage (ld_stage >= kStageRow, rows
+    // 16-byte aligned). A CTA replays and stages only its own head's channels, so a sequence's own rows may overwrite
+    // its pending rows (the replay has read them by then).
+    uint16_t* stage = nullptr;  int ld_stage = 0;
+    const Pend* pend = nullptr;
 };
 
 // One sequence of a prompt launch: rows row0 .. row0 + nrows - 1 are consecutive tokens of the sequence whose state
@@ -102,6 +131,10 @@ static_assert(sizeof(Seq) == 16);
 //         state may be one of its rows' targets (every CTA reads its part before it writes); two rows must not share
 //         a target, nor a row target another live sequence's read state. For speculative decoding: a verified window
 //         leaves the state after each of its rows, and the caller keeps the one after the last accepted row.
+// Layer::pend (decode, window): first the sequence's Pend::nrows staged rows are replayed on its state (no output,
+//         nothing stored but with kPendStore: then S and hist go to its own state), then its own rows run as above
+//         (decode stores in place at the end, so the replayed rows are in it); Pend::put >= 0 also stages the own
+//         rows. A window entry with nrows = 0 and pending rows only replays (a flush: with kPendStore).
 //
 // prompt runs prompt_split (unless NIBBLER_GDP_SPLIT=0 at the first call: prompt_cta). Both give the same bits:
 // prompt_split: a cluster of 2 CTAs of 320 threads per (head, sequence), each owning half the value rows of S[h]

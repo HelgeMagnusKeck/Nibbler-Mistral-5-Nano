@@ -66,13 +66,15 @@ void test_rows() {
     expect(n == 3 && tok[0] == 400 && tok[1] == 401 && tok[2] == 402 && rows[2] == 2, "forced: every row, its own token");
 }
 
-uint8_t pattern(uint64_t seq, int i) { return static_cast<uint8_t>((seq * 31 + static_cast<uint64_t>(i)) & 0xff); }
+// The Nano form of a record (28 MoE layers x 10 of 512 experts); the Qwen form (bytes) records nothing in this fork.
+constexpr int kExpertCells = fp4::kRouteLayers * fp4::kRouteTopK;
+uint16_t pattern(uint64_t seq, int i) { return static_cast<uint16_t>((seq * 31 + static_cast<uint64_t>(i)) % fp4::kRouteExperts); }
 
 void push_n(fp4::server::RouteLog& log, uint64_t n) {
-    uint8_t ex[40 * 8];
+    uint16_t ex[kExpertCells];
     for (uint64_t k = 0; k < n; ++k) {
         const uint64_t seq = log.head();
-        for (int i = 0; i < 320; ++i) ex[i] = pattern(seq, i);
+        for (int i = 0; i < kExpertCells; ++i) ex[i] = pattern(seq, i);
         log.push(seq * 7, static_cast<int32_t>(seq % 8), static_cast<int32_t>(seq), ex);
     }
 }
@@ -80,7 +82,7 @@ void push_n(fp4::server::RouteLog& log, uint64_t n) {
 bool intact(const fp4::RouteRecord& r) {
     if (r.request != r.seq * 7 || r.token != static_cast<int32_t>(r.seq) || r.slot != static_cast<int32_t>(r.seq % 8))
         return false;
-    for (int i = 0; i < 320; ++i)
+    for (int i = 0; i < kExpertCells; ++i)
         if ((&r.experts[0][0])[i] != pattern(r.seq, i)) return false;
     return true;
 }

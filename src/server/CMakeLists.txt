@@ -1,6 +1,7 @@
 # The server component: the HTTP API of S14 on fp4_net and fp4_chat for Mistral 5 Nano, the engine interface
 # (engine_api.h), the FakeEngine, images (vision.cpp on fp4_media; http(s) URLs fetched with WinHTTP in fetch.cpp, on
-# Linux with the system's libcurl in fetch_linux.cpp; the GPU image encoder in gpu_tower.cpp, nibbler only), the
+# Linux with the system's libcurl in fetch_linux.cpp, from public addresses only unless --image-fetch-private
+# (fetch_guard.cpp, both systems); the GPU image encoder in gpu_tower.cpp, nibbler only), the
 # dashboard page and nibbler.exe (Linux: nibbler).
 
 # The dashboard page (GET /, /dashboard) is compiled in: embed.cmake writes its bytes into a generated header.
@@ -21,9 +22,11 @@ add_library(fp4_server STATIC
     fake_engine.cpp
     vision.cpp
     fetch.cpp
+    fetch_guard.cpp
     tool_images.cpp
     vision.h
     fetch.h
+    fetch_guard.h
     tool_images.h
     util.cpp
     dialects.cpp
@@ -45,7 +48,9 @@ add_library(fp4_server STATIC
 )
 target_include_directories(fp4_server PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 if(WIN32)
-target_link_libraries(fp4_server PUBLIC fp4_net fp4_chat fp4_json fp4_text fp4_media bcrypt synchronization winhttp)
+# iphlpapi: this machine's interface addresses (fetch_guard.cpp); normaliz: IdnToAscii for international host names
+target_link_libraries(fp4_server PUBLIC fp4_net fp4_chat fp4_json fp4_text fp4_media bcrypt synchronization winhttp
+                                        iphlpapi normaliz)
 else()
     # The download of fetch.cpp: libcurl as the system has it (libcurl4-openssl-dev to build), linked dynamically.
     find_package(CURL REQUIRED)

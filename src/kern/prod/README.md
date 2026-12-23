@@ -6,7 +6,9 @@ a device building block (`prod_core.cuh`, as `src/kern/moe` does) when it needs 
 Row i of the result has the same bits whatever n is and whatever the other rows are (design A1, A4).
 
 Files: `prod.h` (host interface), `prod.cu` (the dense launches), `prod_core.cuh` (decode device loop and policy
-API), `tile_core.cuh` (many-row tensor-core tiles),
+API), `tile_core.cuh` (many-row tensor-core tiles; a policy's own shared memory and `tile_out` after each job, or
+with `kOutPieces` in pieces inside the CTA's next job: src/nano lever 23), `q8g.cuh` (k8.cu's W8A8 group quantization
+one value at a time, for kernels that produce the rows: src/kern/gdp and src/kern/dsa),
 `ptx.cuh` (mma, conversions, PDL, loads), `layout.cpp` (host reference of the NVFP4 fragment order).
 
 ## Interface (`prod.h`)
@@ -159,6 +161,16 @@ depend on the previous kernel (MoE experts) wait first.
 `store(item, col, r, v_r, v_r8)` with the raw f32 sums of tile rows r and r + 8. The epilogue may do anything
 per value (scale, activation, combine), so long as it is a function of the value and the row. CTA = C x R warps;
 `smem_bytes(NT, C, C R)` dynamic shared memory; `launch()` launches with the PDL attribute.
+
+`kNVFP4S2` (`tile_nvfp4s2`, lever 61 of the Nano fork, used only by its routed w1): NVFP4 codes with the block
+scales as 2-bit steps above a base per row (scales per 32 values, as the checkpoint's MXFP4 has them): per 16-row
+tile K/8 bytes of step words (a 4-byte word per group and quad of k-steps), then 16 bytes of the rows' bases (the
+f16 exponent field) at K/8; src/nano/dims.h has the layout. A unit loads one step word per group and quad instead of
+E4M3 bytes and builds the f16x2 scales of rows g and g + 8 by integer adds (base + step, times 0x0400 in each half):
+the values of the E4M3 scales the loader would have written, so the same bits. tile_core's `Cfg<..., S2 = true>`
+(kNVFP4 and kFP4x2 weight tiles) reads the same tiles: per tile and group of 4 steps 48 bytes in the scale ring (the
+quad's 32 step bytes and the 16 bases) instead of 256; kFP4x2 turns base + step into the UE4M3 bytes of mxf4nvf4
+through f16 (`ptx::f16x2_to_e4m3x2`, exact for these powers of two).
 
 `run<FMT, NT, G, XT, RB>` (and `k8core::run<NT, G, XT, RB>`): RB, the most groups a CTA of the kernel has, picks the
 chain-sum barrier (`group_bar`). With the default RB = 8 the barrier id 1 + group is in a register, and ptxas then

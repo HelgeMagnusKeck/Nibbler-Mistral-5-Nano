@@ -110,3 +110,135 @@ Write a README for an open-source command-line tool that renames photos by the d
 Write a code review comment explaining why a function with 200 lines should be split, politely and with suggestions.
 Plan a three-day sightseeing trip to Rome with a schedule for each day.
 Explain the rules of chess briefly and give three tips for beginners.
+# Added for lever 46 (2026-12-23): the prompts of the Qwen engine's list (Nibbler tools/hot_vocab_prompts.txt, written
+# for the same purpose and checked against the same held-out sets) that this list lacked: 29 more in English (more
+# languages and tools, debugging, step-by-step reasoning) and 98 in Chinese, German, French, Spanish, Japanese,
+# Korean, Russian, Portuguese, Italian, Dutch, Polish, Vietnamese and Turkish. Appended, so the earlier lines keep
+# their index (gen's seed and the records of earlier runs).
+Write a Go HTTP middleware that logs the method, path, status code and duration of every request, with a test using httptest.
+Write a Rust enum-based expression evaluator for + - * / and parentheses with a recursive-descent parser and error types.
+Write a Python script that tails a log file like tail -f and highlights lines that match a regular expression given on the command line.
+Write a C++20 coroutine generator type and use it to produce the Fibonacci numbers lazily.
+Write a Zig program that reads numbers from standard input and prints their mean, median and standard deviation.
+Write a Scala case class hierarchy for shapes with area and perimeter methods, and pattern matching over them.
+Write an Elixir GenServer that keeps a counter per key and resets all counters every hour.
+Write a Python FastAPI endpoint that accepts a file upload, stores it under a random name and returns its SHA-256 hash.
+Write a Terraform configuration for an S3 bucket with versioning, server-side encryption and a lifecycle rule that deletes old versions after 90 days.
+Write a Kubernetes Deployment and Service YAML for a web app with three replicas, liveness and readiness probes and resource limits.
+Write a Makefile for a C project with separate source and build folders, automatic header dependencies and a clean target.
+Write a git command sequence to split the last commit into two commits, and explain each step.
+Here is a Python traceback: KeyError: 'user_id' in handlers.py line 42 inside process_event(event). Explain the likely causes and show a defensive fix.
+This C# method throws a NullReferenceException sometimes: public string Name() => _customer.Profile.DisplayName.Trim(); Explain why and fix it with nullable reference types.
+Refactor this JavaScript callback code to async/await: fs.readFile(p, (e, d) => { if (e) return cb(e); db.save(JSON.parse(d), (e2) => cb(e2)); });
+Write a unified diff that adds input validation to a Python function def set_age(user, age): user.age = age, rejecting negative and non-integer ages.
+Return a JSON object describing a fictional user with name, email, roles (an array), address (nested) and created_at in ISO format. Output only the JSON.
+Write a Markdown table comparing Python, Go, Rust and Java on speed, memory safety, learning curve and typical use.
+Write a commit message for a change that replaces a global mutex with per-bucket locks in a hash map, following the conventional commits style.
+Write an architecture decision record for choosing PostgreSQL over MongoDB for an order management system.
+Solve step by step: a train leaves at 9:40 at 80 km/h, a second one leaves the same station at 10:10 at 110 km/h on the same track. When does the second catch up?
+Prove that the square root of 2 is irrational, and explain each step in plain words.
+A shop sells pens at 3 for 2 euros and notebooks at 4 euros each. Anna buys 12 pens and 5 notebooks and pays with a 50 euro note. How much change does she get? Show the work.
+Explain the time complexity of quicksort in the best, average and worst case, and how a random pivot helps.
+Design a URL shortener service: the API, the data model, how the short codes are generated and how it scales.
+Explain what a race condition is, show one in Python with threads, and fix it two different ways.
+Explain the CAP theorem with examples of systems that choose consistency or availability.
+请用Python写一个函数，统计一段中文文本中出现次数最多的十个词，并加上注释。
+请解释什么是机器学习中的过拟合，以及常见的防止过拟合的方法，大约300字。
+写一篇关于春节家庭团聚的短文，大约400字。
+请比较TCP和UDP协议的区别，并说明各自适合的应用场景。
+用JavaScript实现一个简单的待办事项列表，并解释代码的每个部分。
+写一封给客户的道歉邮件，说明订单延迟发货的原因并提供补偿方案。
+日本の四季について、それぞれの季節の特徴を短く説明してください。
+Scrivi una breve storia su un gatto che vive in una libreria antica, circa 300 parole.
+Explique en français comment fonctionne une base de données relationnelle, avec un exemple simple de tables.
+Explica en español qué es la programación orientada a objetos con un ejemplo en Java.
+Schreibe eine Python-Funktion, die prüft, ob ein Wort ein Palindrom ist, und erkläre sie auf Deutsch.
+Write an Ansible playbook that installs nginx, copies a site configuration and restarts the service when it changes.
+Write a Python script with sqlite3 that creates a small library database, inserts books and authors, and runs a join query.
+Write a WebSocket chat server in Node.js with the ws package that broadcasts messages to all connected clients.
+Write a C# Blazor component for a counter with a step size input and a reset button.
+Write a Python generator pipeline that reads a large CSV lazily, filters rows, and writes aggregates without loading everything into memory.
+Write an R script that loads a CSV, fits a linear regression and plots the residuals.
+Write a shader in GLSL that draws a smooth animated gradient based on time and pixel position.
+Write a Python unittest suite for a shopping cart class with add, remove, total and discount codes.
+请写一篇关于人工智能如何改变日常生活的文章，大约500字。
+请用通俗的语言解释区块链的基本原理，大约400字。
+写一个关于一只想学会飞翔的小乌龟的童话故事，大约500字。
+请介绍中国四大发明及其对世界的影响。
+请写一份周末去杭州西湖旅游的三天行程安排。
+请解释Python中的装饰器是什么，并给出两个例子，代码注释用中文。
+用C++实现一个简单的线程池，并用中文解释每个部分的作用。
+请写一个Java类实现单例模式，比较饿汉式和懒汉式的区别。
+请解释数据库索引的原理，以及什么情况下索引会失效。
+写一篇关于坚持跑步一年后的感想的散文，大约400字。
+请给一位刚入职的程序员写十条建议，每条附简短说明。
+请总结《红楼梦》的主要人物和故事情节，大约500字。
+请解释什么是RESTful API，并给出一个用户管理接口的设计示例。
+用TypeScript写一个防抖函数和节流函数，并用中文说明它们的区别。
+请写一封申请研究生导师的自荐信，研究方向是自然语言处理。
+请解释光合作用的过程，适合初中生阅读。
+请比较React和Vue两个前端框架的优缺点，用表格总结。
+请写一个Shell脚本，定时备份MySQL数据库并删除七天前的备份，注释用中文。
+请讲解快速排序算法的思想，并用Python实现，附上复杂度分析。
+写一首关于秋天思乡的现代诗。
+请解释Git中merge和rebase的区别，以及各自适用的场景。
+请分析远程办公对企业管理带来的挑战和应对方法，大约600字。
+请写一个产品说明：一款智能保温杯，大约200字。
+请用Rust写一个读取文件并统计每行字数的程序，用中文注释。
+请解释Docker容器和虚拟机的区别。
+请写一段会议纪要：讨论下季度产品发布计划，包括决定事项和待办事项。
+请解释HTTP和HTTPS的区别，以及TLS握手的过程。
+写一个关于城市夜晚的微型小说，大约300字。
+请帮我审查这段代码并提出改进建议：def f(a): return [x for x in a if a.count(x) == 1]
+请解释Go语言中的goroutine和channel，并给出一个生产者消费者的例子。
+Schreibe einen Blogartikel über die Vor- und Nachteile von Elektroautos, etwa 500 Wörter.
+Erkläre, wie eine Datenbanktransaktion funktioniert und was ACID bedeutet, mit einem Beispiel.
+Schreibe eine Kurzgeschichte über eine alte Uhrmacherin in einer Kleinstadt, etwa 500 Wörter.
+Schreibe eine Bewerbung als Softwareentwicklerin bei einem mittelständischen Maschinenbauunternehmen.
+Erkläre einem Schüler die Photosynthese in einfachen Worten.
+Schreibe eine Anleitung, wie man unter Linux einen Cronjob einrichtet, mit Beispielen.
+Fasse die Ursachen des Ersten Weltkriegs in etwa 400 Wörtern zusammen.
+Schreibe eine C#-Klasse für ein Bankkonto mit Einzahlung und Abhebung, Kommentare und Erklärung auf Deutsch.
+Schreibe eine Beschwerde an einen Online-Händler wegen einer beschädigten Lieferung.
+Erkläre den Unterschied zwischen Wetter und Klima und warum der Klimawandel ein Problem ist.
+Schreibe ein Gedicht über den Winter im Gebirge.
+Gib zehn Tipps für ein erfolgreiches Vorstellungsgespräch, jeweils mit kurzer Erklärung.
+Erkläre, was ein REST-API ist, und entwirf Endpunkte für eine Bibliotheksverwaltung.
+Schreibe eine Rezension eines erfundenen Kriminalromans, der in Hamburg spielt.
+Écris une lettre de motivation pour un stage dans une agence de communication.
+Explique le fonctionnement d'un moteur électrique de façon simple.
+Écris une courte nouvelle sur un boulanger qui découvre une recette secrète, environ 400 mots.
+Écris une fonction Python qui trie une liste de dictionnaires par plusieurs clés, avec des commentaires en français.
+Résume les causes et les conséquences de la révolution industrielle.
+Donne dix conseils pour mieux dormir, avec une courte explication pour chacun.
+Explique la différence entre le climat et la météo à un enfant de dix ans.
+Écris un article de blog sur un week-end à Lyon.
+Escribe un artículo sobre los beneficios de aprender un segundo idioma, unas 400 palabras.
+Explica cómo funciona Internet a una persona mayor, de forma sencilla.
+Escribe una carta formal para solicitar una beca universitaria.
+Escribe una función en JavaScript que valide un formulario de registro, con comentarios en español.
+Resume la historia de la conquista de América en unas 400 palabras.
+Escribe un cuento corto sobre una niña que encuentra un mapa antiguo.
+Da diez consejos para ahorrar dinero cada mes, con una breve explicación.
+Explica qué es la inteligencia artificial y sus riesgos, unas 300 palabras.
+プログラミング初心者のために、変数と関数の違いを例を挙げて説明してください。
+東京で週末に楽しめる観光プランを提案してください。
+猫と少年の友情についての短い物語を書いてください。
+PythonでCSVファイルを読み込んで集計する関数を書き、日本語でコメントを付けてください。
+リモートワークのメリットとデメリットについて、400字程度で論じてください。
+日本の伝統的な正月の過ごし方について説明してください。
+기계 학습이 무엇인지 초보자에게 쉽게 설명해 주세요.
+서울에서 주말 여행 일정을 짜 주세요.
+건강한 아침 식사의 중요성에 대한 짧은 글을 써 주세요.
+Напиши короткий рассказ о старом маяке и его смотрителе, около 400 слов.
+Объясни простыми словами, как работает компьютерная память.
+Напиши функцию на Python для поиска простых чисел с комментариями на русском языке.
+Escreva um texto sobre a importância da reciclagem, cerca de 300 palavras.
+Explique como funciona o sistema solar para uma criança.
+Escreva uma carta de reclamação para uma empresa de internet.
+Spiega in italiano come funziona la fotosintesi, in circa 300 parole.
+Scrivi una lettera di presentazione per un lavoro come cameriere in un ristorante.
+Schrijf een kort verhaal over een fietser die verdwaalt in Amsterdam.
+Napisz krótki tekst o zaletach podróżowania pociągiem.
+Viết một đoạn văn ngắn giới thiệu về thành phố Hà Nội.
+İstanbul'u ziyaret edecek biri için kısa bir gezi rehberi yaz.

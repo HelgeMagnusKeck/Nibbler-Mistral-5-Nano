@@ -39,6 +39,7 @@ add_library(fp4_nano STATIC
     sample.h
     sample_dev.h
     engine.h
+    ctx_fit.h
     generate.h
 )
 target_link_libraries(fp4_nano PUBLIC fp4_load fp4_kern_prod fp4_kern_gdp fp4_kern_dsa fp4_json CUDA::cudart_static)

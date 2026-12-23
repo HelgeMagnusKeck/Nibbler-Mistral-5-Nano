@@ -32,7 +32,7 @@ __global__ void __launch_bounds__(256) units_kernel(const uint8_t* __restrict__ 
     const uint8_t* sc = src + static_cast<size_t>(i) * (kExpertMatCodes + kExpertMatScales);
     const uint8_t* ss = sc + kExpertMatCodes;
     uint8_t* dc = codes + static_cast<size_t>(e0 + i) * kExpertCodes + kExpertMatCodes;
-    uint8_t* ds = scales + static_cast<size_t>(e0 + i) * kExpertScales + kExpertMatScales;
+    uint8_t* ds = scales ? scales + static_cast<size_t>(e0 + i) * kExpertScales + kExpertMatScales : nullptr;
     constexpr uint32_t K = kExpertHidden;
     for (uint32_t d = blockIdx.x * blockDim.x + threadIdx.x; d < kExpertMatCodes; d += gridDim.x * blockDim.x) {
         const uint32_t j = d / kUnitBytes, rb = d % kUnitBytes, cb = j >> 1;
@@ -45,6 +45,7 @@ __global__ void __launch_bounds__(256) units_kernel(const uint8_t* __restrict__ 
         }
         dc[d] = static_cast<uint8_t>(out);
     }
+    if (!scales) return;   // expert_s2: the scales are in their own form already
     for (uint32_t d = blockIdx.x * blockDim.x + threadIdx.x; d < static_cast<uint32_t>(kUnitScales); d += gridDim.x * blockDim.x) {
         const uint32_t b = d / kLatent, r = d % kLatent;
         ds[d] = ss[load::frag_scale_byte(r, 2 * b, K)];
@@ -62,17 +63,20 @@ struct SparseArgs {
     const int32_t* spair;
     const uint16_t* h;
     void* y;   // decode: f32 parts [pair][8][768] (times scale2); prompt: bf16 [pair][768]
+    const uint8_t* esc = nullptr;   // expert_s2: the escape table (scales then holds the 2-bit form)
 };
 
 
 // Decode: an item is (column tile q, chain c), a CTA of 96 threads; the chain's 16 scale blocks (12 KB) go to shared
-// memory once per item; parts[pair][c][768] = scale2 x the chain's sum.
+// memory once per item; parts[pair][c][768] = scale2 x the chain's sum. kS2 (expert_s2): each thread's scales of the
+// chain in registers (sparse::S2Thread) instead, the same values.
+template <bool kS2>
 __global__ void __launch_bounds__(kLane, 6) sparse_dec_kernel(SparseArgs a) {
     FP4_CTA_MARK(1);
     pdl_begin();
     FP4_CTA_WAITED();
     __shared__ __align__(16) uint16_t sh[kDecNP][kChainUnits];
-    __shared__ __align__(16) uint8_t ssc[kChainBlocks * kLatent];
+    __shared__ __align__(16) uint8_t ssc[kS2 ? 16 : kChainBlocks * kLatent];
     __shared__ uint32_t mask[kChainBlocks];
     const int li = threadIdx.x, o0 = 8 * li;
     const int items = *a.nq * kGroups;
@@ -83,10 +87,15 @@ __global__ void __launch_bounds__(kLane, 6) sparse_dec_kernel(SparseArgs a) {
         const uint8_t* wc = a.codes + static_cast<size_t>(t.e) * kExpertCodes + kExpertMatCodes;
         const uint8_t* ws = a.scales + static_cast<size_t>(t.e) * kExpertScales + kExpertMatScales;
         const float s2 = a.scale2[2 * t.e + 1];
-        __syncthreads();   // the previous item is done with ssc
-        for (int x = li; x < kChainBlocks * kLatent / 16; x += kLane) {   // 768 pieces of 16 bytes, 8 per thread
-            const int i = x / (kLatent / 16), r = x - i * (kLatent / 16);
-            reinterpret_cast<uint4*>(ssc)[x] = __ldg(reinterpret_cast<const uint4*>(ws + static_cast<size_t>(c + kGroups * i) * kLatent) + r);
+        S2Thread st{};
+        if constexpr (kS2) {
+            st = s2_load(a.scales + static_cast<size_t>(t.e) * kExpertS2 + kS2W1, a.esc, c, li);
+        } else {
+            __syncthreads();   // the previous item is done with ssc
+            for (int x = li; x < kChainBlocks * kLatent / 16; x += kLane) {   // 768 pieces of 16 bytes, 8 per thread
+                const int i = x / (kLatent / 16), r = x - i * (kLatent / 16);
+                reinterpret_cast<uint4*>(ssc)[x] = __ldg(reinterpret_cast<const uint4*>(ws + static_cast<size_t>(c + kGroups * i) * kLatent) + r);
+            }
         }
         for (int c0 = 0; c0 < ncols; c0 += kDecNP) {
             const int np = min(kDecNP, ncols - c0);
@@ -94,7 +103,7 @@ __global__ void __launch_bounds__(kLane, 6) sparse_dec_kernel(SparseArgs a) {
             load_h<kDecNP>(a.h, t.base + t.n0 + c0, np, c, li, sh, mask);
             __syncthreads();
             float acc[kDecNP][8] = {};
-            chain<kDecNP, true>(wc, ws, ssc, mask, sh, c, o0, np, acc);
+            chain<kDecNP, true, kS2>(wc, ws, ssc, mask, sh, c, o0, np, acc, &st);
             for (int p = 0; p < np; ++p) {
                 float* o = static_cast<float*>(a.y) + (static_cast<size_t>(a.spair[t.base + t.n0 + c0 + p]) * kGroups + c) * kLatent + o0;
                 float4 v0, v1;
@@ -128,6 +137,38 @@ __global__ void __launch_bounds__(256) parts_kernel(const float* __restrict__ pa
 // cp.async into 4 stages. The B fragments come straight from the codes: lane group g of warp w holds outputs
 // w 32 + 4 g .. + 3 (one 16-bit word per unit), output w 32 + 4 g + j as column g of n-tile j; e2m1 x e4m3 is exact
 // in f16. y = bf16(sum x scale2) by pair through shared memory.
+// kS2 (expert_s2): the stage's scales are written by threads from the 2-bit form (s2w_load two steps ahead, an
+// escape entry's bytes one step ahead, the conversion and a shared store one step before the stage is computed):
+// E4M3 bytes for units A4 (the products read today's bytes), f16 for units16 (its products then skip the
+// conversion; still 0-4 % slower than the E4M3 form there). An escape read at the store stalled its warp and with it the CTA's next
+// barrier: units A4 +11 to +13 % on the test's synthetic experts (18x the checkpoint's escapes) before it moved.
+// One thread's word of a stage's E4M3 scales: outputs 4 h .. 4 h + 3 of thread x of the 2-bit form (chain c, li) at
+// chain block i.
+struct S2Word {
+    uint2 b;      // the 8 bases (or the escape mark and index)
+    uint32_t wd;  // the step word of blocks i & ~1 and i | 1
+    uint32_t ev;  // an escape's 4 E4M3 bytes (s2w_resolve)
+};
+__device__ __forceinline__ S2Word s2w_load(const uint8_t* w2s2, int x, int i) {
+    return {__ldg(reinterpret_cast<const uint2*>(w2s2) + x), __ldg(reinterpret_cast<const uint32_t*>(w2s2 + kS2W2Bases + 32 * x + 4 * (i >> 1))), 0u};
+}
+__device__ __forceinline__ void s2w_resolve(S2Word& w, const uint8_t* esc, int i, int h) {
+    if ((w.b.x & 0xFFu) == 0xFFu) w.ev = __ldg(reinterpret_cast<const uint32_t*>(esc + static_cast<size_t>(w.b.y) * kS2EscBytes + 8 * i + 4 * h));
+}
+// The 4 E4M3 bytes (byte j = output 4 h + j): 2^(E - 15 + step) through f16 (an exact conversion), or the escape entry's.
+// The same 4 scales as f16 (x: outputs 0, 1; y: 2, 3), the E4M3 bytes' exact conversion.
+__device__ __forceinline__ uint2 s2w_f16(const S2Word& w, int i, int h) {
+    if ((w.b.x & 0xFFu) == 0xFFu) return make_uint2(kern::ptx::e4m3x2_to_f16x2(w.ev), kern::ptx::e4m3x2_to_f16x2(w.ev >> 16));
+    // output 4h + j's step at bits 0, 8, 2, 10 (j = 0..3) of d: to byte j
+    const uint32_t d = w.wd >> (16 * (i & 1) + 4 * h);
+    const uint32_t r = (h ? w.b.y : w.b.x) + ((d & 0x303u) | ((d << 14) & 0x3030000u));   // byte j: E + step (at most 26)
+    return make_uint2(__byte_perm(r, 0, 0x4140) << 10, __byte_perm(r, 0, 0x4342) << 10);
+}
+__device__ __forceinline__ uint32_t s2w_e4m3(const S2Word& w, int i, int h) {
+    if ((w.b.x & 0xFFu) == 0xFFu) return w.ev;
+    const uint2 f = s2w_f16(w, i, h);
+    return kern::ptx::f16x2_to_e4m3x2(f.x) | (kern::ptx::f16x2_to_e4m3x2(f.y) << 16);
+}
 constexpr int kMN = 256;
 constexpr int kMSlices = kLatent / kMN;          // 3
 constexpr int kMThreads = 256;
@@ -137,6 +178,8 @@ constexpr int kCPitch = kMN / 2 + 16;            // 144 bytes per unit row
 constexpr int kStageA = 32 * kAPitch;            // 2,560
 constexpr int kStageC = 32 * kCPitch;            // 4,608
 constexpr int kStage = kStageA + kStageC + kMN;  // 7,424
+template <bool kS2>
+constexpr int kStageT = kStage + (kS2 ? kMN : 0);   // kS2: the scales as f16
 constexpr int kOutPitch = kMN + 8;               // bf16 per output row in the epilogue
 static_assert(32 * kOutPitch * 2 <= kMStages * kStage);
 
@@ -157,14 +200,17 @@ __device__ __forceinline__ void bpair(uint32_t a, uint32_t b, const uint32_t (&s
     o[3] = kern::ptx::hmul2(kern::ptx::e2m1x2_to_f16x2(c13 >> 8), sc[3]);
 }
 
+template <bool kS2>
 __global__ void __launch_bounds__(kMThreads) units_mma_kernel(SparseArgs a) {
-    __shared__ __align__(16) uint8_t sm[kMStages * kStage];
+    constexpr int kSt = kStageT<kS2>;
+    __shared__ __align__(16) uint8_t sm[kMStages * kSt];
     const int q = blockIdx.x / kMSlices, sl = blockIdx.x - q * kMSlices;
     if (q >= *a.nq) return;
     const ExpertTile t = a.qt[q];
     const int ncols = min(t.nend - t.n0, kGroupCols);
     const uint8_t* wc = a.codes + static_cast<size_t>(t.e) * kExpertCodes + kExpertMatCodes + sl * (kMN / 2);
-    const uint8_t* ws = a.scales + static_cast<size_t>(t.e) * kExpertScales + kExpertMatScales + sl * kMN;
+    const uint8_t* ws = kS2 ? nullptr : a.scales + static_cast<size_t>(t.e) * kExpertScales + kExpertMatScales + sl * kMN;
+    const uint8_t* w2s2 = kS2 ? a.scales + static_cast<size_t>(t.e) * kExpertS2 + kS2W1 : nullptr;
     const float s2 = a.scale2[2 * t.e + 1];
     const int tid = threadIdx.x;
     const uint32_t sbase = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
@@ -174,17 +220,32 @@ __global__ void __launch_bounds__(kMThreads) units_mma_kernel(SparseArgs a) {
     const uint8_t* hsrc = reinterpret_cast<const uint8_t*>(a.h + static_cast<size_t>(t.base + t.n0 + min(hr, ncols - 1)) * kExpertHidden) + 16 * hpc;
     const bool hok = hr < ncols;
     auto issue = [&](int ks, int st) {
-        const uint32_t b = sbase + st * kStage;
+        const uint32_t b = sbase + st * kSt;
         cp16(b + kStageA + cu * kCPitch + 16 * cpc, csrc + static_cast<size_t>(ks) * 32 * kUnitBytes, true);
         if (tid < 128) cp16(b + hr * kAPitch + 16 * hpc, hsrc + 64 * ks, hok);
-        if (tid < 16) cp16(b + kStageA + kStageC + 16 * tid, ws + static_cast<size_t>(ks) * kLatent + 16 * tid, true);
+        if (!kS2 && tid < 16) cp16(b + kStageA + kStageC + 16 * tid, ws + static_cast<size_t>(ks) * kLatent + 16 * tid, true);
     };
+    const int w = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
+    // kS2: thread tid < 64 writes the stage's scale word tid (outputs 4 tid .. + 3 of the slice: li tid / 2, half tid % 2)
+    // of block ks = chain ks % 8's block ks / 8, loaded two steps before (one step's compute is too short for a load)
+    const int sx = kLane / kMSlices * sl + (tid >> 1), sh = tid & 1;
+    S2Word sw{}, sw2{};   // steps ks + 1 (escape resolved), ks + 2
+    auto s2_put = [&](int ks) {   // f16: 8 bytes per thread
+        *reinterpret_cast<uint2*>(sm + (ks % kMStages) * kSt + kStageA + kStageC + 8 * tid) = s2w_f16(sw, ks >> 3, sh);
+    };
+    if (kS2 && tid < 64) {
+        sw = s2w_load(w2s2, sx, 0);
+        s2w_resolve(sw, a.esc, 0, sh);
+        s2_put(0);
+        sw = s2w_load(w2s2, kLane + sx, 0);
+        s2w_resolve(sw, a.esc, 0, sh);
+        sw2 = s2w_load(w2s2, 2 * kLane + sx, 0);
+    }
 #pragma unroll
     for (int st = 0; st < kMStages - 1; ++st) {
         issue(st, st);
         cp_commit();
     }
-    const int w = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
     const bool two = ncols > 16;
     float acc[2][4][4] = {};
     constexpr int kSteps = kExpertHidden / 32;
@@ -193,10 +254,24 @@ __global__ void __launch_bounds__(kMThreads) units_mma_kernel(SparseArgs a) {
         __syncthreads();
         if (ks + kMStages - 1 < kSteps) issue(ks + kMStages - 1, (ks + kMStages - 1) % kMStages);
         cp_commit();
-        const uint8_t* p = sm + (ks % kMStages) * kStage;
-        const uint32_t ps = sbase + (ks % kMStages) * kStage;
-        const uint32_t s4 = *reinterpret_cast<const uint32_t*>(p + kStageA + kStageC + 32 * w + 4 * g);
-        const uint32_t d01 = kern::ptx::e4m3x2_to_f16x2(s4), d23 = kern::ptx::e4m3x2_to_f16x2(s4 >> 16);
+        if (kS2 && tid < 64 && ks + 1 < kSteps) {   // step ks + 1's scales (its stage is free: step ks - 3 was computed)
+            s2_put(ks + 1);
+            if (ks + 2 < kSteps) {
+                sw = sw2;
+                s2w_resolve(sw, a.esc, (ks + 2) >> 3, sh);
+            }
+            if (ks + 3 < kSteps) sw2 = s2w_load(w2s2, kLane * ((ks + 3) & 7) + sx, (ks + 3) >> 3);
+        }
+        const uint8_t* p = sm + (ks % kMStages) * kSt;
+        const uint32_t ps = sbase + (ks % kMStages) * kSt;
+        uint32_t d01, d23;
+        if constexpr (kS2) {
+            const uint2 f = *reinterpret_cast<const uint2*>(p + kStageA + kStageC + 64 * w + 8 * g);
+            d01 = f.x, d23 = f.y;
+        } else {
+            const uint32_t s4 = *reinterpret_cast<const uint32_t*>(p + kStageA + kStageC + 32 * w + 4 * g);
+            d01 = kern::ptx::e4m3x2_to_f16x2(s4), d23 = kern::ptx::e4m3x2_to_f16x2(s4 >> 16);
+        }
         const uint32_t sc[4] = {__byte_perm(d01, 0, 0x1010), __byte_perm(d01, 0, 0x3232), __byte_perm(d23, 0, 0x1010), __byte_perm(d23, 0, 0x3232)};
         const uint8_t* cb = p + kStageA + 16 * w + 2 * g;
 #pragma unroll
@@ -260,14 +335,18 @@ struct Dec1Args {
     const uint16_t* h;
     float* parts;
     int items;   // 8 x pairs
+    const uint8_t* esc = nullptr;   // expert_s2: the escape table (scales then holds the 2-bit form)
 };
 
+// kS2 (expert_s2): the thread's scales of the chain by sparse::s2_load into registers where the form without the
+// option issues its cp.async (both are waited for only at the first block), no scale bytes in shared memory.
+template <bool kS2>
 __global__ void __launch_bounds__(kLane, 6) sparse_dec1_kernel(Dec1Args a) {
     FP4_CTA_MARK(1);
     pdl_begin();
     FP4_CTA_WAITED();
     __shared__ __align__(16) uint16_t sh[kChainUnits];
-    __shared__ __align__(16) uint8_t ssc[kChainBlocks * kLatent];   // thread li's bytes: block i at i 768 + 8 li
+    __shared__ __align__(16) uint8_t ssc[kS2 ? 16 : kChainBlocks * kLatent];   // thread li's bytes: block i at i 768 + 8 li
     __shared__ uint32_t mask[kChainBlocks];
     __shared__ uint16_t list[kChainUnits];
     const int li = threadIdx.x, o0 = 8 * li;
@@ -279,11 +358,16 @@ __global__ void __launch_bounds__(kLane, 6) sparse_dec1_kernel(Dec1Args a) {
         const int i = li >> 2, quarter = li & 3;   // h: 64 threads, 8 units of chain block i each
         uint4 v{};
         if (li < 64) v = *reinterpret_cast<const uint4*>(a.h + static_cast<size_t>(q) * kExpertHidden + 32 * (c + kGroups * i) + 8 * quarter);
-        const uint8_t* ws = a.scales + static_cast<size_t>(e) * kExpertScales + kExpertMatScales + static_cast<size_t>(c) * kLatent + o0;
+        S2Thread st{};
+        if constexpr (kS2) {
+            st = s2_load(a.scales + static_cast<size_t>(e) * kExpertS2 + kS2W1, a.esc, c, li);
+        } else {
+            const uint8_t* ws = a.scales + static_cast<size_t>(e) * kExpertScales + kExpertMatScales + static_cast<size_t>(c) * kLatent + o0;
 #pragma unroll
-        for (int b = 0; b < kChainBlocks; ++b)
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(sbase + b * kLatent), "l"(ws + static_cast<size_t>(b) * kGroups * kLatent) : "memory");
-        cp_commit();
+            for (int b = 0; b < kChainBlocks; ++b)
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(sbase + b * kLatent), "l"(ws + static_cast<size_t>(b) * kGroups * kLatent) : "memory");
+            cp_commit();
+        }
         __syncthreads();   // the previous item is done with sh, mask and list
         if (li < 64) {
             *reinterpret_cast<uint4*>(&sh[32 * i + 8 * quarter]) = v;
@@ -303,7 +387,7 @@ __global__ void __launch_bounds__(kLane, 6) sparse_dec1_kernel(Dec1Args a) {
         const int n = compact_global(mask, list, li, c);
         __syncthreads();
         float acc[8] = {};
-        chain_h16(a.codes + static_cast<size_t>(e) * kExpertCodes + kExpertMatCodes, ssc, list, n, sh, o0, acc);
+        chain_h16<kS2>(a.codes + static_cast<size_t>(e) * kExpertCodes + kExpertMatCodes, ssc, list, n, sh, o0, acc, &st);
         float* o = a.parts + (static_cast<size_t>(pair) * kGroups + c) * kLatent + o0;
         reinterpret_cast<float4*>(o)[0] = make_float4(acc[0] * s2, acc[1] * s2, acc[2] * s2, acc[3] * s2);
         reinterpret_cast<float4*>(o)[1] = make_float4(acc[4] * s2, acc[5] * s2, acc[6] * s2, acc[7] * s2);
@@ -373,8 +457,10 @@ struct A4Args {
     const int32_t* spair;
     const uint8_t* hq;
     uint16_t* y;
+    const uint8_t* esc = nullptr;   // expert_s2: the escape table (scales then holds the 2-bit form)
 };
 
+template <bool kS2>
 __global__ void __launch_bounds__(kQThreads, 3) units_a4_kernel(A4Args a) {
     __shared__ __align__(16) uint8_t sm[kQStages * kQStage];
     const int q = blockIdx.x / kQSlices, sl = blockIdx.x - q * kQSlices;
@@ -382,7 +468,8 @@ __global__ void __launch_bounds__(kQThreads, 3) units_a4_kernel(A4Args a) {
     const ExpertTile t = a.qt[q];
     const int ncols = min(t.nend - t.n0, kGroupCols);
     const uint8_t* wc = a.codes + static_cast<size_t>(t.e) * kExpertCodes + kExpertMatCodes + sl * (kQN / 2);
-    const uint8_t* ws = a.scales + static_cast<size_t>(t.e) * kExpertScales + kExpertMatScales + sl * kQN;
+    const uint8_t* ws = kS2 ? nullptr : a.scales + static_cast<size_t>(t.e) * kExpertScales + kExpertMatScales + sl * kQN;
+    const uint8_t* w2s2 = kS2 ? a.scales + static_cast<size_t>(t.e) * kExpertS2 + kS2W1 : nullptr;
     const int tid = threadIdx.x;
     const uint32_t sbase = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
     // Copies of one stage. Codes: pieces tid + 128 j (unit tid / 8 + 16 j, chunk tid % 8). h: row tid / 4, chunk tid % 4.
@@ -406,9 +493,28 @@ __global__ void __launch_bounds__(kQThreads, 3) units_a4_kernel(A4Args a) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) cp16(b + cdst[j], csrc + (static_cast<size_t>(64 * ks) + 16 * j) * kUnitBytes, true);
         cp16(b + kQH + hr * 64 + 16 * hc, hsrc + 64 * ks, hok);
-        if (tid < 32) cp16(b + kQWS + 16 * tid, ws + static_cast<size_t>(2 * ks + (tid >> 4)) * kLatent + 16 * (tid & 15), true);
-        else if (tid < 64) cp8(b + kQHS + 8 * sr, ssrc + (ks >> 2) * 32 + (ks & 3) * 8, sok);
+        if (tid < 32) {
+            if (!kS2) cp16(b + kQWS + 16 * tid, ws + static_cast<size_t>(2 * ks + (tid >> 4)) * kLatent + 16 * (tid & 15), true);
+        } else if (tid < 64) {
+            cp8(b + kQHS + 8 * sr, ssrc + (ks >> 2) * 32 + (ks & 3) * 8, sok);
+        }
     };
+    // kS2: thread tid writes the stage's scale word tid (block 2 ks + tid / 64 = chain 2 (ks % 4) + tid / 64 at chain block
+    // ks / 4; outputs 4 (tid % 64) .. + 3 of the slice: li (tid % 64) / 2, half tid % 2)
+    const int sx = kLane / kQSlices * sl + ((tid & 63) >> 1) + kLane * (tid >> 6), sh = tid & 1;
+    S2Word sw{}, sw2{};   // steps ks + 1 (escape resolved), ks + 2
+    auto s2_put = [&](int ks) {
+        const uint32_t v = s2w_e4m3(sw, ks >> 2, sh);
+        *reinterpret_cast<uint32_t*>(sm + (ks % kQStages) * kQStage + kQWS + 4 * tid) = v;
+    };
+    if constexpr (kS2) {
+        sw = s2w_load(w2s2, sx, 0);
+        s2w_resolve(sw, a.esc, 0, sh);
+        s2_put(0);
+        sw = s2w_load(w2s2, 2 * kLane + sx, 0);
+        s2w_resolve(sw, a.esc, 0, sh);
+        sw2 = s2w_load(w2s2, 4 * kLane + sx, 0);
+    }
 #pragma unroll
     for (int st = 0; st < kQStages - 1; ++st) {
         issue(st, st);
@@ -428,6 +534,14 @@ __global__ void __launch_bounds__(kQThreads, 3) units_a4_kernel(A4Args a) {
         __syncthreads();
         if (ks + kQStages - 1 < kQSteps) issue(ks + kQStages - 1, (ks + kQStages - 1) % kQStages);
         cp_commit();
+        if (kS2 && ks + 1 < kQSteps) {   // step ks + 1's scales (its stage is free: step ks - 2 was computed)
+            s2_put(ks + 1);
+            if (ks + 2 < kQSteps) {
+                sw = sw2;
+                s2w_resolve(sw, a.esc, (ks + 2) >> 2, sh);
+            }
+            if (ks + 3 < kQSteps) sw2 = s2w_load(w2s2, 2 * kLane * ((ks + 3) & 3) + sx, (ks + 3) >> 2);
+        }
         const uint8_t* p = sm + (ks % kQStages) * kQStage;
         uint32_t lo[8], hi[8], rl[8], rh[8];
 #pragma unroll
@@ -506,7 +620,7 @@ cudaError_t experts_w2_to_units(uint8_t* codes, uint8_t* scales, int n, uint8_t*
         const int nb = std::min(batch, n - e0);
         cudaError_t e = cudaMemcpy2DAsync(scratch, pitch, codes + static_cast<size_t>(e0) * kExpertCodes + kExpertMatCodes, kExpertCodes,
                                           kExpertMatCodes, static_cast<size_t>(nb), cudaMemcpyDeviceToDevice, s);
-        if (e == cudaSuccess)
+        if (e == cudaSuccess && scales)
             e = cudaMemcpy2DAsync(scratch + kExpertMatCodes, pitch, scales + static_cast<size_t>(e0) * kExpertScales + kExpertMatScales,
                                   kExpertScales, kExpertMatScales, static_cast<size_t>(nb), cudaMemcpyDeviceToDevice, s);
         if (e != cudaSuccess) return e;
@@ -516,25 +630,36 @@ cudaError_t experts_w2_to_units(uint8_t* codes, uint8_t* scales, int n, uint8_t*
     return cudaSuccess;
 }
 
-cudaError_t experts_w2_sparse_parts(const ExpertSet& e, const MoeGroup& g, int npairs, const uint16_t* h, float* parts, cudaStream_t s) {
-    if (npairs <= 0) return cudaSuccess;
+namespace {
+
+template <bool kS2>
+cudaError_t sparse_parts(const ExpertSet& e, const MoeGroup& g, int npairs, const uint16_t* h, float* parts, cudaStream_t s) {
     if (form_now() == 0) {   // the grouping's column tiles are at most npairs
-        const SparseArgs a{e.codes, e.scales, e.scale2, g.qt, g.nq, g.spair, h, parts};
-        static const int per = per_sm(sparse_dec_kernel);
+        const SparseArgs a{e.codes, e.scales, e.scale2, g.qt, g.nq, g.spair, h, parts, e.esc};
+        static const int per = per_sm(sparse_dec_kernel<kS2>);
         const int grid = std::min(npairs * kGroups, 2 * kSMs * per);
-        go(sparse_dec_kernel, grid, kLane, kern::place::smem(sparse_dec_kernel, grid, kLane, 0, kern::place::sparse(), s), s, a);
+        go(sparse_dec_kernel<kS2>, grid, kLane, kern::place::smem(sparse_dec_kernel<kS2>, grid, kLane, 0, kern::place::sparse(), s), s, a);
         return cudaGetLastError();
     }
-    const Dec1Args a{e.codes, e.scales, e.scale2, g.sexp, g.spair, h, parts, npairs * kGroups};
-    static const int per = per_sm(sparse_dec1_kernel);
+    const Dec1Args a{e.codes, e.scales, e.scale2, g.sexp, g.spair, h, parts, npairs * kGroups, e.esc};
+    static const int per = per_sm(sparse_dec1_kernel<kS2>);
     const int grid = std::min(a.items, 2 * kSMs * per);
-    go(sparse_dec1_kernel, grid, kLane, kern::place::smem(sparse_dec1_kernel, grid, kLane, 0, kern::place::sparse(), s), s, a);
+    go(sparse_dec1_kernel<kS2>, grid, kLane, kern::place::smem(sparse_dec1_kernel<kS2>, grid, kLane, 0, kern::place::sparse(), s), s, a);
     return cudaGetLastError();
 }
 
+}  // namespace
+
+cudaError_t experts_w2_sparse_parts(const ExpertSet& e, const MoeGroup& g, int npairs, const uint16_t* h, float* parts, cudaStream_t s) {
+    if (npairs <= 0) return cudaSuccess;
+    return e.s2 ? sparse_parts<true>(e, g, npairs, h, parts, s) : sparse_parts<false>(e, g, npairs, h, parts, s);
+}
+
 void experts_w2_place_warm() {
-    kern::place::warm(sparse_dec_kernel, kLane, 0, kern::place::sparse());
-    kern::place::warm(sparse_dec1_kernel, kLane, 0, kern::place::sparse());
+    kern::place::warm(sparse_dec_kernel<false>, kLane, 0, kern::place::sparse());
+    kern::place::warm(sparse_dec1_kernel<false>, kLane, 0, kern::place::sparse());
+    kern::place::warm(sparse_dec_kernel<true>, kLane, 0, kern::place::sparse());
+    kern::place::warm(sparse_dec1_kernel<true>, kLane, 0, kern::place::sparse());
     kern::place::warm(parts_kernel, 256, 0, kern::place::sparse());
 }
 
@@ -547,15 +672,17 @@ cudaError_t experts_w2_parts_sum(const float* parts, float* y, int npairs, cudaS
 
 cudaError_t experts_w2_units16(const ExpertSet& e, const MoeGroup& g, int max_tiles, const uint16_t* h, uint16_t* y16, cudaStream_t s) {
     if (max_tiles <= 0) return cudaSuccess;
-    const SparseArgs a{e.codes, e.scales, e.scale2, g.qt, g.nq, g.spair, h, y16};
-    units_mma_kernel<<<max_tiles * kMSlices, kMThreads, 0, s>>>(a);
+    const SparseArgs a{e.codes, e.scales, e.scale2, g.qt, g.nq, g.spair, h, y16, e.esc};
+    if (e.s2) units_mma_kernel<true><<<max_tiles * kMSlices, kMThreads, 0, s>>>(a);
+    else units_mma_kernel<false><<<max_tiles * kMSlices, kMThreads, 0, s>>>(a);
     return cudaGetLastError();
 }
 
 cudaError_t experts_w2_units_a4(const ExpertSet& e, const MoeGroup& g, int max_tiles, const uint8_t* hq, uint16_t* y16, cudaStream_t s) {
     if (max_tiles <= 0) return cudaSuccess;
-    const A4Args a{e.codes, e.scales, e.scale2, g.qt, g.nq, g.spair, hq, y16};
-    units_a4_kernel<<<max_tiles * kQSlices, kQThreads, 0, s>>>(a);
+    const A4Args a{e.codes, e.scales, e.scale2, g.qt, g.nq, g.spair, hq, y16, e.esc};
+    if (e.s2) units_a4_kernel<true><<<max_tiles * kQSlices, kQThreads, 0, s>>>(a);
+    else units_a4_kernel<false><<<max_tiles * kQSlices, kQThreads, 0, s>>>(a);
     return cudaGetLastError();
 }
 

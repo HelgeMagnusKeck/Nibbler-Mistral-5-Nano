@@ -136,36 +136,82 @@ struct SeedPick {
     int i;
 };
 
-// 4 rounds of a CTA argmax over the thread's own `per` candidates (values vs, ids is), each round excluding the picks.
+// The 4 best of the CTA's candidates (thread t: values vs, ids is; ids < 0 and NaN values never picked) in one pass
+// (lever 45, as Qwen's head tau: a sort instead of rank rounds): each thread keeps its own 4 best, sorted; the lists
+// meet in a butterfly over the warp and then over the warps, two sorted lists of 4 giving the 4 best of both by a
+// bitonic step (the first of one against the last of the other, ...) and a sort of 4. Order: larger value first, ties
+// to the lower id: a strict order on distinct ids, so this is the set and order the 4 argmax rounds took before (the
+// same picks; exhausted places {-inf, -1}).
+struct Best4 {
+    float v[kScreenSeeds];
+    int i[kScreenSeeds];
+};
+
+__device__ __forceinline__ bool seed_better(float va, int ia, float vb, int ib) { return va > vb || (va == vb && ia < ib); }
+
+__device__ __forceinline__ void seed_cx(Best4& b, int x, int y) {   // b.(x) before b.(y)
+    if (seed_better(b.v[y], b.i[y], b.v[x], b.i[x])) {
+        const float tv = b.v[x];
+        const int ti = b.i[x];
+        b.v[x] = b.v[y], b.i[x] = b.i[y], b.v[y] = tv, b.i[y] = ti;
+    }
+}
+
+// a, o sorted: a becomes the 4 best of both, sorted
+__device__ __forceinline__ void seed_merge(Best4& a, const Best4& o) {
+#pragma unroll
+    for (int k = 0; k < kScreenSeeds; ++k)
+        if (seed_better(o.v[kScreenSeeds - 1 - k], o.i[kScreenSeeds - 1 - k], a.v[k], a.i[k]))
+            a.v[k] = o.v[kScreenSeeds - 1 - k], a.i[k] = o.i[kScreenSeeds - 1 - k];
+    seed_cx(a, 0, 2), seed_cx(a, 1, 3);
+    seed_cx(a, 0, 1), seed_cx(a, 2, 3);
+}
+
+__device__ __forceinline__ void seed_shfl_merge(Best4& a, int lanemask) {
+    Best4 o;
+#pragma unroll
+    for (int k = 0; k < kScreenSeeds; ++k)
+        o.v[k] = __shfl_xor_sync(0xffffffffu, a.v[k], lanemask), o.i[k] = __shfl_xor_sync(0xffffffffu, a.i[k], lanemask);
+    seed_merge(a, o);
+}
+
 template <int per>
 __device__ void best4(const float (&vs)[per], const int (&is)[per], SeedPick* out) {
-    __shared__ float bv_s[kSeedThreads / 32];
-    __shared__ int bi_s[kSeedThreads / 32];
-    __shared__ int pick[kScreenSeeds];
-    const int t = threadIdx.x;
-    for (int k = 0; k < kScreenSeeds; ++k) {
-        float bv = -INFINITY;
-        int bi = 0x7fffffff;
-        for (int j = 0; j < per; ++j) {
-            bool taken = is[j] < 0;
-            for (int q = 0; q < k; ++q) taken = taken || pick[q] == is[j];
-            if (!taken && (vs[j] > bv || (vs[j] == bv && is[j] < bi))) bv = vs[j], bi = is[j];
-        }
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
-        }
-        if ((t & 31) == 0) bv_s[t >> 5] = bv, bi_s[t >> 5] = bi;
-        __syncthreads();
-        if (t == 0) {
-            for (int w = 1; w < kSeedThreads / 32; ++w)
-                if (bv_s[w] > bv_s[0] || (bv_s[w] == bv_s[0] && bi_s[w] < bi_s[0])) bv_s[0] = bv_s[w], bi_s[0] = bi_s[w];
-            pick[k] = bi_s[0] < kVocab ? bi_s[0] : -1;   // none left (NaN): -1
-            out[k] = SeedPick{bv_s[0], pick[k]};
-        }
-        __syncthreads();
+    __shared__ Best4 warp_best[kSeedThreads / 32];
+    const int t = threadIdx.x, lane = t & 31;
+    Best4 b;
+#pragma unroll
+    for (int k = 0; k < kScreenSeeds; ++k) b.v[k] = -INFINITY, b.i[k] = 0x7fffffff;
+#pragma unroll
+    for (int j = 0; j < per; ++j) {
+        const float v = vs[j];
+        const int id = is[j];
+        if (id < 0 || v != v || !seed_better(v, id, b.v[kScreenSeeds - 1], b.i[kScreenSeeds - 1])) continue;
+        b.v[kScreenSeeds - 1] = v, b.i[kScreenSeeds - 1] = id;
+        seed_cx(b, 2, 3), seed_cx(b, 1, 2), seed_cx(b, 0, 1);
     }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) seed_shfl_merge(b, o);
+    if (lane == 0) warp_best[t >> 5] = b;
+    __syncthreads();
+    if (t < 32) {
+        constexpr int kWarps = kSeedThreads / 32;
+        if (lane < kWarps) b = warp_best[lane];
+        else
+#pragma unroll
+            for (int k = 0; k < kScreenSeeds; ++k) b.v[k] = -INFINITY, b.i[k] = 0x7fffffff;
+#pragma unroll
+        for (int o = kWarps / 2; o > 0; o >>= 1) seed_shfl_merge(b, o);
+        if (lane < kScreenSeeds) {
+            float v = b.v[0];
+            int id = b.i[0];
+#pragma unroll
+            for (int k = 1; k < kScreenSeeds; ++k)
+                if (lane == k) v = b.v[k], id = b.i[k];
+            out[lane] = SeedPick{v, id < kVocab ? id : -1};   // none left (NaN): -1
+        }
+    }
+    __syncthreads();
 }
 
 __global__ void __launch_bounds__(kSeedThreads) seeds_part_kernel(const float* __restrict__ y, int ldy, SeedPick* __restrict__ part) {

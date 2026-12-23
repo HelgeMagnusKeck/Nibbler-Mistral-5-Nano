@@ -10,6 +10,8 @@
 
 #include <cstdlib>
 
+#include "src/kern/prod/q8g.cuh"
+
 namespace fp4::gdp {
 namespace {
 
@@ -78,6 +80,30 @@ __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + expf(-x))
 // the reference's Triton kernel), no slow-path branches. u < -88: the quotient is -0 (true value below 1e-36).
 __device__ __forceinline__ float silu_fast(float x) { return __fdividef(x, 1.0f + __expf(-x)); }
 
+// The gated norm's result of one row (warp-wide, lane: d = 2 lane, 2 lane + 1 of head h) to the outputs L asks for.
+// q8: the W8A8 group codes of the bf16 values (the group of d is d / 32: lanes 16 i .. 16 i + 15, so its amax is four
+// butterfly steps of fmaxf, the same maximum as the pass's) and the group's scale from lane 16 i.
+__device__ __forceinline__ void put_out(const Layer& L, size_t row, int h, int lane, float n0, float n1) {
+    if (L.q8) {
+        const uint32_t w = bf16x2(n0, n1);
+        if (L.out16) *reinterpret_cast<uint32_t*>(L.out16 + row * L.ld_out16 + h * kDv + 2 * lane) = w;
+        const float v0 = __uint_as_float(w << 16), v1 = __uint_as_float(w & 0xffff0000u);
+        float a = fmaxf(fabsf(v0), fabsf(v1));
+#pragma unroll
+        for (int m = 1; m < 16; m <<= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, m));
+        const float p = kern::q8g::scale(a);
+        const int c = h * kDv + 2 * lane;   // even: the pair's two codes are adjacent bytes
+        *reinterpret_cast<uint16_t*>(L.q8 + row * L.ld_q8 + kern::q8g::byte(c)) =
+            static_cast<uint16_t>(kern::q8g::code(v0, p) | kern::q8g::code(v1, p) << 8);
+        if ((lane & 15) == 0) L.xs8[row * (kOut / 32) + (c >> 5)] = p;
+        return;
+    }
+    if (L.out16)
+        *reinterpret_cast<uint32_t*>(L.out16 + row * L.ld_out16 + h * kDv + 2 * lane) = bf16x2(n0, n1);
+    else if (L.out)
+        *reinterpret_cast<float2*>(L.out + row * L.ld_out + h * kDv + 2 * lane) = make_float2(n0, n1);
+}
+
 // Sum over the 8 lanes of a group (lane bits 0..2): every lane ends with the same bits.
 __device__ __forceinline__ float group8_sum(float x) {
     x = x + __shfl_xor_sync(0xffffffffu, x, 1);
@@ -115,32 +141,41 @@ __device__ __forceinline__ void dots(const float4 (&s)[kRpg][4], const float4 (&
         for (int rr = 0; rr < kRpg; ++rr) p[rr] = p[rr] + __shfl_xor_sync(0xffffffffu, p[rr], o);
 }
 
-// Stages rows row .. row + nb - 1 of q, k, v, z (this head's channels) into one stage buffer, 16-byte cp.async.
-__device__ __forceinline__ void stage_rows(const Layer& L, unsigned char* dst, int row, int nb, int h, bool f32,
-                                           int tid) {
-    const int esz = f32 ? 4 : 2;
+// Where a pass's rows come from: the launch's projection rows, or (the lazy commit's replay) staged bf16 rows without z.
+struct Src {
+    const void *q, *k, *v, *z, *a, *b;
+    int ld_q, ld_k, ld_v, ld_z, ld_a, ld_b;
+    bool f32;
+};
+
+// Stages rows row .. row + nb - 1 of q, k, v, z (this head's channels; no z when S.z is null) into one stage buffer,
+// 16-byte cp.async.
+__device__ __forceinline__ void stage_rows(const Src& S, unsigned char* dst, int row, int nb, int h, int tid) {
+    const int esz = S.f32 ? 4 : 2;
     const int cq = kDk * esz / 16, ck = kUpd * kDk * esz / 16, cv = kUpd * kDv * esz / 16;
-    const int cpr = kIn * esz / 16;   // chunks per row: 96 (bf16) or 192 (f32)
+    const int cpr = (S.z ? kIn : kCh) * esz / 16;   // chunks per row: 96 (bf16) or 192 (f32); 88 for staged rows
     for (int i = tid; i < nb * cpr; i += kThreads) {
         const int t = i / cpr, k = i - t * cpr;
         const size_t r = (size_t)(row + t);
         const char* src;
         if (k < cq)
-            src = static_cast<const char*>(L.q) + (r * L.ld_q + h * kDk) * esz + k * 16;
+            src = static_cast<const char*>(S.q) + (r * S.ld_q + h * kDk) * esz + k * 16;
         else if (k < cq + ck)
-            src = static_cast<const char*>(L.k) + (r * L.ld_k + h * kUpd * kDk) * esz + (k - cq) * 16;
+            src = static_cast<const char*>(S.k) + (r * S.ld_k + h * kUpd * kDk) * esz + (k - cq) * 16;
         else if (k < cq + ck + cv)
-            src = static_cast<const char*>(L.v) + (r * L.ld_v + h * kUpd * kDv) * esz + (k - cq - ck) * 16;
+            src = static_cast<const char*>(S.v) + (r * S.ld_v + h * kUpd * kDv) * esz + (k - cq - ck) * 16;
         else
-            src = static_cast<const char*>(L.z) + (r * L.ld_z + h * kDv) * esz + (k - cq - ck - cv) * 16;
+            src = static_cast<const char*>(S.z) + (r * S.ld_z + h * kDv) * esz + (k - cq - ck - cv) * 16;
         cp_async16(dst + t * (kIn * 4) + k * 16, src);
     }
 }
 
 // row_state: decode the row -> state table, window the row -> output state table (row_out), prompt unused.
+// Decode and window launches with Layer::pend first replay the sequence's pending rows (the lazy commit), then run its
+// own rows: two passes of the same block loop over different sources, the state in the same registers.
 template <Mode kMode>
 __global__ void __launch_bounds__(kThreads, 1) gdp_kernel(const Layer L, const int32_t* row_state, const Seq* seqs) {
-    constexpr bool kDecode = kMode == Mode::decode, kWindow = kMode == Mode::window;
+    constexpr bool kDecode = kMode == Mode::decode, kWindow = kMode == Mode::window, kLazy = kMode != Mode::prompt;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem& sm = *reinterpret_cast<Smem*>(smem_raw);
 
@@ -161,7 +196,9 @@ __global__ void __launch_bounds__(kThreads, 1) gdp_kernel(const Layer L, const i
         n = q.nrows;
         st = q.state;
     }
-    if (n <= 0) {
+    Pend pd{0, 0, -1, 0};
+    if (kLazy && L.pend && st >= 0) pd = L.pend[blockIdx.y];
+    if (n <= 0 && pd.nrows <= 0) {
         if (L.early) pdl_wait();
         return;
     }
@@ -179,7 +216,6 @@ __global__ void __launch_bounds__(kThreads, 1) gdp_kernel(const Layer L, const i
         for (int c = 0; c < 4; ++c) s[rr][c] = *reinterpret_cast<const float4*>(Sw + rr * kDk + 32 * c);
 
     // This thread's conv channels: weights and the last three raw inputs (m1 newest), kept across the rows.
-    const bool f32 = L.in == Fmt::f32;
     int hch[kSlots];
     float cw[kSlots][kTaps], m1[kSlots], m2[kSlots], m3[kSlots];
 #pragma unroll
@@ -211,186 +247,10 @@ __global__ void __launch_bounds__(kThreads, 1) gdp_kernel(const Layer L, const i
     }
     // Gated norm (warp t < kBlk for row t): o_norm of d = 2 lane, 2 lane + 1.
     const float wn0 = bf16f(L.w.o_norm[h * kDv + 2 * lane]), wn1 = bf16f(L.w.o_norm[h * kDv + 2 * lane + 1]);
-    if (L.early) pdl_wait();
 
-    // The gate warp's input for row rb + gt, loaded a block ahead and kept as raw bits until the gates use it (a
-    // conversion right after the load would wait for it there).
-    auto gate_raw = [&](int rb, int nb) -> uint32_t {
-        if (warp != kGateWarp || gt >= nb) return 0u;
-        const size_t r = (size_t)(rb + gt);
-        const void* p = gk == 0 ? L.a : L.b;
-        const size_t i = gk == 0 ? r * L.ld_a + h : r * L.ld_b + h * kUpd + (gk - 1);
-        return f32 ? __float_as_uint(static_cast<const float*>(p)[i]) : (uint32_t)static_cast<const uint16_t*>(p)[i];
-    };
-    const int nblocks = (n + kBlk - 1) / kBlk;
-    stage_rows(L, sm.stage[0][0], row0, n < kBlk ? n : kBlk, h, f32, tid);
-    cp_async_commit();
-    uint32_t gcur = gate_raw(row0, n < kBlk ? n : kBlk);
-
-    for (int b = 0; b < nblocks; ++b) {
-        const int rb = row0 + b * kBlk;
-        const int nb = n - b * kBlk < kBlk ? n - b * kBlk : kBlk;
-        // the previous block's last reader of sout was its scan, before the barrier ahead of the gated norm
-        if (kWindow && tid < nb) sm.sout[tid] = row_state[rb + tid];
-        cp_async_wait_all();
-        __syncthreads();   // stage[b & 1] landed; the previous block is done with stage[(b + 1) & 1], sy, so, sgate
-        uint32_t gnxt = 0u;
-        if (b + 1 < nblocks) {
-            const int nb1 = n - (b + 1) * kBlk < kBlk ? n - (b + 1) * kBlk : kBlk;
-            stage_rows(L, sm.stage[(b + 1) & 1][0], rb + kBlk, nb1, h, f32, tid);
-            cp_async_commit();
-            gnxt = gate_raw(rb + kBlk, nb1);
-        }
-        const unsigned char* const sb = sm.stage[b & 1][0];
-
-        // Step 2: causal conv (FP32 products and sums in tap order), SiLU, bf16, unrolled over the block's rows. The
-        // history keeps the raw inputs: afterwards the last three of (history, the block's rows).
-#pragma unroll
-        for (int e = 0; e < kSlots; ++e) {
-            const int c = tid + e * kThreads;
-            if (c < kCh) {
-                float w[3 + kBlk];
-                w[0] = m3[e], w[1] = m2[e], w[2] = m1[e];
-#pragma unroll
-                for (int t = 0; t < kBlk; ++t) w[3 + t] = t < nb ? as_bf16(sb + t * (kIn * 4), c, f32) : 0.0f;
-#pragma unroll
-                for (int t = 0; t < kBlk; ++t) {
-                    if (t < nb) {
-                        float u = cw[e][0] * w[t];
-                        u = u + cw[e][1] * w[t + 1];
-                        u = u + cw[e][2] * w[t + 2];
-                        u = u + cw[e][3] * w[t + 3];
-                        sm.sy[t][c] = rbf16(silu_fast(u));
-                    }
-                }
-                if constexpr (kWindow) {   // hist after row t: its raw input and the two before it
-#pragma unroll
-                    for (int t = 0; t < kBlk; ++t) {
-                        const int o = t < nb ? sm.sout[t] : -1;
-                        if (o >= 0) {
-                            uint16_t* const ho = reinterpret_cast<uint16_t*>(L.state_base + (size_t)o * L.state_stride + kStateS);
-                            ho[hch[e]] = bf16bits(w[t + 1]);
-                            ho[kConv + hch[e]] = bf16bits(w[t + 2]);
-                            ho[2 * kConv + hch[e]] = bf16bits(w[t + 3]);
-                        }
-                    }
-                }
-#pragma unroll
-                for (int k = 1; k <= kBlk; ++k)
-                    if (nb == k) m3[e] = w[k], m2[e] = w[k + 1], m1[e] = w[k + 2];
-            }
-        }
-        // Step 5: gates in FP32. softplus linear above 20 (FLA / PyTorch).
-        if (warp == kGateWarp && gt < nb) {
-            const float g = f32 ? rbf16(__uint_as_float(gcur)) : bf16f((uint16_t)gcur);
-            if (gk == 0) {
-                const float x = g + dtb;
-                const float sp = x > 20.0f ? x : log1pf(expf(x));
-                sm.sgate[gt][0] = expf(neg_a * sp);
-            } else {
-                sm.sgate[gt][gk] = sigm(g);
-            }
-        }
-        __syncthreads();
-
-        // Step 4: L2 norms, warp t for row t: group rg = vector (q, k0, k1, k2), lane ls 16 of its 128 values.
-        if (warp < nb) {
-            float* const yv = &sm.sy[warp][rg * kDk + 4 * ls];
-            float4 x[4];
-            float a[4];
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                x[c] = *reinterpret_cast<const float4*>(yv + 32 * c);
-                a[c] = __fmaf_rn(x[c].w, x[c].w, __fmaf_rn(x[c].z, x[c].z, __fmaf_rn(x[c].y, x[c].y, x[c].x * x[c].x)));
-            }
-            const float ss = group8_sum((a[0] + a[1]) + (a[2] + a[3]));
-            const float inv = 1.0f / sqrtf(ss + kL2Eps);
-            const float f = rg == 0 ? kQScale : 1.0f;   // q: x * inv * 128^-0.5; k: x * inv * 1 (exact)
-#pragma unroll
-            for (int c = 0; c < 4; ++c)
-                *reinterpret_cast<float4*>(yv + 32 * c) =
-                    make_float4(x[c].x * inv * f, x[c].y * inv * f, x[c].z * inv * f, x[c].w * inv * f);
-        }
-        __syncthreads();
-
-        // Step 6, row by row: decay once, the three updates in order, the read. No barrier: rows of S are independent.
-        for (int t = 0; t < nb; ++t) {
-            const float* const y = sm.sy[t];
-            const float eg = sm.sgate[t][0];
-#pragma unroll
-            for (int c = 0; c < 4; ++c)
-#pragma unroll
-                for (int rr = 0; rr < kRpg; ++rr)
-                    s[rr][c] = make_float4(eg * s[rr][c].x, eg * s[rr][c].y, eg * s[rr][c].z, eg * s[rr][c].w);
-#pragma unroll
-            for (int j = 0; j < kUpd; ++j) {
-                float4 k[4];
-#pragma unroll
-                for (int c = 0; c < 4; ++c) k[c] = *reinterpret_cast<const float4*>(y + kChK + j * kDk + 4 * ls + 32 * c);
-                const float beta = sm.sgate[t][1 + j];
-                float p[kRpg], u[kRpg];
-                dots(s, k, p);
-#pragma unroll
-                for (int rr = 0; rr < kRpg; ++rr) u[rr] = beta * (y[kChV + j * kDv + d0 + rr] - p[rr]);
-#pragma unroll
-                for (int c = 0; c < 4; ++c) {
-#pragma unroll
-                    for (int rr = 0; rr < kRpg; ++rr) s[rr][c].x = __fmaf_rn(u[rr], k[c].x, s[rr][c].x);
-#pragma unroll
-                    for (int rr = 0; rr < kRpg; ++rr) s[rr][c].y = __fmaf_rn(u[rr], k[c].y, s[rr][c].y);
-#pragma unroll
-                    for (int rr = 0; rr < kRpg; ++rr) s[rr][c].z = __fmaf_rn(u[rr], k[c].z, s[rr][c].z);
-#pragma unroll
-                    for (int rr = 0; rr < kRpg; ++rr) s[rr][c].w = __fmaf_rn(u[rr], k[c].w, s[rr][c].w);
-                }
-            }
-            float4 q[4];
-#pragma unroll
-            for (int c = 0; c < 4; ++c) q[c] = *reinterpret_cast<const float4*>(y + 4 * ls + 32 * c);
-            float o[kRpg];
-            dots(s, q, o);
-            if (ls == 0) {
-#pragma unroll
-                for (int rr = 0; rr < kRpg; ++rr) sm.so[t][d0 + rr] = o[rr];
-            }
-            if constexpr (kWindow) {   // S after row t, this lane's part
-                const int so = sm.sout[t];
-                if (so >= 0) {
-                    float* const Sow = L.state_base + (size_t)so * L.state_stride + (Sw - S);
-#pragma unroll
-                    for (int rr = 0; rr < kRpg; ++rr)
-#pragma unroll
-                        for (int c = 0; c < 4; ++c) *reinterpret_cast<float4*>(Sow + rr * kDk + 32 * c) = s[rr][c];
-                }
-            }
-        }
-        __syncthreads();
-
-        // Step 7: gated RMSNorm (gate first), warp t for row t, lane: d = 2 lane, 2 lane + 1.
-        if (warp < nb) {
-            const size_t row = (size_t)(rb + warp);
-            const float2 o = *reinterpret_cast<const float2*>(&sm.so[warp][2 * lane]);
-            if (L.o_debug) *reinterpret_cast<float2*>(L.o_debug + row * L.ld_o + h * kDv + 2 * lane) = o;
-            const float o0 = L.round_o ? rbf16(o.x) : o.x, o1 = L.round_o ? rbf16(o.y) : o.y;
-            const unsigned char* const zr = sb + warp * (kIn * 4);
-            const float r0 = o0 * silu(as_bf16(zr, kCh + 2 * lane, f32));
-            const float r1 = o1 * silu(as_bf16(zr, kCh + 2 * lane + 1, f32));
-            float q = r0 * r0 + r1 * r1;
-#pragma unroll
-            for (int x = 16; x > 0; x >>= 1) q = q + __shfl_xor_sync(0xffffffffu, q, x);
-            const float inv = 1.0f / sqrtf(q * (1.0f / kDv) + kNormEps);
-            const float n0 = r0 * inv * wn0, n1 = r1 * inv * wn1;
-            if (L.out16)
-                *reinterpret_cast<uint32_t*>(L.out16 + row * L.ld_out16 + h * kDv + 2 * lane) = bf16x2(n0, n1);
-            else
-                *reinterpret_cast<float2*>(L.out + row * L.ld_out + h * kDv + 2 * lane) = make_float2(n0, n1);
-        }
-        gcur = gnxt;
-    }
-
-    // State back: each lane its part of S, each thread its channels of hist (nobody else touches them in this launch).
-    // The window form has stored it after every row already.
-    if constexpr (!kWindow) {
+    // The state back in place: each lane its part of S, each thread its channels of hist (nobody else touches them in
+    // this launch).
+    auto store_state = [&]() {
 #pragma unroll
         for (int rr = 0; rr < kRpg; ++rr)
 #pragma unroll
@@ -403,7 +263,213 @@ __global__ void __launch_bounds__(kThreads, 1) gdp_kernel(const Layer L, const i
                 hist[2 * kConv + hch[e]] = bf16bits(m1[e]);
             }
         }
+    };
+
+    const Src own{L.q, L.k, L.v, L.z, L.a, L.b, L.ld_q, L.ld_k, L.ld_v, L.ld_z, L.ld_a, L.ld_b, L.in == Fmt::f32};
+    Src rep = own;
+    if (kLazy && pd.nrows > 0) {
+        const uint16_t* const g = L.stage;
+        rep = Src{g, g + kQ, g + kQ + kK, nullptr, g + kConv, g + kConv + kA, L.ld_stage, L.ld_stage, L.ld_stage, 0, L.ld_stage, L.ld_stage, false};
     }
+    const bool stage_own = kLazy && pd.put >= 0 && L.stage != nullptr;
+    // Pass 0 replays the pending rows (with early before the PDL wait: their staged rows come from an earlier launch),
+    // pass 1 runs the launch's own rows. The replay writes no output and stores nothing of its own (kPendStore aside).
+    for (int ps = kLazy && pd.nrows > 0 ? 0 : 1; ps < 2; ++ps) {
+        const bool rp = ps == 0;
+        if (!rp && L.early) pdl_wait();
+        const Src& src = rp ? rep : own;
+        const bool f32 = src.f32;
+        const int p0 = rp ? pd.row0 : row0, pn = rp ? pd.nrows : n;
+        // The gate warp's input for row rb + gt, loaded a block ahead and kept as raw bits until the gates use it (a
+        // conversion right after the load would wait for it there).
+        auto gate_raw = [&](int rb, int nb) -> uint32_t {
+            if (warp != kGateWarp || gt >= nb) return 0u;
+            const size_t r = (size_t)(rb + gt);
+            const void* p = gk == 0 ? src.a : src.b;
+            const size_t i = gk == 0 ? r * src.ld_a + h : r * src.ld_b + h * kUpd + (gk - 1);
+            return f32 ? __float_as_uint(static_cast<const float*>(p)[i]) : (uint32_t)static_cast<const uint16_t*>(p)[i];
+        };
+        const int nblocks = (pn + kBlk - 1) / kBlk;
+        if (pn > 0) {
+            stage_rows(src, sm.stage[0][0], p0, pn < kBlk ? pn : kBlk, h, tid);
+            cp_async_commit();
+        }
+        uint32_t gcur = gate_raw(p0, pn < kBlk ? pn : kBlk);
+
+        for (int b = 0; b < nblocks; ++b) {
+            const int rb = p0 + b * kBlk;
+            const int nb = pn - b * kBlk < kBlk ? pn - b * kBlk : kBlk;
+            // the previous block's last reader of sout was its scan, before the barrier ahead of the gated norm
+            if (kWindow && !rp && tid < nb) sm.sout[tid] = row_state[rb + tid];
+            cp_async_wait_all();
+            __syncthreads();   // stage[b & 1] landed; the previous block is done with stage[(b + 1) & 1], sy, so, sgate
+            uint32_t gnxt = 0u;
+            if (b + 1 < nblocks) {
+                const int nb1 = pn - (b + 1) * kBlk < kBlk ? pn - (b + 1) * kBlk : kBlk;
+                stage_rows(src, sm.stage[(b + 1) & 1][0], rb + kBlk, nb1, h, tid);
+                cp_async_commit();
+                gnxt = gate_raw(rb + kBlk, nb1);
+            }
+            const unsigned char* const sb = sm.stage[b & 1][0];
+            // the own rows' staged rows (lazy commit): launch row b kBlk + t of this sequence at put + b kBlk + t
+            uint16_t* const sput = stage_own && !rp ? L.stage + (size_t)(pd.put + b * kBlk) * L.ld_stage : nullptr;
+
+            // Step 2: causal conv (FP32 products and sums in tap order), SiLU, bf16, unrolled over the block's rows. The
+            // history keeps the raw inputs: afterwards the last three of (history, the block's rows).
+#pragma unroll
+            for (int e = 0; e < kSlots; ++e) {
+                const int c = tid + e * kThreads;
+                if (c < kCh) {
+                    float w[3 + kBlk];
+                    w[0] = m3[e], w[1] = m2[e], w[2] = m1[e];
+#pragma unroll
+                    for (int t = 0; t < kBlk; ++t) w[3 + t] = t < nb ? as_bf16(sb + t * (kIn * 4), c, f32) : 0.0f;
+#pragma unroll
+                    for (int t = 0; t < kBlk; ++t) {
+                        if (t < nb) {
+                            float u = cw[e][0] * w[t];
+                            u = u + cw[e][1] * w[t + 1];
+                            u = u + cw[e][2] * w[t + 2];
+                            u = u + cw[e][3] * w[t + 3];
+                            sm.sy[t][c] = rbf16(silu_fast(u));
+                        }
+                    }
+                    if constexpr (kWindow) {   // hist after row t: its raw input and the two before it
+                        if (!rp) {
+#pragma unroll
+                            for (int t = 0; t < kBlk; ++t) {
+                                const int o = t < nb ? sm.sout[t] : -1;
+                                if (o >= 0) {
+                                    uint16_t* const ho = reinterpret_cast<uint16_t*>(L.state_base + (size_t)o * L.state_stride + kStateS);
+                                    ho[hch[e]] = bf16bits(w[t + 1]);
+                                    ho[kConv + hch[e]] = bf16bits(w[t + 2]);
+                                    ho[2 * kConv + hch[e]] = bf16bits(w[t + 3]);
+                                }
+                            }
+                        }
+                    }
+                    if (sput) {   // the bf16 the conv just read: what a replay reads
+#pragma unroll
+                        for (int t = 0; t < kBlk; ++t)
+                            if (t < nb) sput[(size_t)t * L.ld_stage + hch[e]] = bf16bits(w[3 + t]);
+                    }
+#pragma unroll
+                    for (int k = 1; k <= kBlk; ++k)
+                        if (nb == k) m3[e] = w[k], m2[e] = w[k + 1], m1[e] = w[k + 2];
+                }
+            }
+            // Step 5: gates in FP32. softplus linear above 20 (FLA / PyTorch).
+            if (warp == kGateWarp && gt < nb) {
+                const float g = f32 ? rbf16(__uint_as_float(gcur)) : bf16f((uint16_t)gcur);
+                if (sput) sput[(size_t)gt * L.ld_stage + kConv + (gk == 0 ? h : kA + h * kUpd + gk - 1)] = bf16bits(g);
+                if (gk == 0) {
+                    const float x = g + dtb;
+                    const float sp = x > 20.0f ? x : log1pf(expf(x));
+                    sm.sgate[gt][0] = expf(neg_a * sp);
+                } else {
+                    sm.sgate[gt][gk] = sigm(g);
+                }
+            }
+            __syncthreads();
+
+            // Step 4: L2 norms, warp t for row t: group rg = vector (q, k0, k1, k2), lane ls 16 of its 128 values.
+            if (warp < nb) {
+                float* const yv = &sm.sy[warp][rg * kDk + 4 * ls];
+                float4 x[4];
+                float a[4];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    x[c] = *reinterpret_cast<const float4*>(yv + 32 * c);
+                    a[c] = __fmaf_rn(x[c].w, x[c].w, __fmaf_rn(x[c].z, x[c].z, __fmaf_rn(x[c].y, x[c].y, x[c].x * x[c].x)));
+                }
+                const float ss = group8_sum((a[0] + a[1]) + (a[2] + a[3]));
+                const float inv = 1.0f / sqrtf(ss + kL2Eps);
+                const float f = rg == 0 ? kQScale : 1.0f;   // q: x * inv * 128^-0.5; k: x * inv * 1 (exact)
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    *reinterpret_cast<float4*>(yv + 32 * c) =
+                        make_float4(x[c].x * inv * f, x[c].y * inv * f, x[c].z * inv * f, x[c].w * inv * f);
+            }
+            __syncthreads();
+
+            // Step 6, row by row: decay once, the three updates in order, the read (not in a replay). No barrier: rows
+            // of S are independent.
+            for (int t = 0; t < nb; ++t) {
+                const float* const y = sm.sy[t];
+                const float eg = sm.sgate[t][0];
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+#pragma unroll
+                    for (int rr = 0; rr < kRpg; ++rr)
+                        s[rr][c] = make_float4(eg * s[rr][c].x, eg * s[rr][c].y, eg * s[rr][c].z, eg * s[rr][c].w);
+#pragma unroll
+                for (int j = 0; j < kUpd; ++j) {
+                    float4 k[4];
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) k[c] = *reinterpret_cast<const float4*>(y + kChK + j * kDk + 4 * ls + 32 * c);
+                    const float beta = sm.sgate[t][1 + j];
+                    float p[kRpg], u[kRpg];
+                    dots(s, k, p);
+#pragma unroll
+                    for (int rr = 0; rr < kRpg; ++rr) u[rr] = beta * (y[kChV + j * kDv + d0 + rr] - p[rr]);
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+#pragma unroll
+                        for (int rr = 0; rr < kRpg; ++rr) s[rr][c].x = __fmaf_rn(u[rr], k[c].x, s[rr][c].x);
+#pragma unroll
+                        for (int rr = 0; rr < kRpg; ++rr) s[rr][c].y = __fmaf_rn(u[rr], k[c].y, s[rr][c].y);
+#pragma unroll
+                        for (int rr = 0; rr < kRpg; ++rr) s[rr][c].z = __fmaf_rn(u[rr], k[c].z, s[rr][c].z);
+#pragma unroll
+                        for (int rr = 0; rr < kRpg; ++rr) s[rr][c].w = __fmaf_rn(u[rr], k[c].w, s[rr][c].w);
+                    }
+                }
+                if (rp) continue;
+                float4 q[4];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) q[c] = *reinterpret_cast<const float4*>(y + 4 * ls + 32 * c);
+                float o[kRpg];
+                dots(s, q, o);
+                if (ls == 0) {
+#pragma unroll
+                    for (int rr = 0; rr < kRpg; ++rr) sm.so[t][d0 + rr] = o[rr];
+                }
+                if constexpr (kWindow) {   // S after row t, this lane's part
+                    const int so = sm.sout[t];
+                    if (so >= 0) {
+                        float* const Sow = L.state_base + (size_t)so * L.state_stride + (Sw - S);
+#pragma unroll
+                        for (int rr = 0; rr < kRpg; ++rr)
+#pragma unroll
+                            for (int c = 0; c < 4; ++c) *reinterpret_cast<float4*>(Sow + rr * kDk + 32 * c) = s[rr][c];
+                    }
+                }
+            }
+            __syncthreads();
+
+            // Step 7: gated RMSNorm (gate first), warp t for row t, lane: d = 2 lane, 2 lane + 1.
+            if (!rp && warp < nb) {
+                const size_t row = (size_t)(rb + warp);
+                const float2 o = *reinterpret_cast<const float2*>(&sm.so[warp][2 * lane]);
+                if (L.o_debug) *reinterpret_cast<float2*>(L.o_debug + row * L.ld_o + h * kDv + 2 * lane) = o;
+                const float o0 = L.round_o ? rbf16(o.x) : o.x, o1 = L.round_o ? rbf16(o.y) : o.y;
+                const unsigned char* const zr = sb + warp * (kIn * 4);
+                const float r0 = o0 * silu(as_bf16(zr, kCh + 2 * lane, f32));
+                const float r1 = o1 * silu(as_bf16(zr, kCh + 2 * lane + 1, f32));
+                float q = r0 * r0 + r1 * r1;
+#pragma unroll
+                for (int x = 16; x > 0; x >>= 1) q = q + __shfl_xor_sync(0xffffffffu, q, x);
+                const float inv = 1.0f / sqrtf(q * (1.0f / kDv) + kNormEps);
+                const float n0 = r0 * inv * wn0, n1 = r1 * inv * wn1;
+                put_out(L, row, h, lane, n0, n1);
+            }
+            gcur = gnxt;
+        }
+        if (rp && (pd.flags & kPendStore)) store_state();   // the replayed rows committed: the window's own may be refused
+    }
+
+    // The window form has stored the state after every row already (row_out); decode and prompt store it once here.
+    if constexpr (!kWindow) store_state();
 }
 
 // ------------------------------------------------------------------------------------------------ split prompt
@@ -507,10 +573,7 @@ __device__ __forceinline__ void gated_norm(const Layer& L, float2 o, uint2 zr, b
     for (int x = 16; x > 0; x >>= 1) q = q + __shfl_xor_sync(0xffffffffu, q, x);
     const float inv = 1.0f / sqrtf(q * (1.0f / kDv) + kNormEps);
     const float n0 = r0 * inv * wn0, n1 = r1 * inv * wn1;
-    if (L.out16)
-        *reinterpret_cast<uint32_t*>(L.out16 + row * L.ld_out16 + h * kDv + 2 * lane) = bf16x2(n0, n1);
-    else
-        *reinterpret_cast<float2*>(L.out + row * L.ld_out + h * kDv + 2 * lane) = make_float2(n0, n1);
+    put_out(L, row, h, lane, n0, n1);
 }
 
 // Pipeline. Consumers: sync FULL[t % kStages], scan tile t, o into o[t % kOStages] here and at the sibling, arrive

@@ -11,6 +11,10 @@
 // codes and scales (laid out by kern::prod_nvfp4_layout), scale2 bit for bit, with the weights' relative error of its
 // values next to RTN's and search's.
 // --mtp N: the MTP head too, and the forward buffers for drafts of N.
+// --moe-sparse: w2 unit-major (its expert products are then not checked). --expert-s2 (with moe_sparse, lever 61):
+// the experts' scales in the 2-bit form: every block scale of the checked experts' w1 and w2 against the file's E8M0
+// (clamped as the conversion to E4M3 does), scale2 bit for bit, and the w1 products through kern::prod on the loaded
+// codes with the decoded scales as E4M3 in a scratch (the test's, not the server's).
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -27,8 +31,10 @@
 #include "src/gpu/gpu.h"
 #include "src/gpu/stream.h"
 #include "src/kern/prod/prod.h"
+#include "src/load/fragment.h"
 #include "src/nano/convert.h"
 #include "src/nano/dims.h"
+#include "src/nano/expert.h"
 #include "src/nano/forward.h"
 #include "src/nano/weights.h"
 
@@ -111,6 +117,8 @@ int run(int argc, char** argv) {
         else if (i + 1 < argc && std::string(argv[i]) == "--models") models = argv[++i];
         else if (i + 1 < argc && std::string(argv[i]) == "--blocks") max_blocks = std::atoi(argv[++i]);
         else if (i + 1 < argc && std::string(argv[i]) == "--mtp") mtp = std::atoi(argv[++i]);
+        else if (std::string(argv[i]) == "--moe-sparse") po.moe_sparse = true;
+        else if (std::string(argv[i]) == "--expert-s2") po.moe_sparse = po.expert_s2 = true;
     }
     po.end_block = max_blocks;
     po.mtp = mtp > 0;
@@ -156,6 +164,11 @@ int run(int argc, char** argv) {
     std::printf("experts: %llu NVFP4 blocks, %llu re-rounded (%.4f %%), %llu codes changed\n", static_cast<unsigned long long>(st.expert_blocks),
                 static_cast<unsigned long long>(st.inexact_blocks), 100.0 * st.inexact_blocks / st.expert_blocks,
                 static_cast<unsigned long long>(st.changed_codes));
+    if (W.expert_s2())
+        std::printf("expert_s2: scales %.3f GiB in the 2-bit form (%.3f GiB as E4M3), %llu escape entries of %u\n",
+                    W.plan().regions[W.plan().r_scales].bytes / 1073741824.0,
+                    static_cast<double>(W.plan().expert_layers()) * nano::kExperts * nano::kExpertScales / 1073741824.0,
+                    static_cast<unsigned long long>(st.s2_escapes), nano::kS2EscMax);
     if (auto pl = (*arena)->verify(); pl) std::printf("%s", pl->report.c_str());
     std::printf("%s", (*arena)->budget().c_str());
 
@@ -170,8 +183,74 @@ int run(int argc, char** argv) {
     // 1. Routed experts: NVFP4 product vs host MXFP4 from the file (x rounded to f16-exact values).
     struct Case { int block_moe, expert, which; };
     const Case cases[] = {{0, 0, 0}, {0, 0, 1}, {0, 511, 1}, {13, 77, 0}, {27, 300, 1}, {27, 5, 0}};
+    std::vector<uint8_t> esc_host;
+    if (W.expert_s2()) {
+        esc_host.resize(nano::kS2EscMax * nano::kS2EscBytes);
+        cudaMemcpy(esc_host.data(), W.plan().regions[W.plan().r_esc].ptr, esc_host.size(), cudaMemcpyDeviceToHost);
+    }
     for (const Case& cs : cases) {
         if (cs.block_moe >= W.plan().moe_layers) continue;
+        if (W.expert_s2()) {   // every block scale against the file, scale2, and (w1) the product on the decoded scales
+            const nano::MoeW& m = W.moe[static_cast<size_t>(cs.block_moe)];
+            int mixer = -1;
+            for (const nano::Block& b : W.config.blocks)
+                if (b.moe == cs.block_moe) mixer = b.mixer;
+            const int R = cs.which ? nano::kLatent : nano::kExpertHidden, K = cs.which ? nano::kExpertHidden : nano::kLatent, C = K / 32;
+            const std::string base = std::format("layers.{}.experts.{}.w{}.", mixer, cs.expert, cs.which + 1);
+            const auto codes = read_tensor(W, base + "weight"), sc = read_tensor(W, base + "weight_scale");
+            if (codes.empty() || sc.empty()) return std::printf("FAIL cannot read %s\n", base.c_str()), 1;
+            std::vector<uint8_t> s2(cs.which ? nano::kS2W2 : nano::kS2W1);
+            cudaMemcpy(s2.data(), m.scales + static_cast<size_t>(cs.expert) * nano::kExpertS2 + (cs.which ? nano::kS2W1 : 0), s2.size(),
+                       cudaMemcpyDeviceToHost);
+            const int top = *std::max_element(sc.begin(), sc.end());
+            size_t bad = 0;
+            for (int r = 0; r < R; ++r)
+                for (int b = 0; b < C; ++b) {
+                    const int want = std::max(static_cast<int>(sc[static_cast<size_t>(r) * C + b]) - top + 8, -9);
+                    bad += want != (cs.which ? nano::s2_w2_rel(s2.data(), esc_host.data(), r, b) : nano::s2_w1_rel(s2.data(), r, b));
+                }
+            const float s2want = std::ldexp(1.f, top - 127 - 8), s2got = m.scale2_host[static_cast<size_t>(2 * cs.expert + cs.which)];
+            const bool pass = bad == 0 && std::memcmp(&s2want, &s2got, 4) == 0;
+            ok = ok && pass;
+            std::printf("%s expert scales %s: %zu of %d blocks differ from the file's (clamped), scale2 %s\n", pass ? "ok  " : "FAIL", base.c_str(),
+                        bad, R * C, std::memcmp(&s2want, &s2got, 4) == 0 ? "the same" : "DIFFERS");
+            if (cs.which) continue;   // w2 is unit-major (moe_sparse): kern::prod cannot read it
+            // the decoded scales as E4M3 in fragment order (scratch at yd + 4 MB), the product on the loaded codes
+            std::vector<uint8_t> e4(static_cast<size_t>(R) * K / 16);
+            for (int r = 0; r < R; ++r)
+                for (int j = 0; j < K / 16; ++j) {
+                    const int rel = nano::s2_w1_rel(s2.data(), r, j / 2);
+                    e4[load::frag_scale_byte(static_cast<uint32_t>(r), static_cast<uint32_t>(j), static_cast<uint32_t>(K))] =
+                        static_cast<uint8_t>(rel >= -6 ? (rel + 7) << 3 : 1 << (rel + 9));
+                }
+            uint8_t* sd = reinterpret_cast<uint8_t*>(yd) + (4 << 20);
+            cudaMemcpy(sd, e4.data(), e4.size(), cudaMemcpyHostToDevice);
+            std::vector<float> x(static_cast<size_t>(K));
+            std::vector<uint16_t> xh(static_cast<size_t>(K));
+            for (int c = 0; c < K; ++c) {
+                const __half h = __float2half_rn(nd(rng));
+                xh[static_cast<size_t>(c)] = *reinterpret_cast<const uint16_t*>(&h);
+                x[static_cast<size_t>(c)] = __half2float(h);
+            }
+            cudaMemcpy(xd, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice);
+            const kern::ProdMatrix pm{kern::WFmt::nvfp4, R, K, m.w1_chains, m.codes + static_cast<size_t>(cs.expert) * nano::kExpertCodes, sd, s2got};
+            if (cudaError_t e = kern::prod(pm, kern::XFmt::x16, xd, K, yd, R, 1, nullptr, stream->get(), false); e != cudaSuccess)
+                return std::printf("FAIL prod: %s\n", cudaGetErrorString(e)), 1;
+            cudaStreamSynchronize(stream->get());
+            std::vector<float> y(static_cast<size_t>(R));
+            cudaMemcpy(y.data(), yd, y.size() * 4, cudaMemcpyDeviceToHost);
+            const auto ref = mxfp4_gemv(codes, sc, R, K, x);
+            double num = 0, den = 0;
+            for (int r = 0; r < R; ++r) {
+                const double d = y[static_cast<size_t>(r)] - ref[static_cast<size_t>(r)];
+                num += d * d, den += ref[static_cast<size_t>(r)] * ref[static_cast<size_t>(r)];
+            }
+            const bool ppass = std::sqrt(num / den) < 1e-5;
+            ok = ok && ppass;
+            std::printf("%s expert product %s on the decoded scales: relative L2 error %.2e\n", ppass ? "ok  " : "FAIL", base.c_str(), std::sqrt(num / den));
+            continue;
+        }
+        if (W.w2_units() && cs.which) continue;   // unit-major w2: kern::prod cannot read it
         const nano::MoeW& m = W.moe[static_cast<size_t>(cs.block_moe)];
         int mixer = -1;
         for (const nano::Block& b : W.config.blocks)
@@ -418,7 +497,10 @@ int run(int argc, char** argv) {
 #endif
         const size_t got = std::fread(row.data(), 2, row.size(), f);
         std::fclose(f);
-        const bool pass = got == row.size() && std::memcmp(row.data(), W.embed + static_cast<size_t>(id) * nano::kDim, nano::kDim * 2) == 0;
+        // W.embed is the GPU's address of the mapped memory; the host reads it through its own address, which differs
+        // where CUDA cannot use host pointers for registered memory (WSL 2: a read of W.embed there faulted)
+        const auto* embed = static_cast<const uint16_t*>(W.plan().regions[W.plan().r_embed].host);
+        const bool pass = got == row.size() && std::memcmp(row.data(), embed + static_cast<size_t>(id) * nano::kDim, nano::kDim * 2) == 0;
         ok = ok && pass;
         std::printf("%s embedding row %d equals the file\n", pass ? "ok  " : "FAIL", id);
     }

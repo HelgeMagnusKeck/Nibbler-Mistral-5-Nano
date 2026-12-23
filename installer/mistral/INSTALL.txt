@@ -11,6 +11,9 @@ What it needs
   - The model, mistralai/NemoChonk-Nano-95B-A7B-Preview from Hugging Face (4 safetensors shards, 63 GB, with
     params.json and tekken.json). It is not part of this package and keeps its own license, the Mistral 5
     Ecosystem Open-Weight License.
+  - Optional, for pictures that are not JPEG, PNG, BMP or GIF (WebP, which browsers and chat apps often send):
+    FFmpeg (https://ffmpeg.org/download.html), with ffmpeg.exe and ffprobe.exe on the PATH. It is not included.
+    Without it such a picture is refused: "not a JPEG, PNG, BMP or GIF, and ffprobe is not on PATH".
 
 The easy way: the Nibbler App
   The Nibbler App (https://github.com/HelgeMagnusKeck/Nibbler-App, 0.3.8 or newer) installs this server and the
@@ -23,7 +26,7 @@ By hand
   3. In a terminal in the unpacked folder:
 
      bin\nibbler.exe --models D:\Models\Mistral-5-Nano --port 8086 --slots 8 --ctx 262144 --trunk8 --head8
-         --head-screen --prompt-a8 2 --prompt-moe4 --prompt-t4x2 --kv8 --moe-sparse --mtp 1 --mtp-hot 32768
+         --head-screen --prompt-a8 2 --prompt-moe4 --kv8 --moe-sparse --mtp 1 --mtp-hot 32768
          --copy 32 --snapshots 3 --snap-stride 8192
 
      (one line; these are the Nibbler App's settings). The server answers on http://127.0.0.1:8086 with the
@@ -31,7 +34,27 @@ By hand
      files are in the disk cache, longer the first time. Ctrl+C stops it.
   Pictures: the server reads them with Mistral 5's own image encoder (its 3.1 GiB of weights in host memory,
   0.8 GiB of GPU memory). --no-vision leaves the encoder out, and the engine gives that memory to the context
-  (with the settings above in a 64 GiB GPU share: 135,168 tokens a slot instead of 114,688).
+  (with the settings above in a 64 GiB GPU share: 135,168 tokens a slot instead of 114,688). JPEG, PNG, BMP and
+  GIF need nothing else; other formats need FFmpeg (above). Video is not served.
+  Memory: when the weights and --slots requests of --ctx tokens do not fit the free GPU memory with 0.5 GiB to
+  spare, the server takes the largest context that does and says so in its first lines; with --ctx-strict it stops
+  with an error instead. The pinned host memory the server takes (the token embedding and, with --head-screen,
+  the 8-bit output head) is in Windows' RAM, not in the GPU share, so it does not count here. --ctx takes 2 to
+  2097152 tokens; anything else stops the start.
+  Pictures given as http(s) URLs are downloaded by the server, from public addresses only: a URL that leads to
+  this machine, the local network (10.x, 172.16-31.x, 192.168.x, 100.64-127.x), a link-local or metadata address
+  (169.254.x) or other special addresses is refused, also by way of a name or a redirect. --image-fetch-private
+  allows them (for pictures on your own network, when only trusted clients reach the server); --no-image-fetch
+  turns downloads off. Through the system proxy a name must resolve on this computer, to public addresses only
+  (else it is refused; --image-fetch-private leaves it to the proxy). Plain http then goes to the checked address,
+  but an https request names the host and the proxy resolves it again, so the proxy should refuse private
+  destinations itself. Certificate checking fetches no certificate URLs (AIA), so a site that leaves out its
+  intermediate certificate fails unless Windows has that certificate already.
+  Your router's public (WAN) address cannot be told from any other public address: a client learns it from a
+  first fetch of a server of its own, and many routers answer their admin pages on it, so with untrusted clients
+  turn off the router's admin access on the WAN side or use --no-image-fetch. A proxy that resolves names
+  differently from this machine (split-horizon DNS), or a local agent proxy on 127.0.0.1 (a zero-trust client
+  that opens a company network), must keep requests out of internal networks itself.
   bin\nibbler.exe --help lists every option.
 
 Files

@@ -1,6 +1,7 @@
 // slot_pick_test.cpp - nano_slot_pick_test: the Nano engine's slot choice (src/nano/slot_pick.h) on the CPU, the
 // earlier rule (keep 0: the most reused tokens) against the loss-aware one (keep 4): agents sharing a system prompt,
-// a further question about a document, a live continuation, full slots, ties, busy slots.
+// a further question about a document, a live continuation, full slots, ties, busy slots; lever 69's copies of another
+// slot's snapshot into the fallback.
 // Run: build\<name>\bin\nano_slot_pick_test.exe (no GPU)
 #include <cstdio>
 #include <string>
@@ -67,6 +68,33 @@ int main() {
     expect("two empty slots and an unrelated idle one", e, 4, 2);
     expect("no free slot", {busy(), busy()}, 4, -1);
     expect("no free slot", {busy(), busy()}, 0, -1);
+    // lever 69: a copy of another slot's snapshot (the engine sets copy on every free slot but the source)
+    // agent B behind agent A's 16K system prompt: the empty slot with a copy of A's snapshot, A's slot is not cut
+    std::vector<SlotCand> cp(4, empty_slot());
+    cp[0] = idle(16384, 5000, 5);
+    for (int i = 1; i < 4; ++i) cp[static_cast<size_t>(i)].copy = 16384;
+    expect("a copy into an empty slot instead of cutting A's conversation", cp, 4, 1);
+    expect("the earlier rule ignores copies (A's slot)", cp, 0, 0);
+    // the source is busy (A's turn is running): its slot is no candidate, the copy still goes to the empty slot
+    cp[0] = busy();
+    expect("a copy from a busy slot", cp, 4, 1);
+    // the request is A's own next turn (drops nothing, reuses more than the copy): A's slot
+    cp[0] = idle(20000, 0, 5);
+    expect("a live continuation beats a copy of a lower snapshot", cp, 4, 0);
+    // equal reuse and A drops nothing (A's idle conversation ends where the request resumes): no copy needed
+    cp[0] = idle(16384, 0, 5);
+    expect("a takeover that drops nothing beats an equal copy", cp, 4, 0);
+    // equal value but the takeover drops something: the copy (A's part stays)
+    cp[0] = idle(16384 + 400, 100, 5);
+    expect("an equal value with a loss: the copy", cp, 4, 1);
+    // every slot is taken by idle conversations: the least recently used takes the copy (it is given up anyway)
+    std::vector<SlotCand> g = {idle(16384, 3000, 9), idle(0, 8000, 2), idle(0, 7000, 4)};
+    g[1].copy = g[2].copy = 16384;
+    expect("full: the least recently used slot takes the copy", g, 4, 1);
+    // the fallback's own reuse above the copy: the copy brings nothing (the engine then reads from its own state)
+    std::vector<SlotCand> h = {idle(8192, 3000, 9), empty_slot()};
+    h[1].r = 0, h[1].copy = 4096;
+    expect("a takeover that drops too much against the copy of a lower snapshot", h, 4, 1);
     // same_ending: a conversation of 100 ids whose last prompt was its first 90 (then 10 written)
     std::vector<int32_t> conv(100);
     for (int k = 0; k < 100; ++k) conv[static_cast<size_t>(k)] = 1000 + k;

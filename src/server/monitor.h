@@ -93,7 +93,8 @@ struct FinishedRequest {
     int32_t slot = -1;
     double time = 0, duration_s = 0;
     int32_t prompt_tokens = 0, reused = 0, output_tokens = 0;
-    double prompt_ms = 0, decode_tok_s = 0, ttft_s = -1, draft_len = 0;
+    double prompt_ms = 0, ttft_s = -1, draft_len = 0;
+    double decode_tok_s = -1;   // < 0: no rate, shown as null (fewer than two tokens: no interval to measure over)
     int32_t drafts_offered = 0, drafts_accepted = 0;
     double decode_ms = 0;
 };

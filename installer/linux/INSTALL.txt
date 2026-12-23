@@ -12,8 +12,9 @@ What it needs
   - 50 GB of free disk space, and the internet for the 45 GB model download from Hugging Face
   - bash, curl, sha256sum, python3 and ss, which DGX OS has (a minimal container may need "sudo apt install
     iproute2" for ss). Nothing is installed system-wide; no sudo, no Docker
-  - For video: FFmpeg (ffmpeg and ffprobe) on the PATH, for example "sudo apt install ffmpeg". Optional, and not
-    included: Nibbler runs it as a separate program when it finds it.
+  - For video, and pictures other than JPEG, PNG, BMP and GIF (WebP, for example): FFmpeg (ffmpeg and ffprobe) on
+    the PATH, for example "sudo apt install ffmpeg". Optional, and not included: Nibbler runs it as a separate
+    program when it finds it.
 
 Install
   1. Unpack the archive:   tar -xzf Nibbler-<version>-linux-arm64.tar.gz

@@ -60,6 +60,9 @@ struct Linear {
 // form an NVFP4 matrix reads (pass m.is4(): sqrelu's f16 output). Every row has the bits
 // it has alone, so prompt chunks and decode steps agree. Graph-capturable, no allocation.
 cudaError_t linear(const Linear& m, const uint16_t* x16, int ldx, float* y, int ldy, int n, cudaStream_t s, bool h16 = false);
+// K8 products of more rows than this run on kern/prod's int8 tiles instead of 32-row passes over the weights (the same
+// bits): 32, or NIBBLER_NANO_K8_LOOP (lever 15)
+int k8_loop_rows();
 
 struct GdpW {
     Linear in;                  // [kGdpIn][kDim]: wq | wk | wv | wo_gate | w_decay | w_beta
@@ -98,6 +101,10 @@ struct MoeW {
     float* scale2 = nullptr;           // device [512][2] (w1, w2)
     std::vector<float> scale2_host;    // the same, host
     int w1_chains = 1, w2_chains = 1;
+    // expert_s2 (dims.h kExpertS2): scales holds expert e's 2-bit form at e kExpertS2 instead, esc the escape table
+    // (shared by all layers). w1() / w2() are not NVFP4 matrices then.
+    bool s2 = false;
+    const uint8_t* esc = nullptr;
     kern::ProdMatrix w1(int e) const;
     kern::ProdMatrix w2(int e) const;
 };
@@ -172,6 +179,7 @@ struct QJob {
 // Read passes: chunks [chunk0, chunk1), then quantize jobs [job0, job1). Pass 0 reads everything not staged.
 struct Pass {
     uint32_t chunk0 = 0, chunk1 = 0, job0 = 0, job1 = 0;
+    uint32_t x0 = 0, x1 = 0;   // expert_s2: the expert slots whose E8M0 scales this pass stages (2 kExpertMatMx each)
 };
 
 struct PlanOptions {
@@ -196,6 +204,9 @@ struct PlanOptions {
     // moe_sparse (moe_sparse.h): every routed expert's w2 re-laid unit-major after the load (the w2 products read only
     // the hidden units in use; the forward pass must run with ForwardOptions::moe_sparse)
     bool moe_sparse = false;
+    // expert_s2 (needs moe_sparse; lever 61, dims.h kExpertS2): the experts' scales as 2-bit steps over a base per row
+    // (59,392 bytes per expert instead of 393,216), every weight its value without the option
+    bool expert_s2 = false;
 };
 
 // Everything decided before a byte of weights is read.
@@ -211,6 +222,7 @@ struct Plan {
     uint32_t max_pieces = 0;
     uint32_t r_dense = 0, r_codes = 0, r_scales = 0, r_scale2 = 0, r_embed = 0;
     static constexpr uint32_t kNone = 0xFFFFFFFFu;
+    uint32_t r_esc = kNone;   // expert_s2: the escape table (its E8M0 scales as shipped go through the staging buffer)
     // quantized linears: BF16 staging (outside the arena, freed after the load), K8 weights, NVFP4 weights, the NVFP4
     // scale table (per matrix: amax bits, scale2), the f16 row scratch of the NVFP4 products
     uint32_t r_stage = kNone, r_k8 = kNone, r_q4 = kNone, r_q4s = kNone, r_h16 = kNone;
@@ -228,11 +240,15 @@ struct Plan {
     int moe_first = 0, moe_layers = 0;    // their MoE layers: Block::moe in [moe_first, moe_first + moe_layers)
     bool mtp = false;                     // the MTP head is loaded; its experts are expert layer moe_layers
     bool moe_sparse = false;              // PlanOptions::moe_sparse: the experts' w2 unit-major
+    bool expert_s2 = false;               // PlanOptions::expert_s2
     int expert_layers() const noexcept { return moe_layers + (mtp ? 1 : 0); }
     uint32_t slots = 24, in_flight = 16, block_bytes = 4u << 20;
     uint64_t device_bytes() const;   // in the arena (the staging region is not)
     uint64_t stage_bytes() const;    // the staging buffer (the largest pass's), allocated during the load only
     uint64_t mapped_bytes() const;
+    // all the pinned host memory load() takes, kept until the arena ends: the mapped regions, the read ring
+    // (slots x block_bytes), its piece tables and the expert counters
+    uint64_t pinned_bytes() const;
     uint64_t read_bytes() const;
 };
 
@@ -256,6 +272,7 @@ struct LoadStats {
     uint64_t inexact_blocks = 0;         // blocks whose E8M0 scale lay below E4M3's range under scale2 (re-rounded)
     uint64_t changed_codes = 0;          // codes those re-roundings changed
     double units_s = 0;                  // moe_sparse: the w2 re-layout
+    uint64_t s2_escapes = 0;             // expert_s2: escape entries (threads of 8 w2 outputs with a span over 3)
 };
 
 class Weights {
@@ -269,6 +286,7 @@ public:
     bool has_mtp() const noexcept { return plan_.mtp; }
     bool has_screen() const noexcept { return screen.bound != nullptr; }
     bool w2_units() const noexcept { return plan_.moe_sparse; }   // the experts' w2 unit-major (moe_sparse.h)
+    bool expert_s2() const noexcept { return plan_.expert_s2; }   // the experts' scales in the 2-bit form (dims.h)
     std::vector<GdpW> gdp;
     std::vector<DsaW> dsa;
     std::vector<MoeW> moe;

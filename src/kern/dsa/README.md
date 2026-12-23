@@ -12,11 +12,15 @@ x, indexer `wq_b` on LayerNorm(x)) and `wo` belong to the engine.
   `Layer::in` (`Fmt::f32`: rounded once to bf16 when read, the reference's rounding point; or `Fmt::bf16`, same bits);
   `k_norm_w/b` (bf16 bits); caches `kv` (`KvFmt::bf16` 1,024 B per slot [K | V], or `KvFmt::fp8` 528 B [K e4m3 | V
   e4m3 | 4 f32 scales per 128 values], spec 4.6), `ikc` [slot][128] e4m3 + `iks` [slot] f32 (spec 4.2); output `out16`
-  (bf16) or `out` (f32) [rows][4096] = the input of wo; `sc` = scratch; optional `marks`.
+  (bf16) or `out` (f32) [rows][4096] = the input of wo; optional `q8` + `xs8` (prompt only: also the W8A8 group codes
+  and scales of bf16(o) that kern/prod's `prod8g_quantize` would write, so src/nano's DSA wo needs no pass; with
+  `out16` null only those); `sc` = scratch; optional `marks`.
 - `Row {base, pos}` per row (device or mapped memory, read on the device, so one graph serves every round): slot =
   base + position; `pos < 0` skips the row. A row attends to 0..pos of its sequence, itself included.
 - `append(L, rows, n)`: K, V, indexer key of every live row into the caches, plus the FP8 indexer query and head weights
-  of rows with pos >= 2048 into the scratch. `decode` and `prompt` call it first; alone it fills caches.
+  of rows with pos >= 2048 into the scratch. `decode` and `prompt` call it first; alone it fills caches. With `L.iq`
+  null it writes no query, so it takes any number of rows and leaves the scratch alone: the Nano engine's rows whose
+  attention output nobody reads (src/nano README "Dead ends of prompt reads").
 - `decode(L, rows, rows_cap <= 64, ctx_cap)`: any mix of sequences, each row on its own (speculative windows too).
 - `prompt(L, rows, rows_cap, ctx_cap <= kMaxCtx = 2^24)`: rows of one sequence (one base), any positions. The same bits
   as `decode`, row for row. Stores no scores (round 3).
@@ -28,6 +32,13 @@ x, indexer `wq_b` on LayerNorm(x)) and `wo` belong to the engine.
   keys 187 / 254 / 255 / 463 MB (round 2: the f32 scores alone 34 MB / 268 MB / 1.07 GB / 8.6 GB); 8,192 rows at
   128K 914 MB (4.4 GB). Smaller than round 2 from about 32K on, larger below (the per-row lists): the engine can now
   size its prompt chunk by this function instead of the T x ctx x 4 B score budget.
+- `prompt_scratch_bytes(rows_cap, ctx_cap)` / `carve_prompt()` (lever 26, 2026-12-23): a scratch for prompt launches
+  only. No decode share, no split part, no stats; the block maxima and the candidate list share one piece per row (pass
+  1 is done with the maxima before pass 2 lists); the threshold kernel zeroes each row's counter and histogram itself
+  (`Scratch::zeroed` false), so the block need not start zeroed and other kernels may use it between launches. About
+  74-76 KB per row up to 384K keys against carve's 107 KB plus the decode share: 2,048 rows at 64K 152 MB, 4,096 rows
+  304 MB. `prompt()` never splits on it (fewer than 24 rows take the per-row form, the same bits). The engine carves it
+  from work memory that is dead while an attention layer runs (src/nano/README.md, lever 26).
 - Round 3, additive: `Scratch::bmax`, `ld_bmax` (block maxima, the memory of `scores`), `Scratch::ystate` (selection
   state per row), `kMaxCtx`; `hist`, `cand`, `ccount` are now per row of the launch (they were per decode row). Call
   signatures unchanged.
@@ -83,9 +94,21 @@ x, indexer `wq_b` on LayerNorm(x)) and `wo` belong to the engine.
    per row merging in registers with the same `merge_state` (split like decode when fewer than 24 rows); one stage
    of K and V (45 KB, two CTAs per SM): chunk c + 1's K is loaded once S of chunk c is computed, its V once O is
    updated. The arithmetic depends only on the list, so decode and prompt give the same bits, and a row with
-   pos < 2048 is exactly dense attention.
+   pos < 2048 is exactly dense attention. FP8 KV (lever 48, 2026-12-23): the codes go through registers, chunk c + 1's
+   K and V in flight while chunk c is computed; the per-row form reloads each half with chunk c + 2's as soon as it is
+   stored (before: both loaded at the top of the chunk, so K had only S = Q K^T to arrive); one slot address and one
+   16-byte load of the slot's 4 scales per key for both halves; the decode by bits (`e4m3x16_fast`: per pair a byte
+   permute with sign fill, a shift, a mask and one bf16x2 multiply by 2^120 s, exact for scales 2^-117 .. 2^7 and
+   codes other than NaN; other pieces take the cvt path, one test for all of a thread's pieces). The split form keeps
+   the cvt decode (measured below) and shares only the slot address.
 
-## Tests (`kern_dsa_tests [check] [speed] [pspeed [T=n] [C=ctx] [Q=noise] [Z=1]] [prof]`, 2026-12-18, 94 checks, PASS, 5 s)
+## Tests (`kern_dsa_tests [check] [speed] [pspeed [T=n] [C=ctx] [Q=noise] [Z=1] [X=cap] [P=rows] [K=8|16] [R=T,C,X,P[,S] ...]] [prof]`, 2026-12-23, 97 checks, PASS, 5 s)
+
+2026-12-23 (levers 26, 48): 97 checks. New: the rows of Z and H on a `carve_prompt` scratch filled with 0xFF before
+each launch, 100 rows in one launch and 10, == the zeroed `carve` scratch's rows bit for bit (sel, out); the FP8
+attend's decode against the cvt path for every e4m3 pair at scales 2^-140 .. 2^20 (0 of 84,410,368 registers differ,
+8,064,500 cases on the fast path). pspeed's engine-like options: X the launches' ctx_cap, P rows per launch (the chunk
+in pieces, stage times summed over them), K one KV format, R= runs of their own in one process (S=1: on carve_prompt).
 
 Inputs from a hash per (seed, position) in realistic ranges, against an FP64 CPU reference written from the spec. Error
 of scores relative to the row's largest, of attention relative to the row's largest |o|:
@@ -110,7 +133,8 @@ indexer queries and weights exact, index_norm 0 of 12,288 off. Every attention e
 (same arithmetic). Bit-identical: the decode of every checked prompt row (sets A, B, C1, C2, E, G, Z, H) == the prompt row (sel and
 out; the decode scores also serve as the reference for the prompt rows, which store none); decode rows (2047, 2048,
 4000, 4999, ties, all-equal, near-equal, fp8) == their prompt rows; a 10-row prompt (split) == the 1,024-row chunk;
-bf16 input == f32 input; out16 == bf16(out); skipped rows untouched; mma e4m3 with swapped operands, 0 of 1,048,576
+bf16 input == f32 input; out16 == bf16(out); `q8` codes and scales == kern/prod's `prod8g_quantize` of out16 (1,024
+rows one CTA each, 10 rows split + merge, with and without out16); skipped rows untouched; mma e4m3 with swapped operands, 0 of 1,048,576
 entries differ. Selection is checked exactly against the top-2048 of the GPU's own scores and against the FP64 scores
 up to swaps within the score error at the cut.
 
@@ -205,6 +229,50 @@ threshold kernel, skipping the bits all candidates share before the cut's radix 
 bits gave the same lists on the test data as 27 (round 4: all 32 bits and no offset, which a tie needs; pass 1 as
 fast as before).
 
+## Measured: prompt launches of many rows (lever 26, 2026-12-23, `kern_dsa_tests pspeed Q=0.1 K=8 R=...`)
+
+One DSA layer, an 8,192-row chunk at the end of the context, fp8 KV, Q 0.1, best of the reps, runs alternated in one
+process (cross-process numbers drift 20-60 % on this laptop). The engine ran a chunk in pieces sized by the round-2
+score budget (256 MiB / (4 x context): 576 rows at the server's 114,688, 512 at 131,072), each launch with its six
+selection rounds, tails and grids:
+
+| ctx | engine before (576-row pieces, whole context as ctx_cap) | 2,048-row launches | 4,096 | one launch of 8,192 |
+| ---: | ---: | ---: | ---: | ---: |
+| 32K | 22.96, 23.87 ms | 21.24, 21.29 (-9 %) | | 20.26, 20.31 (-13 %) |
+| 64K | 38.22 ms | 34.04 (-11 %) | | 29.48 (-23 %) |
+| 64K, carve_prompt (another session) | 50.21, 47.89 | 48.93, 44.87 | 44.63, 43.99 (-10 %) | |
+
+The ctx_cap alone (the launch's largest position + 1 instead of the whole context) changed nothing measurable at 32K
+(23.72, 23.22 against 22.96, 23.87 ms) nor 64K (38.00 against 38.22); for a short prompt it does: 3,000 rows at a
+131,072 context (bf16 KV, one launch) 2.63, 2.61, 2.58 -> 2.50, 2.50, 2.48 ms (-4.5 %: one selection round instead of
+six, pass-1 and filter grids for 3K keys instead of 128K). At 576-row pieces an empty further round cost
+about 16 us per filter + cut pair (rounds 1 instead of 6: -3.3 %); larger launches remove those with the launch count.
+Tried and not kept: a histogram counted only after a row's list overflows (pass 2 -4 %, about 1 % of the DSA time, one
+more pass for every tie row), at least 4 key groups per score CTA (no gain), a 8-wave pass-1 grid (no gain).
+
+## Measured: the FP8 attend (lever 48, 2026-12-23, Nsight Compute 2026.4 on `pspeed T=2048 C=... Q=0.1 K=8`)
+
+`attend_kernel<false, true>` alone, one launch of 2,048 rows, clocks locked by ncu (2.33 GHz), so separate processes
+compare:
+
+| build | 32K | 128K | instructions | stalls per issued instruction (main) |
+| --- | ---: | ---: | ---: | --- |
+| before | 3.20 ms (3.19) | 3.23 (3.46) | 553 M | wait 1.32, short scoreboard 1.15, mio throttle 0.37, long scoreboard 0.16 |
+| decode by bits only (a test per piece) | 3.26 (3.25) | | 463 M | long scoreboard 1.75, wait 1.51, no instruction 0.30 |
+| reload a chunk ahead, cvt decode | 3.04 | 3.04 | 544 M | |
+| both, one test per thread (kept) | 2.78 (2.79) | 2.79 (3.16) | 488 M | wait 1.57, short scoreboard 1.02, long scoreboard 0.20 |
+
+The kernel is latency-bound (2 warps per scheduler, 0.33-0.39 issued per cycle): fewer decode instructions alone only
+moved the stall to the K loads, which had only S = Q K^T to arrive; the reload a chunk ahead alone hid them while the
+cvt decode still filled the issue slots. Together -13 % at 32K and -14 % at 128K in this run (a later run: 3.25 ->
+2.80 ms). 255 registers, no spills (before 254).
+
+The split form (`attend_kernel<true, true>`: decode steps with fp8 KV, prompt launches of fewer than 24 rows) stores
+right after its loads. With the decode by bits and its one test over all pieces it was slower (ncu, 128K: 1 row
+16.7-17.2 -> 17.5-18.2 us, 8 rows 51.3 -> 53.7-54.5 us: the test waits for every load before the first decode), so it
+keeps the cvt decode per piece and a load per scale and only shares the slot address: 1 row 16.9 -> 16.3 us, 8 rows
+51.2 -> 50.1 us (medians of 6 launches, old and new alternated).
+
 ## Open
 
 - With overlapping selections the score passes are now two thirds of a 128K chunk (pass 1 + threshold 2.7, pass 2 2.6,
@@ -212,7 +280,8 @@ fast as before).
   its tile (estimated a third of the rounds on the Q 0.1 data, none with independent queries).
 - A row whose top 2048 is a wide tie (at score 0: fewer than 2048 keys score above 0, e.g. all four head weights
   negative) still costs one further pass and a long first list (see above).
-- fp8 KV attention through shared memory (cp.async, decode in place) instead of registers.
+- fp8 KV attention through shared memory (cp.async, decode in place) instead of registers: a raw stage does not fit
+  beside two CTAs per SM (45 KB each of about 100 KB); lever 48 kept registers and hid the loads instead.
 - Decode: attend (2 MB of BF16 KV in 14 us, 32 CTAs, latency bound) and cut (one CTA per row) are the next items.
 - Spec choices made here: the FP8 indexer query scale uses the key's rule (pow2, floor 1e-10); ties go to the lower
   position; the current token is not forced into the selection; amax = 0 gives KV scale 1 (from the reference; the

@@ -22,6 +22,17 @@ __device__ __forceinline__ float sqrelu(float h) {
     return rbf(t * t);
 }
 
+// f16(sqrelu(a)) in the low half, f16(sqrelu(b)) in the high half: the same bits as to_h(sqrelu(.)) twice (every
+// rounding is to nearest even, packed or not), with the four conversions done as two packed ones. Lever 23: the wide A4
+// w1 epilogue's staging, 1 % of its time (nano_w1_a4).
+__device__ __forceinline__ uint32_t sqrelu_h2(float a, float b) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    const float ta = fmaxf(16.f * tanhf(__low2float(v) / 16.f), 0.f), tb = fmaxf(16.f * tanhf(__high2float(v) / 16.f), 0.f);
+    const __nv_bfloat162 r = __floats2bfloat162_rn(ta * ta, tb * tb);
+    const __half2 h = __floats2half2_rn(__low2float(r), __high2float(r));
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
 // The smallest 2^e >= v (v > 0), as kern/prod k8.cu's group quantization computes it (the int8 group scales of the
 // fused quantizers in a8.cu and kernels.cu).
 __device__ __forceinline__ float pow2_at_least(float v) {

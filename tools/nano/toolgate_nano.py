@@ -10,7 +10,13 @@
 #                  call / readable (name in tools, arguments a JSON object with the required keys) / fitting tool
 # Python -I, stdlib only.
 #
-#   toolgate_nano.py run --out F [--exe E] [--sample N] [--port P] [--only ids] [--no-best]
+#   several calls  (--multi N, GitHub issue #8) 6 prompts that ask for three independent calls, under tool_choice auto /
+#                  required / named with parallel_tool_calls absent or false, greedy and N sampled: how many calls a
+#                  reply has. After each reply that holds one call where the model had more to write (named, false)
+#                  the next turn sends it back with its results and reads cached_tokens and the engine's divergence
+#                  counters (/metrics): the second call the engine wrote before it stopped must not be in the cache.
+#
+#   toolgate_nano.py run --out F [--exe E] [--sample N] [--port P] [--only ids] [--no-best] [--multi N] [--multi-only]
 #                       starts the server (start-nano.ps1 -Best's options), measures, stops it: run it through
 #                       tools\gpu.ps1 with a .cmd wrapper (gpu.ps1 does not pass dash arguments)
 #   toolgate_nano.py measure --url U --out F [--sample N] [--only ids]
@@ -350,6 +356,100 @@ def reply(url, p, thinking, greedy, choice, max_tokens):
     o["s"] = round(time.time() - t0, 2)
     return o
 
+# ---- several calls (GitHub issue #8) -------------------------------------------------------------------------------
+# (what, tools, messages, the tool tool_choice names): each asks for three things no call depends on
+
+def multi_prompts():
+    return {
+        "m01": ("read three files", TOOLS_FS, [SY(SYS_SHORT), U("Read src/parser.py, tests/test_parser.py and README.md, then tell me whether the tests match the code.")], "read_file"),
+        "m02": ("weather in three cities", TOOLS_WEB, [U("What's the weather in Berlin, Paris and Rome right now?")], "get_weather"),
+        "m03": ("agent tools: three configs", AGENT_OA, [SY(SYS_AGENT), U("Read /home/dev/project/package.json, /home/dev/project/tsconfig.json and /home/dev/project/.eslintrc.json and tell me how the project is set up.")], "Read"),
+        "m04": ("two folders and the log", TOOLS_FS, [SY(SYS_SHORT), U("List the files in src/ and in tests/, and show me the last five commits.")], "list_directory"),
+        "m05": ("three web searches", TOOLS_WEB, [U("Look up the latest versions of Node.js, Python and Go on the web.")], "web_search"),
+        "m06": ("agent tools: todos, files, tests", AGENT_OA, [SY(SYS_AGENT), U("Find all TODO comments, list the Python files and run the tests. Do all three at once.")], "Grep"),
+    }
+
+# (condition, tool_choice, parallel_tool_calls or None for absent, whether a reply of one call is cut short)
+MULTI_CONDS = [("auto", "auto", None, False), ("auto-parallel-false", "auto", False, True),
+               ("required", "required", None, False), ("required-parallel-false", "required", False, True),
+               ("named", "named", None, True)]
+
+def cache_counters(url):
+    try:
+        with urllib.request.urlopen(url + "/metrics", timeout=10) as r:
+            c = json.loads(r.read()).get("engine", {}).get("cache", {})
+        return c.get("divergences", 0), c.get("divergence_tokens_lost", 0)
+    except Exception:
+        return None
+
+def multi_one(url, pid, p, choice, parallel, greedy, follow):
+    what, tools, msgs, named = p
+    body = {"model": "mistral-5-nano", "messages": msgs, "tools": tools, "max_tokens": 512,
+            "chat_template_kwargs": {"enable_thinking": False}}
+    if greedy: body["temperature"] = 0
+    body["tool_choice"] = {"type": "function", "function": {"name": named}} if choice == "named" else choice
+    if parallel is not None: body["parallel_tool_calls"] = parallel
+    o = {"pid": pid}
+    try:
+        r = post(url, "/v1/chat/completions", body)
+    except Exception as ex:
+        return {"pid": pid, "error": repr(ex)[:200]}
+    c = r["choices"][0]
+    m = c["message"]
+    calls = m.get("tool_calls") or []
+    o["n_calls"] = len(calls)
+    o["names"] = [x["function"]["name"] for x in calls]
+    o["finish"] = c.get("finish_reason")
+    o["text_call"] = TOOL_CALLS_TEXT in (m.get("content") or "")
+    o["prompt"] = r["usage"]["prompt_tokens"]
+    o["completion"] = r["usage"]["completion_tokens"]
+    if follow and len(calls) == 1:
+        # the next turn as an agent sends it: the reply as written, then the call's result
+        a = {"role": "assistant", "content": m.get("content") or "", "tool_calls": calls}
+        if m.get("reasoning_content"): a["reasoning_content"] = m["reasoning_content"]
+        nb = dict(body, messages=msgs + [a, tool_msg(calls[0]["id"], "(no such file)")], max_tokens=1)
+        nb.pop("tool_choice", None)
+        nb.pop("parallel_tool_calls", None)
+        try:
+            r2 = post(url, "/v1/chat/completions", nb)
+            o["next_prompt"] = r2["usage"]["prompt_tokens"]
+            o["next_cached"] = r2["usage"].get("prompt_tokens_details", {}).get("cached_tokens", 0)
+        except Exception as ex:
+            o["next_error"] = repr(ex)[:200]
+    return o
+
+def multi(url, n_sample, threads=4):
+    # 4 threads on the server's 8 slots: each conversation is still cached when its next turn comes
+    P = multi_prompts()
+    res = {}
+    for cname, choice, parallel, follow in MULTI_CONDS:
+        for mode, greedy, n in (("greedy", True, 1), ("sampled", False, n_sample)):
+            if n <= 0: continue
+            jobs = [(pid, i) for pid in P for i in range(n)]
+            before = cache_counters(url)
+            t1 = time.time()
+            with ThreadPoolExecutor(threads) as ex:
+                outs = list(ex.map(lambda j: multi_one(url, j[0], P[j[0]], choice, parallel, greedy, follow), jobs))
+            after = cache_counters(url)
+            d = {"replies": outs, "seconds": round(time.time() - t1, 1)}
+            if before and after: d["divergences"], d["divergence_tokens_lost"] = after[0] - before[0], after[1] - before[1]
+            res[f"{cname}-{mode}"] = d
+            print(f"several calls {cname}-{mode}: {multi_line(d)}", flush=True)
+    return res
+
+def multi_line(d):
+    xs = [o for o in d["replies"] if "error" not in o]
+    hist = {}
+    for o in xs: hist[o["n_calls"]] = hist.get(o["n_calls"], 0) + 1
+    s = f"n {len(d['replies'])}: calls per reply " + ", ".join(f"{k}: {v}" for k, v in sorted(hist.items()))
+    s += f"; several {sum(1 for o in xs if o['n_calls'] > 1)}, errors {len(d['replies']) - len(xs)}, as text {sum(1 for o in xs if o['text_call'])}"
+    fs = [o for o in xs if "next_prompt" in o]
+    if fs:
+        s += f"; next turn after one call: {len(fs)}, cached {sum(o['next_cached'] for o in fs)} of {sum(o['next_prompt'] for o in fs)} prompt tokens"
+        s += f" (full prompt + reply cached on {sum(1 for o in fs if o['next_cached'] >= o['prompt'] + o['completion'] - 1)})"
+    if "divergences" in d: s += f"; engine divergences {d['divergences']}, tokens lost {d['divergence_tokens_lost']}"
+    return s
+
 # ---- the run -------------------------------------------------------------------------------------------------------
 
 def measure(url, out, n_sample, only=None, threads=8, skip_first=False):
@@ -412,7 +512,9 @@ def summary_line(d):
 def report(path):
     r = json.loads(Path(path).read_text(encoding="utf-8"))
     P = all_prompts()
-    f = r["first"]
+    for cname, d in r.get("multi", {}).items():
+        print(f"several calls {cname}: {multi_line(d)}")
+    f = r.get("first", {})
     if f:
         for label, sel in (("named 30", lambda k: not k.startswith("g")), ("grid 96", lambda k: k.startswith("g")), ("all", lambda k: True)):
             pc = [v["p_call"] for k, v in f.items() if sel(k) and v.get("p_call") is not None]
@@ -428,7 +530,7 @@ def report(path):
         if th: print(f"P([THINK] first) with thinking off where the first id had an entry: mean {sum(th)/len(th)*100:.2f} % max {max(th)*100:.2f} %")
         low = sorted(((v["p_name"], k, v.get("top2")) for k, v in f.items() if v.get("p_name") is not None and v["p_name"] < 0.9))
         for q, k, t in low: print(f"    {k} P(name start) {q*100:.1f} %  after [TOOL_CALLS]: {t[:3]}  {P[k][0] if k in P else ''}")
-    for cname, d in r["replies"].items():
+    for cname, d in r.get("replies", {}).items():
         print(f"{cname}: {summary_line(d)}")
         bad = [(pid, o) for pid, v in d.items() for o in v if o["kind"] in ("text-call", "error") or (o["kind"] == "call" and not o.get("readable"))]
         for pid, o in bad[:12]:
@@ -441,7 +543,7 @@ def report(path):
         nocall = sorted({pid for pid, v in d.items() for o in v if o["kind"] in ("none", "cut")})
         if nocall: print(f"    no call on {len(nocall)} prompts: {','.join(nocall[:30])}")
 
-def run(exe, out, n_sample, port, only, best, threads, extra):
+def run(exe, out, n_sample, port, only, best, threads, extra, n_multi=0, multi_only=False):
     args = [exe, "--models", MODELS, "--port", str(port), "--host", "127.0.0.1"] + (BEST if best else ["--slots", "8"]) + extra
     print("starting " + " ".join(args[1:]), flush=True)
     t0 = time.time()
@@ -458,7 +560,8 @@ def run(exe, out, n_sample, port, only, best, threads, extra):
             except Exception:
                 time.sleep(0.5)
         print(f"up after {time.time() - t0:.1f} s", flush=True)
-        res = measure(url, None, n_sample, only, threads)
+        res = {} if multi_only else measure(url, None, n_sample, only, threads)
+        if n_multi > 0 or multi_only: res["multi"] = multi(url, n_multi)
         res["args"] = args[1:]
         Path(out).write_text(json.dumps(res, indent=1), encoding="utf-8")
     finally:
@@ -482,12 +585,17 @@ def main():
     ap.add_argument("--port", type=int, default=8147)
     ap.add_argument("--no-best", action="store_true")
     ap.add_argument("--extra", default="", help="more server arguments, space separated")
+    ap.add_argument("--multi", type=int, default=0, help="the several-calls prompts too, with N sampled replies each")
+    ap.add_argument("--multi-only", action="store_true", help="only the several-calls prompts")
     a = ap.parse_args()
     only = [x for x in a.only.split(",") if x] or None
-    if a.cmd == "run": run(a.exe, a.out, a.sample, a.port, only, not a.no_best, a.threads, a.extra.split())
+    if a.cmd == "run": run(a.exe, a.out, a.sample, a.port, only, not a.no_best, a.threads, a.extra.split(), a.multi, a.multi_only)
     elif a.cmd == "measure":
-        measure(a.url, a.out, a.sample, only, a.threads)
-        if a.out: report(a.out)
+        res = {} if a.multi_only else measure(a.url, None, a.sample, only, a.threads)
+        if a.multi > 0 or a.multi_only: res["multi"] = multi(a.url, a.multi)
+        if a.out:
+            Path(a.out).write_text(json.dumps(res, indent=1), encoding="utf-8")
+            report(a.out)
     elif a.cmd == "report": report(a.rest[0])
 
 if __name__ == "__main__":

@@ -57,4 +57,25 @@ inline constexpr unsigned long long kExpertMatMx = 1ull * kExpertHidden * kLaten
 inline constexpr unsigned long long kExpertCodes = 2 * kExpertMatCodes;
 inline constexpr unsigned long long kExpertScales = 2 * kExpertMatScales;
 
+// Option expert_s2 (lever 61, expert.h experts_to_s2; with moe_sparse only): the experts' scales as 2-bit steps over a
+// base per row instead of E4M3 bytes. Every block's scale is today's E4M3 power of two (2^rel under scale2, rel in
+// [-9, 8]); E = rel + 15 is its f16 exponent field.
+//   w1 (fragment order, kern/prod kNVFP4S2): per 16-row tile 112 bytes: quad q (steps 4q .. 4q + 3) of group g
+//      (rows g, g + 8) is the word at 32 q + 4 g, byte j = step 4q + j: bits 0-1 row g block 2s, 2-3 row g block 2s + 1,
+//      4-5 row g + 8 block 2s, 6-7 row g + 8 block 2s + 1 (blocks of 32), step = rel - base; then at 96 + 2 g the bytes
+//      {E base of row g, E base of row g + 8}.
+//   w2 (unit-major, moe_sparse): chain c (blocks b = c mod 8, chain block i = b / 8), thread li (outputs 8 li .. + 7):
+//      bases at 8 (96 c + li): 8 bytes, E base of output 8 li + k in byte k (over the chain's 16 blocks); steps at
+//      6,144 + 32 (96 c + li): chain block i's 16 bits at bits 16 (i & 1) of word i / 2: output 8 li + 2b in bits
+//      2b, output 8 li + 2b + 1 in bits 8 + 2b (so one byte permute puts an f16x2 pair's steps 16 bits apart).
+//      A thread whose 8 outputs do not all fit 2-bit steps (span > 3) has the bases {0xFF, 0, 0, 0, index} instead and
+//      its E4M3 bytes as before in the escape table: entry index, [16 chain blocks][8 outputs].
+inline constexpr unsigned long long kS2W1Tile = 16 + kLatent / 8;                                  // 112
+inline constexpr unsigned long long kS2W1 = kExpertHidden / 16 * kS2W1Tile;                        // 28,672
+inline constexpr unsigned long long kS2W2Bases = 8ull * (kLatent / 8) * 8;                         // 6,144
+inline constexpr unsigned long long kS2W2 = kS2W2Bases + 8ull * (kLatent / 8) * 32;                // 30,720
+inline constexpr unsigned long long kExpertS2 = kS2W1 + kS2W2;                                     // 59,392 per expert
+inline constexpr unsigned long long kS2EscBytes = 16 * 8;                                          // one escape entry
+inline constexpr unsigned kS2EscMax = 32768;   // escape entries (measured: 6,593 (row, chain) spans over 3 in all)
+
 }  // namespace fp4::nano

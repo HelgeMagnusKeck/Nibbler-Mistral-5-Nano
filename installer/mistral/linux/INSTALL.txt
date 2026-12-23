@@ -11,6 +11,9 @@ What it needs
   - The model, mistralai/NemoChonk-Nano-95B-A7B-Preview from Hugging Face (4 safetensors shards, 63 GB, with
     params.json and tekken.json). It is not part of this package and keeps its own license, the Mistral 5
     Ecosystem Open-Weight License.
+  - Optional, for pictures that are not JPEG, PNG, BMP or GIF (WebP, which browsers and chat apps often send):
+    FFmpeg, with ffmpeg and ffprobe on the PATH ("sudo apt install ffmpeg"). Without it such a picture is refused:
+    "not a JPEG, PNG, BMP or GIF, and ffprobe is not on PATH". Video is not served.
 
 The easy way: the Nibbler App
   The Nibbler App (https://github.com/HelgeMagnusKeck/Nibbler-App, 0.3.8 or newer) installs this server and the
@@ -22,10 +25,28 @@ By hand
   3. In the unpacked folder:
 
      bin/nibbler --models ~/models/Mistral-5-Nano --port 8086 --slots 8 --ctx 262144 --trunk8 --head8 \
-         --head-screen --prompt-a8 2 --prompt-moe4 --prompt-t4x2 --kv8 --moe-sparse --mtp 1 --mtp-hot 32768 \
+         --head-screen --prompt-a8 2 --prompt-moe4 --kv8 --moe-sparse --mtp 1 --mtp-hot 32768 \
          --copy 32 --snapshots 3 --snap-stride 8192
 
      The server answers on http://127.0.0.1:8086 with the OpenAI and Anthropic APIs. Ctrl+C stops it.
+  Memory: the context is fitted to the memory free at start. On the DGX Spark, where the GPU and the programs share
+  one memory, that is MemAvailable (which counts the page cache as free) less the pinned host memory the server
+  takes (the token embedding and, with --head-screen, the 8-bit output head), with 4.5 GiB kept free; under WSL 2
+  it is what CUDA reports free, with 0.5 GiB kept free. When the weights and --slots requests of --ctx tokens do
+  not fit, the server takes the largest context that does and says so in its first lines; with --ctx-strict it
+  stops with an error instead. --ctx takes 2 to 2097152 tokens; anything else stops the start.
+  Pictures given as http(s) URLs are downloaded by the server, from public addresses only: a URL that leads to
+  this machine, the local network (10.x, 172.16-31.x, 192.168.x, 100.64-127.x), a link-local or metadata address
+  (169.254.x) or other special addresses is refused, also by way of a name or a redirect. --image-fetch-private
+  allows them (for pictures on your own network, when only trusted clients reach the server); --no-image-fetch
+  turns downloads off. Behind a proxy (http_proxy, https_proxy, all_proxy, no_proxy) a name must resolve on this
+  machine, to public addresses only (else it is refused; --image-fetch-private leaves it to the proxy), and the
+  proxy is given the checked address (in the request line, or as the CONNECT or SOCKS target).
+  Your router's public (WAN) address cannot be told from any other public address: a client learns it from a
+  first fetch of a server of its own, and many routers answer their admin pages on it, so with untrusted clients
+  turn off the router's admin access on the WAN side or use --no-image-fetch. A proxy that resolves names
+  differently from this machine (split-horizon DNS), or a local agent proxy on 127.0.0.1 (a zero-trust client
+  that opens a company network), must keep requests out of internal networks itself.
   bin/nibbler --help lists every option.
 
 Files

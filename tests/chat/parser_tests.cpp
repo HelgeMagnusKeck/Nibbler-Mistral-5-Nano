@@ -1,6 +1,7 @@
 // parser_tests.cpp - the reply parser's streaming behaviour that the non-streaming reference cannot show
 // (docs/nano/11-chat.md 6.4): when tool_start and tool_end come, held white space, cut calls and their raw text,
-// characters cut by markers or dropped control tokens, the forced opening, reuse after reset.
+// characters cut by markers or dropped control tokens, the forced opening, reuse after reset; and the server's rules
+// beyond the reference: calls that are text (Unknown) and a [TOOL_CALLS] in the thinking (think_calls).
 #include <cstdio>
 #include <string>
 
@@ -16,6 +17,36 @@ Reply run(Parser& parser, const std::vector<TokenId>& ids, bool cap = false) {
     parser.reset(false, {});
     Reply r;
     feed(parser, ids, r, cap);
+    return r;
+}
+
+// With the server's rules: the request's tools, what an unknown name becomes, whether the thinking may open calls.
+// `thinking_ok`: in_thinking() was true at every token from the first [THINK] to the first [/THINK] (both left out).
+Reply run_rules(Parser& parser, const std::vector<TokenId>& ids, std::span<const ToolSpec> tools, Unknown unknown,
+                bool think_calls, bool* thinking_ok = nullptr) {
+    parser.reset(false, tools, unknown, think_calls);
+    Reply r;
+    if (thinking_ok) {   // token by token, to watch in_thinking(); then the rest through feed()
+        *thinking_ok = true;
+        std::vector<Event> ev;
+        size_t i = 0;
+        bool in = false;
+        for (; i < ids.size(); ++i) {
+            if (in && ids[i] == text::tekken::kThinkEnd) break;
+            if (in && !parser.in_thinking()) *thinking_ok = false;
+            parser.push(ids[i], ev);
+            for (const Event& e : ev) {
+                if (e.kind == EventKind::reasoning) r.reasoning += e.text;
+                if (e.kind == EventKind::content) r.content += e.text;
+                if (e.kind == EventKind::tool_start) *thinking_ok = false;   // no call may open in this thinking
+            }
+            in = in || ids[i] == text::tekken::kThink;
+        }
+        const std::vector<TokenId> rest(ids.begin() + static_cast<ptrdiff_t>(i), ids.end());
+        feed(parser, rest, r);
+        return r;
+    }
+    feed(parser, ids, r);
     return r;
 }
 
@@ -151,6 +182,58 @@ void test_parser(const text::Tokenizer& tok) {
         expect(r.calls.size() == 1 && r.calls[0].name == "get_weather" && r.calls[0].args == "{\"city\": \"Rome\"}",
                "parser: a forced call");
     }
+    // Calls that are text (reset's `unknown`): the text the model wrote, white space around it included, the reply
+    // where it was; a later call is a call (index 0), finish_reason counts only calls
+    {
+        ToolSpec read_file, f;
+        read_file.name = "read_file";
+        f.name = "f";
+        const std::vector<ToolSpec> offered = {read_file}, offered_f = {f};
+        const std::string around = "Hi.\n\n[TOOL_CALLS]terminal[ARGS]{\"cmd\": \"ls\"}\n\nDone.";
+        Reply r = run_rules(parser, ids(around + "</s>"), {}, Unknown::text, true);
+        expect(r.content == around && r.calls.empty() && r.finish == "stop" && parser.calls_complete() == 0,
+               "parser: a call without tools is text, the white space around it too ('%s', %zu calls, finish %s)",
+               r.content.c_str(), r.calls.size(), r.finish.c_str());
+        const std::string foreign = "[TOOL_CALLS]I should read it.[/THINK][TOOL_CALLS]read_file[ARGS]{\"path\": \"a\"}";
+        r = run_rules(parser, ids(foreign + "[TOOL_CALLS]read_file[ARGS]{}</s>"), offered, Unknown::name_like, true);
+        expect(r.content == foreign && r.calls.size() == 1 && r.calls[0].name == "read_file" && r.calls[0].args == "{}" &&
+                   r.order_ok && r.finish == "tool_calls",
+               "parser: a name no client could offer is text, the call after it call 0 ('%s', %zu calls)", r.content.c_str(),
+               r.calls.size());
+        r = run_rules(parser, ids("[TOOL_CALLS]terminal[ARGS]{}</s>"), offered, Unknown::name_like, true);
+        expect(r.calls.size() == 1 && r.calls[0].name == "terminal" && r.content.empty(),
+               "parser: under name_like an unknown name a client could offer is a call");
+        r = run_rules(parser, ids("[TOOL_CALLS]read_file[ARGS]{}</s>"), offered, Unknown::text, true);
+        expect(r.calls.size() == 1 && r.content.empty(), "parser: under text an offered name is a call");
+        r = run_rules(parser, ids("[TOOL_CALLS]terminal{\"a\": 1} tail</s>"), {}, Unknown::text, true);
+        expect(r.content == "[TOOL_CALLS]terminal{\"a\": 1} tail" && r.calls.empty(),
+               "parser: a text call written name{...} ('%s')", r.content.c_str());
+        r = run_rules(parser, ids("Ok [TOOL_CALLS]terminal</s>"), {}, Unknown::text, true);
+        expect(r.content == "Ok [TOOL_CALLS]terminal" && r.calls.empty() && r.finish == "stop",
+               "parser: a text call without [ARGS] at the end ('%s')", r.content.c_str());
+        r = run_rules(parser, ids("  \n[TOOL_CALLS]f[ARGS]{}</s>"), offered_f, Unknown::name_like, true);
+        expect(r.content.empty() && r.calls.size() == 1, "parser: white space before a real call is still no content");
+        // in the thinking: a text call is thinking text and the thinking goes on
+        bool thinking_ok = false;
+        r = run_rules(parser, ids("[THINK]plan [TOOL_CALLS]bad name[ARGS]{} more[/THINK]Answer.</s>"), offered, Unknown::name_like,
+                      true);
+        expect(r.reasoning == "plan [TOOL_CALLS]bad name[ARGS]{} more" && r.content == "Answer." && r.calls.empty(),
+               "parser: a text call in the thinking is thinking (reasoning '%s', content '%s')", r.reasoning.c_str(),
+               r.content.c_str());
+        // think_calls false (a forced call): a [TOOL_CALLS] in the thinking is thinking text, in_thinking() all along
+        r = run_rules(parser, ids("[THINK]x[TOOL_CALLS]f[ARGS]{}y[/THINK][TOOL_CALLS]f[ARGS]{\"a\": 1}</s>"), offered_f,
+                      Unknown::name_like, false, &thinking_ok);
+        expect(thinking_ok && r.reasoning == "x[TOOL_CALLS]f[ARGS]{}y" && r.calls.size() == 1 && r.calls[0].args == "{\"a\": 1}",
+               "parser: think_calls false: a call in the thinking is thinking (reasoning '%s', %zu calls, in_thinking %s)",
+               r.reasoning.c_str(), r.calls.size(), thinking_ok ? "throughout" : "lost");
+        r = run_rules(parser, ids("[THINK]x[TOOL_CALLS]f[ARGS]{}y[/THINK]</s>"), offered_f, Unknown::name_like, true);
+        expect(r.reasoning == "x" && r.calls.size() == 1, "parser: think_calls true: the call in the thinking is a call");
+        // no tools and every unknown name text: the thinking never opens a call, whatever think_calls says
+        r = run_rules(parser, ids("[THINK]x[TOOL_CALLS]terminal[ARGS]{}y[/THINK]z</s>"), {}, Unknown::text, true, &thinking_ok);
+        expect(thinking_ok && r.reasoning == "x[TOOL_CALLS]terminal[ARGS]{}y" && r.content == "z" && r.calls.empty(),
+               "parser: no tools: a [TOOL_CALLS] in the thinking is thinking (reasoning '%s', content '%s', in_thinking %s)",
+               r.reasoning.c_str(), r.content.c_str(), thinking_ok ? "throughout" : "lost");
+    }
     // finish(): length, cancelled; reset() makes a used parser new
     {
         parser.reset(false, {});
@@ -168,7 +251,7 @@ void test_parser(const text::Tokenizer& tok) {
                "parser: the same reply twice after reset");
     }
     std::printf("parser: %lld checks of event timing, held white space, cut calls, arguments, characters, the forced "
-                "opening and reset, %lld failed\n",
+                "opening, calls that are text, calls in the thinking and reset, %lld failed\n",
                 g_tally.checks - checks, g_tally.fails - before);
 }
 

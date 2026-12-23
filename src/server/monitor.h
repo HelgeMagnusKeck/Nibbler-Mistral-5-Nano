@@ -104,6 +104,7 @@ public:
     void add(const FinishedRequest& r);
     // The JSON of /metrics; `engine` is JSON text for the "engine" member (or empty).
     std::string json(std::string_view engine) const;
+    int64_t requests() const;   // finished since start
 
 private:
     mutable std::mutex mu_;

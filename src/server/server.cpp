@@ -264,6 +264,7 @@ void ApiServer::Impl::dispatch(net::Request& req, net::Response& res) {
         if (path == "/props") return props(res);
         if (path == "/slots") return slots(res);
         if (path == "/metrics") return metrics_route(res);
+        if (path == "/v1/status" || path == "/status") return status_route(res);
         if (path == "/api/monitor") return monitor_route(req, res);
         if (path == "/api/agents" || path == "/api/agents/detail") return agents_route(req, res, path);
         if (path == "/api/routes") return routes_route(req, res);
@@ -407,6 +408,25 @@ void ApiServer::Impl::models(net::Response& res, std::string_view id) {
     std::string s;
     JsonOut j(s);
     j.obj().kv("object", "list").key("data").arr().raw(row).end_arr().key("models").arr().raw(row).end_arr().end_obj();
+    send_json(res, 200, s);
+}
+
+// Basalt's GET /v1/status, the part tools read to wait until the server is idle: requests running in a slot and
+// waiting for one (concurrency), and every request the engine took so far (activity.requests: finished, running and
+// queued, so it only grows), with the context and the routes. Requests still being prepared (a picture being
+// fetched) are not in it yet.
+void ApiServer::Impl::status_route(net::Response& res) {
+    const StatusSnapshot st = engine.status();
+    int64_t running = 0;
+    for (int32_t r = 0; r < st.total_slots && r < kMaxSlots; ++r) running += st.slots[static_cast<size_t>(r)].request != 0;
+    std::string s;
+    JsonOut j(s);
+    j.obj().kv("engine", std::string("nibbler ") + kVersion).kv("model", cfg.model_id);
+    j.key("concurrency").obj().kv_int("running", running).kv_int("queued", st.queued).kv_int("serving", st.total_slots).end_obj();
+    j.key("activity").obj().kv_int("requests", metrics.requests() + running + st.queued).end_obj();
+    j.key("context").obj().kv_int("native", n_ctx).kv_int("max_positions", n_ctx).end_obj();
+    j.key("dialects").arr().str("/v1/chat/completions").str("/v1/messages").str("/v1/responses").end_arr();
+    j.end_obj();
     send_json(res, 200, s);
 }
 

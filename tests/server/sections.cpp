@@ -189,6 +189,34 @@ void test_routes(const text::Tokenizer& tok, const std::string& repo) {
                m["requests"][0].find("decode_tok_s"),
            "metrics: %s", r.body.substr(0, 400).c_str());
 
+    // /v1/status (Basalt's, for tools that wait until the server is idle): idle, then one request running
+    {
+        J st(rig.get("/v1/status").body);
+        const int64_t before = st["activity"]["requests"].as_int64();
+        const int64_t finished = J(rig.get("/metrics").body)["totals"]["requests"].as_int64();
+        expect(st["concurrency"]["running"].as_int64() == 0 && st["concurrency"]["queued"].as_int64() == 0 &&
+                   st["concurrency"]["serving"].as_int64() == 8 && before == finished && before >= 4 &&
+                   st["context"]["native"].as_int64() == 524288 &&
+                   st["dialects"].size() == 3,
+               "status idle: %s", st.text.c_str());
+        rig.engine->set_speed(200, 6500);
+        std::thread t([&] { rig.post("/v1/completions", R"({"prompt": "slow fake:tokens=100", "max_tokens": 100})"); });
+        int64_t running = 0, during = 0;
+        for (const double t0 = now_ms(); now_ms() - t0 < 3000 && running == 0;) {
+            J busy(rig.get("/v1/status").body);
+            running = busy["concurrency"]["running"].as_int64();
+            during = busy["activity"]["requests"].as_int64();
+        }
+        t.join();
+        rig.engine->set_speed(50000, 6500);
+        J after(rig.get("/status").body);
+        expect(running == 1 && during == before + 1 && after["concurrency"]["running"].as_int64() == 0 &&
+                   after["activity"]["requests"].as_int64() == before + 1,
+               "status: running %lld while a request writes, requests %lld -> %lld -> %lld", static_cast<long long>(running),
+               static_cast<long long>(before), static_cast<long long>(during),
+               static_cast<long long>(after["activity"]["requests"].as_int64()));
+    }
+
     // With a key: every route but /health needs it.
     {
         ServerConfig kc;

@@ -178,6 +178,11 @@ void Metrics::add(const FinishedRequest& r) {
     decode_ms_ += r.decode_ms;
 }
 
+int64_t Metrics::requests() const {
+    std::lock_guard lock(mu_);
+    return requests_;
+}
+
 std::string Metrics::json(std::string_view engine) const {
     std::string s;
     JsonOut j(s);

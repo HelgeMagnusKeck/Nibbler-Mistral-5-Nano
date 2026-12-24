@@ -1,8 +1,9 @@
 // engine_test.cpp - nano_engine_test: the Nano engine (src/nano/engine.h, 3 slots) on a truncated model (blocks 0-1,
 // then the head: meaningless tokens, but the whole engine path runs - prompt chunks, decode graphs, device argmax,
 // host sampling, logprobs, Sink calls, stop ids, cancel, the status snapshot, several requests at once giving each
-// exactly the tokens it gets alone). --mtp N: the engine with MTP rounds of N drafts, and first an engine without, whose
-// greedy, sampled and three-prompt tokens the MTP engine must give exactly. Last, the context auto-fit: 1,048,576
+// exactly the tokens it gets alone, also short prompts packed into one chunk, lever 78). --mtp N: the engine with MTP
+// rounds of N drafts, and first an engine without, whose greedy, sampled and three-prompt tokens the MTP engine must
+// give exactly. Last, the context auto-fit: 1,048,576
 // tokens asked for in 6 GiB of (pretended) free GPU memory give a smaller context in status, and a request runs;
 // with ctx_strict the same start is an error. Then the pinned memory the fit counts on unified memory
 // (Plan::pinned_bytes) against what a load with the head screen pins.
@@ -16,7 +17,8 @@
 // (section 11): a [TOOL_CALLS] in a call's arguments ends the request (one in a name, or after an [ARGS] outside a call,
 // does not; a prompt that ends with [TOOL_CALLS] starts in a name), and the next turn continues the cached
 // conversation; with RequestSpec::think_calls false a call in the thinking is thinking (ThinkControl's `after` follows
-// the [/THINK], and the stop waits for a call after it).
+// the [/THINK], and the stop waits for a call after it), and so is one that goes out as text (RequestSpec::text_call,
+// lever 70), after which a call outside the thinking is the first again.
 // Exit 0/1.
 // --mtp-auto 1 (with --mtp N): the draft depth per round by the drafts' probability (lever 56); the oracle requests of
 // section 8 get the depths 0 .. N in turn (EngineOptions::test_depth), the others the policy's.
@@ -24,6 +26,7 @@
 //      [--mtp-auto 1] [--copy N] [--copy-wide R] [--moe-sparse 1] [--prompt-moe4 1] [--expert-s2 0] (the engine's 2-bit
 //      expert scales are on with --moe-sparse 1; 0 turns them off)
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -103,11 +106,12 @@ const std::vector<int32_t> kPrompt = {1, 36, 3745, 69242, 1322, 7435, 1719, 1449
 
 bool submit(Engine& E, TestSink& sink, Sampling sp, int max_tokens, std::vector<int32_t> stops = {}, int top_lp = -1,
             const std::vector<int32_t>* ids = nullptr, const ThinkControl* think = nullptr, bool one_call = false,
-            bool think_calls = true) {
+            bool think_calls = true, const TextCall& text_call = {}) {
     RequestSpec r;
     if (think) r.think = *think;
     r.one_call = one_call;
     r.think_calls = think_calls;
+    r.text_call = text_call;
     r.ids = ids ? *ids : kPrompt;
     r.sampling = sp;
     r.max_tokens = max_tokens;
@@ -232,6 +236,8 @@ int run(int argc, char** argv) {
             if (d < 4) ++depth_rounds[d];
             return d;
         };
+    std::atomic<int> packed_chunks{0}, packed_reads{0};   // lever 78 (section 5b)
+    o.test_pack = [&packed_chunks, &packed_reads](int reads, int) { ++packed_chunks, packed_reads += reads; };
     auto eng = nano::open_engine(o);
     if (!eng) return std::printf("FAIL open: %s\n", eng.error().message.c_str()), 1;
     Engine& E = **eng;
@@ -336,6 +342,56 @@ int run(int argc, char** argv) {
         check(d3[0].out == alone[0] && d3[2].out == alone[2], "the other two undisturbed by the cancel");
     }
 
+    // 5b. Packed reads (lever 78): three short prompts of 4, 5 and 6 tokens sent at once and read cold (cache_prompt
+    // false) share prompt chunks (16 rows hold all three; one that comes while another's chunk runs joins the next);
+    // each gets the tokens and logprobs it gets read alone, greedy and sampled. EngineOptions::test_pack counts the
+    // packed chunks.
+    {
+        std::vector<int32_t> sq[3];
+        for (int k = 0; k < 3; ++k) {
+            sq[k] = {1};
+            for (int t = 1; t < 4 + k; ++t) sq[k].push_back(2000 + 977 * (k + 1) * t % 50000);
+        }
+        auto cold = [&](TestSink& t, int k) {
+            RequestSpec r;
+            r.ids = sq[k];
+            r.sampling = sps[k];
+            r.max_tokens = 8;
+            r.top_logprobs = 3;
+            r.cache_prompt = false;
+            auto id = E.submit(r, &t);
+            if (!id) return std::printf("FAIL submit: %s\n", id.error().message.c_str()), false;
+            t.id = *id;
+            return true;
+        };
+        auto same_info = [](const TestSink& a, const TestSink& b) {
+            if (a.out != b.out || a.infos.size() != b.infos.size()) return false;
+            for (size_t i = 0; i < a.infos.size(); ++i)
+                if (a.infos[i].logprob != b.infos[i].logprob || a.infos[i].top_ids != b.infos[i].top_ids ||
+                    a.infos[i].top_logprobs != b.infos[i].top_logprobs)
+                    return false;
+            return true;
+        };
+        TestSink alone[3];
+        for (int k = 0; k < 3; ++k)
+            if (!cold(alone[k], k) || !alone[k].wait(60)) return std::printf("FAIL lone short request %d did not finish\n", k), 1;
+        const int packs0 = packed_chunks.load(), reads0 = packed_reads.load();
+        TestSink t3[3];
+        for (int k = 0; k < 3; ++k)
+            if (!cold(t3[k], k)) return 1;
+        bool same = true;
+        for (int k = 0; k < 3; ++k) {
+            if (!t3[k].wait(60)) return std::printf("FAIL short request %d did not finish\n", k), 1;
+            same = same && same_info(alone[k], t3[k]);
+            std::printf("  short request %d (%zu tokens): alone %s | at once %s\n", k, sq[k].size(), ids_text(alone[k].out).c_str(),
+                        ids_text(t3[k].out).c_str());
+        }
+        const int packs = packed_chunks.load() - packs0, reads = packed_reads.load() - reads0;
+        std::printf("  packed chunks %d with %d reads\n", packs, reads);
+        check(packs >= 1 && reads >= 2, std::format("three short prompts at once: read in packed chunks ({} chunks, {} reads)", packs, reads));
+        check(same, "three short prompts at once, packed: each exactly the tokens and logprobs it gets alone");
+    }
+
     // 8. MTP with oracle drafts: the three prompts at once, windows kept to different lengths in one step
     if (mtp > 0) {
         TestSink r3[3];
@@ -438,8 +494,11 @@ int run(int argc, char** argv) {
     // [TOOL_CALLS] is text, a [TOOL_CALLS] before the call's [ARGS] part of its name (src/chat's Parser): neither makes
     // the next [TOOL_CALLS] a second call. With think_calls false, a call in a wrap-up that opens the thinking again
     // ([THINK] ... [/THINK]) is thinking: `after` follows its [/THINK] and the request ends at the second call after
-    // it, not at the first (think_calls true: that call would be one, and no `after` would follow). The next turn, the
-    // prompt and every token but the stop id and then one more, continues the cached conversation.
+    // it, not at the first (think_calls true: that call would be one, and no `after` would follow). Lever 70: a call the
+    // parser writes out as text (RequestSpec::text_call; here the name 1306) puts the reply back where it stood: the
+    // next call is the first (the stop waits for the one after it), and with think_calls true a text call in the
+    // thinking leaves it open (`after` follows its [/THINK]). The next turn, the prompt and every token but the stop id
+    // and then one more, continues the cached conversation.
     {
         constexpr int32_t kCalls = 9, kArgsId = 32, kThinkId = 34, kThinkEndId = 35;
         const std::vector<int32_t> close = {kThinkEndId};
@@ -450,7 +509,9 @@ int run(int argc, char** argv) {
             size_t stop;                  // the index in `after` of the [TOOL_CALLS] the request ends with
             std::vector<int32_t> wrap{};  // the budget's wrap-up (empty: a bare [/THINK])
             bool think_calls = true;
+            TextCall text_call{};         // RequestSpec::text_call (lever 70)
         };
+        const TextCall text_1306 = [](std::span<const int32_t> name) { return name.size() == 1 && name[0] == 1306; };
         std::vector<int32_t> opened = prompt;   // [TOOL_CALLS] name [ARGS]: a forced call's opening
         opened.insert(opened.end(), {kCalls, 1300, kArgsId});
         std::vector<int32_t> called = prompt;   // [TOOL_CALLS]: the server's own, a pass that goes on from it
@@ -463,6 +524,10 @@ int run(int argc, char** argv) {
             {"a prompt that ends with [TOOL_CALLS]", called, {1300, kArgsId, 1301, kCalls, 1302}, 2, 3},
             {"a call in the thinking, think_calls false", prompt, {kCalls, 1306, kArgsId, 1307, kCalls, 1308}, 2, 4,
              {kThinkId, kCalls, 1300, kArgsId, 1301, kThinkEndId}, false},
+            {"a call that went out as text, then two calls", prompt,
+             {kCalls, 1306, kArgsId, 1307, kCalls, 1300, kArgsId, 1301, kCalls, 1302}, 2, 8, {}, true, text_1306},
+            {"a text call in the thinking, think_calls true", prompt, {kCalls, 1300, kArgsId, 1307, kCalls, 1308}, 2, 4,
+             {kThinkId, kCalls, 1306, kArgsId, 1301, kThinkEndId}, true, text_1306},
         };
         for (const Case& c : cases) {
             for (int form = 0; form < 2; ++form) {
@@ -471,7 +536,7 @@ int run(int argc, char** argv) {
                 ThinkControl tc;
                 tc.thinking = true, tc.budget = c.budget, tc.wrap = wrap, tc.close = close, tc.after = c.after;
                 TestSink one, next, free;
-                if (!submit(E, one, spf, 30, {}, -1, &c.ids, &tc, true, c.think_calls) || !one.wait(60))
+                if (!submit(E, one, spf, 30, {}, -1, &c.ids, &tc, true, c.think_calls, c.text_call) || !one.wait(60))
                     return std::printf("FAIL one_call: request\n"), 1;
                 bool markers = false;   // the model's own thinking tokens: a marker there would change the plan
                 for (int k = 0; k < c.budget && k < static_cast<int>(one.out.size()); ++k)
@@ -497,7 +562,7 @@ int run(int argc, char** argv) {
                 check(next.fin.cached_tokens == kept,
                       std::format("one_call {} ({}): the next turn continues the cached conversation (cached {}, want {}: all but the stop id)",
                                   c.what, name, next.fin.cached_tokens, kept));
-                if (!submit(E, free, spf, 30, {}, -1, &c.ids, &tc, false, c.think_calls) || !free.wait(60))
+                if (!submit(E, free, spf, 30, {}, -1, &c.ids, &tc, false, c.think_calls, c.text_call) || !free.wait(60))
                     return std::printf("FAIL one_call: control\n"), 1;
                 const bool prefix = free.out.size() > one.out.size() && std::equal(one.out.begin(), one.out.end(), free.out.begin());
                 check(prefix, std::format("one_call {} ({}): without it the request goes on past that [TOOL_CALLS] ({} tokens)", c.what, name,

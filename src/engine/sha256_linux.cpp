@@ -95,7 +95,9 @@ std::string sha256_hex(const uint8_t digest[32]) {
 std::string sha256_file_hex(const std::filesystem::path& p) {
     const int fd = open(p.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return {};
-    // One pass from the start to the end: the kernel may read far ahead and drop what was read.
+    // One pass from the start to the end: the kernel may read far ahead. That is all FADV_SEQUENTIAL does; it drops
+    // nothing, and the file stays in the page cache. It is wanted there: the engine reads the side file's matrices
+    // after the hash (core.cpp w4_side) from the cache, and drops the file from it when it closes it.
     posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
     constexpr size_t kPiece = 4u << 20;
     const std::unique_ptr<uint8_t[]> buf(new uint8_t[kPiece]);

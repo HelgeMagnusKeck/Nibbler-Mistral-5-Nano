@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "src/gpu/arena.h"
+#include "src/gpu/system_memory.h"
 #include "src/kern/prod/k8.h"
 #include "src/kern/prod/prod.h"
 #include "src/load/loader.h"
@@ -52,6 +53,9 @@ struct Linear {
     kern::K8Matrix k8{};
     uint16_t* h16 = nullptr;    // trunk4: the f16 row scratch, shared by all NVFP4 linears (one stream at a time)
     size_t h16_elems = 0;
+    // ref_mx8 (PlanOptions): a BF16 linear the release serves as MXFP8; its weights were rounded so at load, and
+    // linear() rounds its input rows so (mx8ref.h) into h16 (with ref_mx8 a bf16 scratch) before the BF16 product
+    bool mx8 = false;
     bool is8() const noexcept { return k8.w != nullptr; }
     bool is4() const noexcept { return bf.fmt == kern::WFmt::nvfp4; }
     int rows() const noexcept { return is8() ? k8.M : bf.M; }
@@ -105,6 +109,12 @@ struct MoeW {
     // (shared by all layers). w1() / w2() are not NVFP4 matrices then.
     bool s2 = false;
     const uint8_t* esc = nullptr;
+    // moe_sparse: the dead-unit mask, device [512][kExpertAliveWords] (dims.h): a unit whose 768 w2 codes are all +-0
+    // adds exactly 0 to every output, so decode's w1 writes its h as 0 and sparse w2 never lists it (nullptr: none)
+    const uint32_t* alive = nullptr;
+    // experts_host (PlanOptions::experts_host): device [512], expert e's codes address (GPU share or pinned mapped host
+    // memory); codes is nullptr then. nullptr: every expert at codes + e kExpertCodes.
+    const uint8_t* const* ctab = nullptr;
     kern::ProdMatrix w1(int e) const;
     kern::ProdMatrix w2(int e) const;
 };
@@ -207,6 +217,21 @@ struct PlanOptions {
     // expert_s2 (needs moe_sparse; lever 61, dims.h kExpertS2): the experts' scales as 2-bit steps over a base per row
     // (59,392 bytes per expert instead of 393,216), every weight its value without the option
     bool expert_s2 = false;
+    // experts_host (lever 58; needs expert_s2): this many bytes of routed-expert codes (whole experts, kExpertCodes
+    // each) in pinned mapped host memory instead of the GPU share, the least chosen first by expert_rank.inc (the
+    // trunk's experts; the MTP head's stay). The same codes and kernels, read from elsewhere. 0: none.
+    uint64_t experts_host = 0;
+    // Quality references (lever 59, src/nano README "A second quality reference"; tests/nano/kl.cpp), never served:
+    // ref_mx8: the release as Mistral serves it. Every BF16 linear with a qscale_weight in the checkpoint (DSA wq | wk |
+    // wv and wo, indexer wq_b, dense w1 / w2, shared w1 / w2, the MTP head's) rounded at load to E4M3 per 32 values with
+    // the scale rule all 40.8 M qscales follow (the smallest 2^e >= amax / 448; tools/nano/qscale_rule.py), kept as bf16
+    // values (exact), and its input rows rounded so at run time (Linear::mx8); Forward also rounds the routed experts'
+    // f16 inputs (x and h) so. With kv8 that is the release's numerics up to the order of the sums. BF16 trunk only
+    // (not with trunk8 / trunk4); prompt rows only (Forward refuses decode steps and the prompt-row options).
+    bool ref_mx8 = false;
+    // kplan_alt: every BF16 matrix with another K-plan (prod.h: half the chains, 1 -> 2): the same products summed in
+    // another order, so the reference against itself gives the noise floor of the KL numbers.
+    bool kplan_alt = false;
 };
 
 // Everything decided before a byte of weights is read.
@@ -223,10 +248,18 @@ struct Plan {
     uint32_t r_dense = 0, r_codes = 0, r_scales = 0, r_scale2 = 0, r_embed = 0;
     static constexpr uint32_t kNone = 0xFFFFFFFFu;
     uint32_t r_esc = kNone;   // expert_s2: the escape table (its E8M0 scales as shipped go through the staging buffer)
+    uint32_t r_alive = kNone; // moe_sparse: the experts' dead-unit mask (MoeW::alive), made from the unit-major w2 codes
     // quantized linears: BF16 staging (outside the arena, freed after the load), K8 weights, NVFP4 weights, the NVFP4
     // scale table (per matrix: amax bits, scale2), the f16 row scratch of the NVFP4 products
     uint32_t r_stage = kNone, r_k8 = kNone, r_q4 = kNone, r_q4s = kNone, r_h16 = kNone;
     uint32_t r_k8h = kNone, r_hs = kNone;   // head_screen: the K8 head (mapped host), the screen (device)
+    // experts_host: the cold experts' codes (mapped host), the codes table MoeW::ctab (device [expert slots])
+    uint32_t r_hcodes = kNone, r_ctab = kNone;
+    // experts_host: per expert slot where its codes lie, in r_codes or (kHostCodes set) in r_hcodes, kExpertCodes
+    // apart; empty: slot order in r_codes
+    std::vector<uint32_t> code_at;
+    static constexpr uint32_t kHostCodes = 0x80000000u;
+    int host_experts = 0;
     std::vector<QMat> qmats;
     std::vector<QJob> qjobs;
     int n_q4 = 0;                          // NVFP4 matrices
@@ -241,6 +274,7 @@ struct Plan {
     bool mtp = false;                     // the MTP head is loaded; its experts are expert layer moe_layers
     bool moe_sparse = false;              // PlanOptions::moe_sparse: the experts' w2 unit-major
     bool expert_s2 = false;               // PlanOptions::expert_s2
+    bool ref_mx8 = false, kplan_alt = false;   // PlanOptions::ref_mx8, kplan_alt
     int expert_layers() const noexcept { return moe_layers + (mtp ? 1 : 0); }
     uint32_t slots = 24, in_flight = 16, block_bytes = 4u << 20;
     uint64_t device_bytes() const;   // in the arena (the staging region is not)
@@ -273,6 +307,8 @@ struct LoadStats {
     uint64_t changed_codes = 0;          // codes those re-roundings changed
     double units_s = 0;                  // moe_sparse: the w2 re-layout
     uint64_t s2_escapes = 0;             // expert_s2: escape entries (threads of 8 w2 outputs with a span over 3)
+    std::vector<uint32_t> dead_units;    // moe_sparse: per expert layer (the MTP head's last) units with all-zero w2 codes
+    int host_experts = 0;                // experts_host: experts whose codes are in pinned mapped host memory
 };
 
 class Weights {
@@ -287,6 +323,7 @@ public:
     bool has_screen() const noexcept { return screen.bound != nullptr; }
     bool w2_units() const noexcept { return plan_.moe_sparse; }   // the experts' w2 unit-major (moe_sparse.h)
     bool expert_s2() const noexcept { return plan_.expert_s2; }   // the experts' scales in the 2-bit form (dims.h)
+    bool ref_mx8() const noexcept { return plan_.ref_mx8; }       // the reference stage ref_mx8 (PlanOptions)
     std::vector<GdpW> gdp;
     std::vector<DsaW> dsa;
     std::vector<MoeW> moe;
@@ -309,5 +346,14 @@ private:
 };
 
 Result<std::unique_ptr<Weights>> load(Plan&& plan, gpu::Arena& arena, cudaStream_t stream);
+
+// experts_host: the RAM left free beyond all the pinned memory. Pinned pages cannot be paged out, so pinning close to
+// the free RAM leaves Windows paging everything else instead of failing the start.
+inline constexpr uint64_t kExpertsHostKeep = 4ull << 30;
+// The check load() makes before it pins anything with experts_host (and --plan with the same figures): empty when
+// `pinned` bytes (host_codes of them the cold experts' codes) and kExpertsHostKeep fit in what the system can pin now
+// (the RAM it can hand over, within the GPU's shared segment), else why not. Unified memory: empty (the start's fit
+// counts the pinned memory there).
+std::string experts_host_short(const SystemMemory& m, uint64_t pinned, uint64_t host_codes);
 
 }  // namespace fp4::nano

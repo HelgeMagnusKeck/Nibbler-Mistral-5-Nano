@@ -114,13 +114,13 @@ __global__ void __launch_bounds__(kThreads) convert_kernel(uint8_t* __restrict__
 __global__ void __launch_bounds__(kThreads) s2_kernel(uint8_t* __restrict__ codes, const uint8_t* __restrict__ mxg,
                                                        uint8_t* __restrict__ s2g, float* __restrict__ scale2,
                                                        uint8_t* __restrict__ esc, unsigned* esc_count,
-                                                       unsigned long long* counters) {
+                                                       unsigned long long* counters, uint8_t* const* ctab) {
     extern __shared__ __align__(16) uint8_t mx[];   // [rows][K/32] E8M0 (96 KiB: an SM gives a CTA at most 99)
     __shared__ int smax;
     const int m = blockIdx.x;
     const bool down = m & 1;
     const uint32_t K = down ? kExpertHidden : kLatent, R = down ? kLatent : kExpertHidden, mxc = K / 32;
-    uint8_t* cm = codes + (m >> 1) * kExpertCodes + (down ? kExpertMatCodes : 0);
+    uint8_t* cm = (ctab ? ctab[m >> 1] : codes + (m >> 1) * kExpertCodes) + (down ? kExpertMatCodes : 0);
     const uint8_t* sm = mxg + static_cast<size_t>(m) * kExpertMatMx;
     uint8_t* out = s2g + (m >> 1) * kExpertS2 + (down ? kS2W1 : 0);
     if (threadIdx.x == 0) smax = 0;
@@ -235,11 +235,11 @@ __global__ void __launch_bounds__(kThreads) s2_kernel(uint8_t* __restrict__ code
 }  // namespace
 
 cudaError_t experts_to_s2(uint8_t* codes, const uint8_t* mx, uint8_t* s2, float* scale2, uint8_t* esc, unsigned* esc_count,
-                          int experts, unsigned long long* counters, cudaStream_t stream) {
+                          int experts, unsigned long long* counters, cudaStream_t stream, uint8_t* const* ctab) {
     const int smem = static_cast<int>(kExpertMatMx);
     cudaError_t e = cudaFuncSetAttribute(s2_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     if (e != cudaSuccess) return e;
-    s2_kernel<<<2 * experts, kThreads, smem, stream>>>(codes, mx, s2, scale2, esc, esc_count, counters);
+    s2_kernel<<<2 * experts, kThreads, smem, stream>>>(codes, mx, s2, scale2, esc, esc_count, counters, ctab);
     return cudaGetLastError();
 }
 

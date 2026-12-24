@@ -10,7 +10,7 @@
 //      [--chunk 512] [--mtp N] [--mtp-hot K] [--gen 24] [--trunk8 1] [--trunk4 1|groups] [--moe-host 1] [--moe-fused 0]
 //      [--prompt-a8 1|2] [--a8-fused 0] [--trunk4-skip blocks] [--trunk4-file side file] [--prompt-moe4 1]
 //      [--prompt-t4x2 1] [--speed R] [--speed-forms F,F,..] [--speed-lens L,L,..] [--drift-form F] [--moe-sparse 1] [--expert-s2 1]
-//      [--engines E] [--dead-ab 1] [--kv8 1] [--speed-pause S]
+//      [--engines E] [--dead-ab 1] [--kv8 1] [--speed-pause S] [--experts-host-gib G]
 //      [--speed-decode D] [--speed-split 1]
 //      [--golden folder with an ids.json] [--text file;file] [--margin M] [--kl B] [--dump-logits F] [--ref-logits F]
 //      [--ctx C] [--dump-route F]
@@ -18,6 +18,8 @@
 // that chunk in every MoE layer written to F for nano_s2_test --route (int32: 'NRT1', layers, rows, ids [layers][rows][10]).
 // --ctx C: the engine's context (ForwardOptions::max_context) at least C, as the server's (its default 131,072): the
 // sizes that follow from it (kern/dsa's rows per prompt launch, the caches) as served, not fitted to N.
+// --experts-host-gib G (with --expert-s2 1): G GiB of the least chosen routed experts' codes in pinned mapped host
+// memory (weights.h PlanOptions::experts_host, lever 58): the same bits as without.
 // --engines E: only this check (engines_check below): E engines opened one after the other in this process, the same bits
 // (also the logits of the prompt's last row, which the prompt chunk computes itself). --dead-ab 1: the odd engines
 // without the dead ends of prompt reads (Forward::dead_end false, lever 66), so engine 1 against engine 0 checks them.
@@ -37,6 +39,8 @@
 // --prompt-moe4 1 (forward.h prompt_moe4): prompt chunks' routed experts on two-term NVFP4 activation rows; like
 // --prompt-a8, A against B then reports the drift instead of equal bits. --prompt-t4x2 1 (with --trunk4; forward.h
 // prompt_t4x2): the prompt's NVFP4 block linears on two-term NVFP4 activation rows, the same kind of drift.
+// --moe-sparse 1 (forward.h moe_sparse) as well, without any prompt option: the prompt's routed w2 sums in f16
+// tensor-core tiles, decode's in fixed f32 chains (lever 89), so a few bf16 outputs per layer round differently.
 // --speed R: at the end, 4 R prompt reads of N - K tokens in this process, in the order A B B A, A with the prompt
 // options above off (Forward::t4x2, moe4 false), B with those given on (the GPU's clock drifts between processes by
 // more than the difference). --speed-forms F,F,..: one read per entry instead, F = 1 (t4x2) + 2 (moe4) + 4 (with
@@ -52,7 +56,8 @@
 // prompt launches with the whole context as ctx_cap, as before lever 26: Forward::dsa_cap false) + 4096 (kern/dsa
 // prompt launches in the score budget's pieces on its own scratch, as before lever 26: Forward::dsa_big false) + 8192
 // (the routed branch of a prompt chunk after the mixer and the shared expert instead of beside them, as before lever
-// 57b: Forward::prompt_side false), e.g. 0,1,3,3,1,0 or 3,35,35,3; the mean per form.
+// 57b: Forward::prompt_side false) + 16384 (with prompt_t4x2: lin()'s A4 pass in front of DSA wo instead of the attention
+// writing the A4 rows, lever 47: Forward::qcore4 false), e.g. 0,1,3,3,1,0 or 3,35,35,3; the mean per form.
 // --speed-lens L,L,..: read i is L[i mod count] tokens long instead of N - K (at most N - K), e.g. 4096,8192 with
 // --speed-forms 6,6,6,6: 4K and 8K reads in turns in one process (with NIBBLER_NANO_PROF_ROWS=1 each label's GPU time
 // per chunk size, src/nano README "Fixed costs of short reads"). --speed-pause S: S seconds idle before reads 1, 3,
@@ -61,7 +66,7 @@
 // first read follows its writing tests (what decode steps cost the next read).
 // --speed-split 1: each read of --speed-forms as one run() per chunk (the same chunks, logits only in the last), each
 // chunk timed on its own: the mean time per form of the chunk at positions 0, chunk, 2 chunk, .. (lever 57b).
-// --drift-form F: sections A to D with that form (default: the options as given).
+// --drift-form F: sections A to D with that form (bits 1, 2, 4, 16 and 16384 as above; default: the options as given).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -178,9 +183,10 @@ int engines_check(const std::string& models, const nano::PlanOptions& po, const 
             o.mtp_tokens = fnv(1469598103934665603ull, g->data(), g->size() * 4);
             o.drafted = gs.drafted, o.accepted = gs.accepted;
         }
-        std::printf("engine %d (loaded in %.1f s, mtp hot ids %d%s): prompt logits %016llx; %d decode steps after %d prompt tokens: streams "
+        const std::string hx = (*wr)->stats.host_experts ? std::format(", {} experts in host memory", (*wr)->stats.host_experts) : std::string();
+        std::printf("engine %d (loaded in %.1f s, mtp hot ids %d%s%s): prompt logits %016llx; %d decode steps after %d prompt tokens: streams "
                     "%016llx, logits %016llx, tokens %016llx",
-                    e, (*wr)->stats.total_s, F.mtp_hot(), F.dead_end ? "" : ", no dead ends", static_cast<unsigned long long>(o.prompt_logits), K,
+                    e, (*wr)->stats.total_s, F.mtp_hot(), F.dead_end ? "" : ", no dead ends", hx.c_str(), static_cast<unsigned long long>(o.prompt_logits), K,
                     N - K, static_cast<unsigned long long>(o.streams), static_cast<unsigned long long>(o.logits),
                     static_cast<unsigned long long>(o.tokens));
         if (mtp > 0)
@@ -250,6 +256,7 @@ int run(int argc, char** argv) {
     long long trunk4_skip = 0;   // weights.h parse_blocks
     std::string trunk4_file;
     int prompt_a8 = 0, a8_fused = 1, moe4 = 0, speed = 0, t4x2 = 0, moe_sparse = 0, expert_s2 = 0;
+    double experts_host_gib = 0;   // --experts-host-gib
     std::vector<int> forms;   // --speed-forms
     int drift_form = -1;      // --drift-form
     int engines = 0;          // --engines
@@ -288,6 +295,7 @@ int run(int argc, char** argv) {
         else if (a == "--prompt-t4x2") t4x2 = std::atoi(argv[++i]);
         else if (a == "--moe-sparse") moe_sparse = std::atoi(argv[++i]);
         else if (a == "--expert-s2") expert_s2 = std::atoi(argv[++i]);   // with --moe-sparse 1: 2-bit expert scales (lever 61)
+        else if (a == "--experts-host-gib") experts_host_gib = std::atof(argv[++i]);
         else if (a == "--drift-form") drift_form = std::atoi(argv[++i]);
         else if (a == "--engines") engines = std::atoi(argv[++i]);
         else if (a == "--dead-ab") dead_ab = std::atoi(argv[++i]);
@@ -315,7 +323,8 @@ int run(int argc, char** argv) {
                 if (*q == ',') ++q;
             }
     }
-    const bool a8 = prompt_a8 > 0 || moe4 != 0 || (t4x2 != 0 && trunk4 != 0);   // prompt rows without decode's bits
+    // prompt rows without decode's bits
+    const bool a8 = prompt_a8 > 0 || moe4 != 0 || (t4x2 != 0 && trunk4 != 0) || moe_sparse != 0;
     if (K < 1 || K >= N) return std::printf("FAIL --k %d with --n %d\n", K, N), 1;
     if (trunk4 < 0) return std::printf("FAIL --trunk4: groups are gdp, dsa, dense, shared, latent, mtp (or 1 / all)\n"), 1;
     if (trunk4_skip < 0) return std::printf("FAIL --trunk4-skip: block numbers 0..39 and ranges joined by commas\n"), 1;
@@ -353,6 +362,7 @@ int run(int argc, char** argv) {
     po.trunk4_skip = static_cast<uint64_t>(trunk4_skip), po.trunk4_file = trunk4_file;
     po.moe_sparse = moe_sparse != 0;
     po.expert_s2 = expert_s2 != 0;
+    po.experts_host = static_cast<uint64_t>(std::max(0.0, experts_host_gib) * 1073741824.0);
     auto plan = nano::make_plan(models, po);
     if (!plan) return std::printf("FAIL %s\n", plan.error().message.c_str()), 1;
     nano::ForwardOptions fo;
@@ -387,6 +397,7 @@ int run(int argc, char** argv) {
         F.moe4 = (drift_form & 2) != 0;
         F.w2a4 = (drift_form & 4) != 0;
         F.qfuse = (drift_form & 16) == 0;
+        F.qcore4 = (drift_form & 16384) == 0;
         std::printf("sections A to D: NVFP4 linears on %s rows, %s experts%s (--drift-form %d)\n", F.t4x2 && fo.prompt_t4x2 ? "A4" : "f16",
                     F.moe4 && fo.prompt_moe4 ? "A4" : "A16", F.moe4 && fo.prompt_moe4 && fo.moe_sparse ? F.w2a4 ? ", h A4" : ", h f16" : "",
                     drift_form);
@@ -563,7 +574,7 @@ int run(int argc, char** argv) {
                         lg_ok ? "within" : "BEYOND");
         ok = ok && lg_ok;
     } else {
-        std::printf("int8 prompt path vs decode steps: last sublayer's streams %.2e apart (bound 1e-1; no head here)\n", last_rel);
+        std::printf("prompt forms vs decode steps: last sublayer's streams %.2e apart (bound 1e-1; no head here)\n", last_rel);
         ok = ok && last_rel < 0.1;
     }
 
@@ -681,6 +692,7 @@ int run(int argc, char** argv) {
             F.dsa_cap = (f & 2048) == 0;
             F.dsa_big = (f & 4096) == 0;
             F.prompt_side = (f & 8192) == 0;
+            F.qcore4 = (f & 16384) == 0;
             // --speed-lens: a form's reads all have one length (the form's key carries it: form + 100,000 x length)
             const long long key = lens.empty() ? f : f + 100000ll * len;
             len_of[key] = len;
@@ -707,7 +719,7 @@ int run(int argc, char** argv) {
                 if (auto r = F.run(std::span<const int32_t>(&ids[static_cast<size_t>(len + d)], 1), 1); !r)
                     return std::printf("FAIL decode: %s\n", r.error().message.c_str()), 1;
         }
-        F.t4x2 = F.moe4 = F.w2a4 = F.w1wide = F.qfuse = F.qread8 = F.dead_end = F.w1defer = F.qcore8 = F.dsa_cap = F.dsa_big = F.prompt_side = true;
+        F.t4x2 = F.moe4 = F.w2a4 = F.w1wide = F.qfuse = F.qread8 = F.dead_end = F.w1defer = F.qcore8 = F.dsa_cap = F.dsa_big = F.prompt_side = F.qcore4 = true;
         kern::place::set_prefetch(pf_keep);
         kern::prod8g_tma_select(-1);
         std::map<long long, double> mean;
@@ -718,13 +730,14 @@ int run(int argc, char** argv) {
             mean[key] = sum / static_cast<double>(v.size());
             std::string all;
             for (double x : v) all += std::format(" {:.0f}", len / x * 1000.0);
-            std::printf("E: form %d (%s, %s experts%s%s%s%s%s%s%s%s%s%s%s), %zu reads of %d tokens: mean %.0f ms (%.0f tok/s); tok/s%s\n", f,
+            std::printf("E: form %d (%s, %s experts%s%s%s%s%s%s%s%s%s%s%s%s), %zu reads of %d tokens: mean %.0f ms (%.0f tok/s); tok/s%s\n", f,
                         f & 1 ? "NVFP4 linears on A4 rows" : "NVFP4 linears on f16 rows", f & 2 ? "A4" : "A16",
                         (f & 2) && fo.moe_sparse ? (f & 4) ? (f & 8) ? ", h A4, w1 128 x 32" : ", h A4" : ", h f16" : "",
                         f & 16 ? ", quantization passes" : "", f & 32 ? ", no L2 prefetch" : "", f & 64 ? ", no TMA tiles" : "",
                         f & 128 ? ", int8 passes" : "", f & 256 ? ", no dead ends" : "", f & 512 ? ", w1 requantized at job end" : "",
                         f & 1024 ? ", wo int8 passes" : "", f & 2048 ? ", dsa ctx_cap whole context" : "",
-                        f & 4096 ? ", dsa score-budget pieces" : "", f & 8192 ? ", routed after the mixer" : "", v.size(), len, mean[key],
+                        f & 4096 ? ", dsa score-budget pieces" : "", f & 8192 ? ", routed after the mixer" : "",
+                        f & 16384 ? ", DSA wo A4 pass" : "", v.size(), len, mean[key],
                         len / mean[key] * 1000.0, all.c_str());
             if (auto it = tchunk.find(key); it != tchunk.end()) {
                 std::string per;

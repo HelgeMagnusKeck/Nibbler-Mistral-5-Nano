@@ -35,6 +35,10 @@ By hand
   it is what CUDA reports free, with 0.5 GiB kept free. When the weights and --slots requests of --ctx tokens do
   not fit, the server takes the largest context that does and says so in its first lines; with --ctx-strict it
   stops with an error instead. --ctx takes 2 to 2097152 tokens; anything else stops the start.
+  Kernel page compaction: on DGX Sparks serving with vLLM, the kernel's background compaction stalled the server
+  for 4-5 s about every 37 s; whether it does so to Nibbler is not known yet. The setting is in
+  /proc/sys/vm/compaction_proactiveness (the kernel's default is 20); 0 turns it off until the next boot:
+  sudo sysctl -w vm.compaction_proactiveness=0 (a file in /etc/sysctl.d/ keeps it). Nibbler leaves it as it is.
   Pictures given as http(s) URLs are downloaded by the server, from public addresses only: a URL that leads to
   this machine, the local network (10.x, 172.16-31.x, 192.168.x, 100.64-127.x), a link-local or metadata address
   (169.254.x) or other special addresses is refused, also by way of a name or a redirect. --image-fetch-private

@@ -138,9 +138,9 @@ cudaError_t prod8g_rows(const K8Matrix& m, const int8_t* q, int ldq, const float
 // The same product for matrices of 2 chains on TMA-fed tiles (k8tma.cu, lever 23: one thread feeds the stages by
 // TMA, ldmatrix weight fragments, 64 x 64 warp tiles, the two chains on two warp groups): the bits of the tiles
 // above. prod8g_rows takes it by default from 1,024 rows without a gate (prod8g_default_shape -> 6) unless
-// NIBBLER_K8_TMA=0. Needs q, xs and the codes 16-byte aligned (prod8g_tma_ok); y rows col < n are written.
+// prod8g_tma_select(0). Needs q, xs and the codes 16-byte aligned (prod8g_tma_ok); y rows col < n are written.
 bool prod8g_tma_enabled();
-// Tests and lab: 1 / 0 force the TMA tiles on / off for calls made or captured after it, -1 the environment again.
+// Tests and lab: 1 / 0 the TMA tiles on / off for calls made or captured after it, -1 the default (on) again.
 void prod8g_tma_select(int on);
 bool prod8g_tma_ok(const K8Matrix& m, int ncap, const int8_t* q, int ldq, const float* xs);
 cudaError_t prod8g_tma_rows(const K8Matrix& m, const int8_t* q, int ldq, const float* xs, float* y, int ldy, int ncap,

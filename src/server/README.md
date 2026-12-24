@@ -48,7 +48,8 @@ call goes out as text). A `[TOOL_CALLS]` in a call's arguments would open a seco
 stop id does (delivered last, `FinishReason::stop`, never fed). Where the reply stands in a call is read from the
 markers as src/chat's Parser reads them (engine_api.h `CallPlace`): a `[TOOL_CALLS]` opens a call's name, the `[ARGS]`
 after it the arguments, an `[ARGS]` outside a call is text; a prompt that ends with a forced call's opening starts in
-the arguments, one that ends with `[TOOL_CALLS]` (the server's pass after it) in the name. The stop needs the `[ARGS]`:
+the arguments, one that ends with `[TOOL_CALLS]` (the server's pass after it) in the name; a call that goes out as text
+puts the reply back where it stood (`RequestSpec::text_call`, the seventh addition below). The stop needs the `[ARGS]`:
 a call written `name{...}` without it (the parser's fallback) leaves the engine writing until the server's cancel.
 The server cuts the reply at the first call's end either way; the engine-side stop keeps the second call's tokens,
 which the engine would write until it saw the cancel, out of the conversation cache, so the client's next turn
@@ -58,8 +59,8 @@ continues the cached conversation instead of re-reading the prompt's last chunk.
   broken JSON, `name{...}` without `[ARGS]`), the call ends there as written; after a complete one the reply has
   already ended.
 - After calls that went out as text (`--unknown-calls-as-text`, a name no client could offer), it opens the first call
-  the client gets. It is held until the pass ends, and one more pass goes on from it, with one_call still set; its
-  prompt is a cache hit up to that id.
+  the client gets, and the engine writes on through it (lever 70; until then the engine stopped there and one more pass
+  went on from it). It is held until the next id comes.
 - With no token left after it (the cap), the reply ends before it (`length`); the held id counts as written, so
   `completion_tokens` and `predicted_n` show `max_tokens`.
 
@@ -71,6 +72,16 @@ tools: the call comes after the thinking, so a `[TOOL_CALLS]` inside `[THINK]` .
 Parser reads it (`chat::Parser::reset`). `CallPlace` follows the thinking for it (`thinking`), and the engine's
 ThinkControl leaves the thinking only at `[/THINK]` (its budget and `after` still apply); with it true (auto with
 tools) a `[TOOL_CALLS]` there ends the thinking and opens a call, as the model writes it.
+
+Seventh addition (lever 70, 2026-12-24): `RequestSpec::text_call`, the parser's verdict on a call, asked with the ids
+of its name when its `[ARGS]` comes (`chat::call_is_text` with the request's tools and rules). A call to a name no
+client offered goes out as text and the parser is back where it stood, the answer or the thinking; `CallPlace` alone
+stayed in that call's arguments, so one_call's stop took the next `[TOOL_CALLS]` for a second call (the first call
+the client gets: a pass of the server's after it; a `[TOOL_CALLS]` in a later thinking under `required`, thinking
+text there: a pass each until the cap), and ThinkControl had left a thinking the text call came from (its budget,
+loop limit and `after` off). engine_api.h `CallTrack` / `call_step` keep the name's ids until the `[ARGS]` decides and
+step back on a text call; the Nano engine (one_call and ThinkControl) and the FakeEngine use it. An engine that
+honours one_call must honour it too: the server no longer goes on after the engine's stop.
 
 Fourth addition (vision, design section 4; the Qwen form, this server never fills it): `RequestSpec::media`, one `MediaRows` per image or video frame group:
 `cell` (the prompt index of its first pad), the merged grid `gh` x `gw`, `key` (the span's content key, below),
@@ -87,7 +98,7 @@ FakeEngine checks it again.
 | `GET /health`, `/api/health` | `{"status": "ok", "max_context", "model", "images": false, "image_fetch": false}`, and with the Nano engine `"memory": {"device", "pinned"}` (bytes the server holds by its own count, `gpu::held`: the engine's arena and its pinned mapped memory; a Qwen server's `--plan` beside it on Linux counts them as free); no API key needed. |
 | `GET /props`, `/v1/models`, `/models`, `/v1/models/<id>` | Model id `mistral-5-nano` (`--alias`), n_ctx, slots, `build_info`, `chat_template` "mistral tekken v15 encoder (src/chat)", `eos_ids` `[2]`. `/props`: `default_generation_settings.params` Mistral's recommended sampling (below), `modalities: {"vision": false, "video": false}`; `/v1/models`: `architecture.input_modalities` `["text"]`. Same shape as the Qwen server's. |
 | `GET /slots` | Basalt's field names, one row per slot, from the snapshot. |
-| `GET /v1/status` | The part of Basalt's object that tools read to wait for an idle server (the key rule of `/slots`): `{"engine": "nibbler <version>", "model", "concurrency": {"running", "queued", "serving"}, "activity": {"requests", "in_flight"}, "context": {"native", "max_positions"}, "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"]}`. `running`: requests in a slot; `queued`: every other request being handled (still being prepared before the engine: checks, encoding, a picture fetched or run through the encoder; in the engine's queue; between two passes; or finished by the engine with its end not yet processed by the connection thread); `serving`: the slots; `requests`: every request the engine took, so it only grows (once they have ended, `/metrics` `totals.requests`); `in_flight`: running + queued, as Basalt's. The server counts them itself (api.h `preparing`, `taken`, `ended`: a request is taken when its first pass is submitted, ended before the answer's end goes out, or after an exception), so a client holding its answer never finds it running, which the engine's snapshot, a round behind, could still show; the snapshot only splits the count into running and queued. A request refused before the engine is queued while it is checked, never in `requests`. `/status` is not served: Basalt's is another object (its page's status). |
+| `GET /v1/status` | The part of Basalt's object that tools read to wait for an idle server (the key rule of `/slots`): `{"engine": "nibbler <version>", "model", "checkpoint", "concurrency": {"running", "queued", "serving"}, "activity": {"requests", "in_flight"}, "context": {"native", "max_positions"}, "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"]}`. `model` is the model id (`--alias`), `checkpoint` the name of the checkpoint's folder behind it (the last component only, never the path; null with the fake engine). `running`: requests in a slot; `queued`: every other request being handled (still being prepared before the engine: checks, encoding, a picture fetched or run through the encoder; in the engine's queue; between two passes; or finished by the engine with its end not yet processed by the connection thread); `serving`: the slots; `requests`: every request the engine took, so it only grows (once they have ended, `/metrics` `totals.requests`); `in_flight`: running + queued, as Basalt's. The server counts them itself (api.h `preparing`, `taken`, `ended`: a request is taken when its first pass is submitted, ended before the answer's end goes out, or after an exception), so a client holding its answer never finds it running, which the engine's snapshot, a round behind, could still show; the snapshot only splits the count into running and queued. A request refused before the engine is queued while it is checked, never in `requests`. `/status` is not served: Basalt's is another object (its page's status). |
 | `GET /metrics` | Basalt's JSON: the 12 newest finished requests and the totals (llmtop reads it because `build_info` starts with "basalt"); a request's `decode_tok_s` is the tokens after the first over the time since it (as `/slots` `tok_s`), null for an answer of one token or none; `engine.cache` the conversation cache's counters (below); `engine.vision` the image path's counters (vision.h `stats_json`: pictures seen, encoder calls and ms, the embedding cache). |
 | `GET /api/monitor`, `?id=`; `POST /api/monitor/clear` | Last 100 requests; detail with input (indented as Basalt, so llmtop splits the messages), reasoning, answer, tool calls, usage, as they stream. |
 | `GET /api/agents?window=S` | The monitor's requests as agents (agents.h, for the dashboard page), conversations active in the last S seconds (default 10800): `{"now", "agents": [{key, title, state, kind, requests, tools, ctx_tokens, slot, started_at, last_at, active}]}`, working ones first. 400 for a window that is not a number >= 0. |
@@ -298,6 +309,11 @@ options (`--kv8`, `--prompt-r16`, `--prompt-gdnc`, `--prompt-k4x2`, `--no-prompt
 `--drafter-dir` are accepted and ignored with a note (the Nibbler App passes some of them). `--no-vision`,
 `--no-image-fetch` and `--image-fetch-private` act as described under Images.
 
+`--no-k8-tma` and `--k8-tma` (2026-12-23): accepted and ignored with one line, `nibbler: --no-k8-tma ignored: the 8-bit
+prompt products always run on the TMA-fed tiles (the off switch is gone)`. The installed App 0.3.11 still sends
+`--no-k8-tma` when its switch is off; the switch is gone from `--help`, the engine's options and `NIBBLER_K8_TMA`
+(src/nano README "W8A8 group tiles on TMA").
+
 `--ctx-strict` (2026-12-23, GitHub issue 8): when the `--ctx` asked for does not fit, the Nano engine refuses to
 start (exit code 1, `nibbler: the engine did not start: context N does not fit the free GPU memory (...): the largest
 that fits is M; ...`, or `not even 8192 fits`, then what to do: on Windows the GPU share that would hold it) instead
@@ -314,9 +330,8 @@ start errors are printed as it gives them. `tests/server/installed_layout.py` st
 ported.
 
 Master's later Qwen options (merged 2026-12-19 with server 0.4.5): `--prompt-hc2` and `--tables-gpu` are accepted and
-ignored with the note like the other Qwen options; `--snapshots auto` keeps Nano's default (2 per slot); `--plan`
-prints the Qwen server's JSON shape with `"ok": false` and the reason (there is no memory plan for Nano: the engine
-fits its context to the free GPU memory at start) and exits 1. On Linux the program is `nibbler` (build.sh);
+ignored with the note like the other Qwen options; `--snapshots auto` keeps Nano's default (2 per slot); `--plan`:
+below. On Linux the program is `nibbler` (build.sh);
 SIGINT, SIGTERM and SIGHUP stop it as Ctrl+C does on Windows, and the development checkpoint is
 `/mnt/d/Models/Mistral-5-Nano-95B-A7B-Preview` (WSL's view of the same folder).
 
@@ -335,7 +350,38 @@ default (`NIBBLER_PIN_OVERLAP=0`: first).
 layers and runs further slices until N ms have passed; the Nano engine runs one whole chunk per round, or
 `--prompt-budget` rows of it while others write, which is its own knob for the same trade (writers' steps against the
 reader's first token). Master's memory plan changes (graphs and headroom in plans, 8 snapshots per slot, the unified
-KV cap) are src/engine's `--plan`, which this server does not use (no memory plan for Nano, above).
+KV cap) belong to src/engine's pool plan, which the Nano engine does not have (its `--plan`: below).
+
+**`--plan` (2026-12-23).** With the options of a real start, `--plan` prints one line of JSON and exits 0 when the start
+would go on, 1 when not: the Qwen server's keys, so the Nibbler app's memory picture reads it with the same parser
+(`ServerMemory::parsePlan`). It reads the checkpoint's headers only and opens no CUDA context, so it runs beside a
+running server. The context is the engine's own choice: `nano::plan_start` runs `fit_start` (src/nano/engine.cpp), the
+function the start itself calls, on the machine as the start would find it: `gpu::system_memory()` (the share, every
+process's use of it, the RAM), a nibbler server on `--port` counted as stopped (`gpu::server_on_port`,
+`engine::without_server`, as the Qwen plan), plus what the process holds before the fit, the image encoder (its
+layout computed from params.json as `Pixtral::load` lays it out) and the CUDA context (`kStartDevice`, 160 MiB,
+measured). `need`: `device` = `deviceWeights` (the arena's weights and the load's staging, `deviceStaging`, freed after
+the load) + `deviceEngine` (the forward pass's buffers and the CUDA context: `engineKvPool` the caches, `engineSlots`
+the snapshots, `enginePrompt` a prompt chunk's work memory beyond a decode step's, `engineOther` the rest) +
+`deviceVision` (0 with `--no-vision`); `deviceHeadroom` (not in `device`) the 0.5 GiB the fit keeps free; `freeShare`
+the free memory the fit starts from; `pinned` = `pinnedTables` (the mapped token embedding, the K8 head with the head
+screen) + `pinnedBuffers` (the load's read ring, the encoder's weights, patch staging and embedding cache). `plan`:
+`context` (fitted), `contextAsked`, `slots`, `snapshots`, `kvTokens`, `kvGib`, `promptChunk`, `bytesPerToken`, `why`
+(the start's own line when it shortens the context). `advice`: the share range by the Qwen plan's rule
+(`engine::share_advice`, its minimum for the smallest start that goes on: 8,192 tokens, or the context asked for with
+`--ctx-strict`) and a sentence when the share is off or the context is shortened. A refused start (`--ctx-strict`, or
+unified memory without room for 8,192 tokens) answers `ok: false` with the start's own message. WSL: without a context
+the GPU's use is not known (system_memory.h), so the plan counts the device as free and may promise more than the start
+gets, as the Qwen plan does there.
+Checked (Windows, the App's settings: `--slots 8 --ctx 262144 --trunk8 --head8 --head-screen --prompt-a8 2
+--prompt-moe4 --kv8 --moe-sparse --mtp 1 --mtp-hot 32768 --copy 32 --snapshots 3 --snap-stride 8192`, plan then a real
+start on port 8096): context 200,704 planned and taken (61.78 / 61.80 GiB free); `--no-vision` 221,184 and 221,184
+(62.60 / 62.62 GiB free); `device` without the staging 7 MB (0.01 %) above the server's Dedicated Usage after the load
+(16 MB with `--no-vision`), with it 0.8 % above; `pinned` 0.4 % below `/health`'s (0.05 % above with `--no-vision`).
+`--ctx-strict` answers `ok: false` (exit 1). Beside that server running on the same port the plan gave the same
+context in 0.3 s (the server's 61.6 GiB of the share counted as free); on another port `ok: false`. WSL (build.sh,
+the copy in `~/models`): the full 262,144, the advice empty. The free memory moves by up to 0.2 GiB between starts (the desktop and
+other programs), a step of 4,096 tokens x 8 slots is 0.18 GiB: a plan made minutes before a start can be a step off.
 Master's servers 0.4.9 and 0.4.10 (merged 2026-12-21): `prediction` is one field and one path for both engines
 (above); /v1/completions takes `logprobs` / `top_logprobs` in the chat form; `/metrics` `engine.cache` has
 `snapshots_dropped` and the cache divergence counters of lever 47 (`divergences`, `divergence_tokens_lost`,
@@ -549,7 +595,7 @@ batch of the engine's ids).
   conversation sent back as written resumes at the ideal point and counts nothing; a retry counts nothing; an edited
   earlier assistant turn counts one divergence at its first changed token; another conversation sharing the opening
   counts nothing; `/metrics` shows the counters.
-- toolrules (`tool_rules_tests.cpp`, GitHub issue #8, 247 checks): how many calls a reply gets, with the FakeEngine
+- toolrules (`tool_rules_tests.cpp`, GitHub issue #8, 259 checks): how many calls a reply gets, with the FakeEngine
   writing three (`fake:calls=3`): on chat, `tool_choice` auto / required / named against `parallel_tool_calls`
   true / false / null / absent and one tool or several, at effort low and high (the thinking first), plain and
   streamed, with the server's passes and with the engine's ThinkControl, and that `one_call` reaches the engine; on
@@ -562,7 +608,7 @@ batch of the engine's ids).
   stay text without tools and under `tool_choice` none. Where the one-call stop meets the rest, on all three APIs, plain
   and streamed:
   - A first call that went out as text (`--unknown-calls-as-text`, a 130-character name): its text, then the next
-    call, from a second pass whose prompt ends with the `[TOOL_CALLS]` and still has one_call.
+    call, in one pass that the engine's stop at the call after it ends (lever 70).
   - The cap right at that `[TOOL_CALLS]`: the text alone, `length`, `completion_tokens` = `max_tokens`.
   - First-call arguments that are no JSON (`fake:args=scalar`, `fake:args=broken`), also under a named choice: the
     call as written, no second one (the engine's stop used); on Messages without streaming the model's text and
@@ -580,6 +626,11 @@ batch of the engine's ids).
   the server's `[TOOL_CALLS]`; without tools the thinking budget still ends the thinking and `reasoning_tokens` counts
   it. A call to a name no client offered without tools, between
   "Let me look.\n\n" and "\n\nDone.": the answer as written, white space included, plain and streamed.
+
+  Lever 70 (scripted, names with spaces): a call in the thinking that went out as text leaves the thinking open, so
+  its budget (8) ends it with the wrap-up, with ThinkControl and with the server's passes; under
+  `parallel_tool_calls: false` a text call, a thinking and two calls give the first call in one pass ended by the
+  engine's stop at the second, also under `required` with a `[TOOL_CALLS]` in that thinking (thinking text).
 
 The GPU scripts below were written for the Qwen server and are not ported to Mistral 5 Nano.
 

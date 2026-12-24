@@ -38,6 +38,7 @@ for that reason and do nothing now; they are marked.
 | `finish(reason, events)` | The reply ends without `</s>` (`length`, `cancelled`): flushes held bytes, closes an open call, sends `end`. |
 | `Event` | `reasoning` / `content` (text), `tool_start` (text = the stripped name, sent when `[ARGS]` arrives), `tool_args` (the next piece of the arguments as written; all pieces joined equal `tool_end`'s text), `tool_end` (text = the arguments: the first complete JSON value, `{}` when empty, the stripped text when it is no JSON; sent as soon as the value is complete; `complete` false for a call cut by the cap, then `raw` = `"[TOOL_CALLS]name[ARGS]"` + the text written), `end` (`reason`). |
 | `finish_reason()` | `"length"` when cut by the cap (even with calls); `"tool_calls"` when it ended on `</s>` after a call (a text call is none); else `"stop"`. Also `ended()`, `in_thinking()`, `calls_complete()`, `call_cut()`, `call_open()` (a call's arguments have begun and hold no complete JSON value yet). |
+| `call_is_text(tok, tools, unknown, name)` | Lever 70: whether a call is text under `reset`'s `tools` and `unknown`, given the ids between its `[TOOL_CALLS]` and its `[ARGS]` (a parser of its own reads them); for the engine's call tracking (`RequestSpec::text_call`). |
 
 `media.h` / `media.cpp` (widening Qwen's image pads) are unchanged and unused: tekken has no pad tokens, and the
 encoder refuses image and video parts.

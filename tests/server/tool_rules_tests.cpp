@@ -8,7 +8,9 @@
 // have offered the name. Where the engine's stop meets calls that went out as text, arguments that are no JSON, a
 // stray [ARGS], a call written name{...} without [ARGS], a pass of the server's, the cap or an engine that ignores the
 // stop, no call is lost and no stray [TOOL_CALLS] text appears. A [TOOL_CALLS] in the thinking of a forced reply or of
-// one without tools is thinking text, and a call that went out as text keeps the text around it.
+// one without tools is thinking text, and a call that went out as text keeps the text around it. After such a call
+// the engine stands where the parser stands (lever 70, RequestSpec::text_call): the stop waits for the second call
+// the client would get, in one pass, and a thinking the text call came from keeps its budget.
 #include <functional>
 
 #include "src/chat/chat.h"
@@ -430,8 +432,8 @@ void test_tool_rules(const text::Tokenizer& tok) {
     const std::string long_name(130, 'n');
     {
         // a. The first call goes out as text (--unknown-calls-as-text, or a name over 128 characters by default): the
-        // engine stops at the next [TOOL_CALLS] all the same; that one opens the first call the client gets, and a
-        // second pass goes on from it (its prompt ends with that [TOOL_CALLS], one_call still set).
+        // next [TOOL_CALLS] opens the first call the client gets, and the engine writes on through it in the same pass
+        // (RequestSpec::text_call, lever 70) and stops at the one after it.
         for (int as_text = 0; as_text < 2; ++as_text) {
             ServerConfig cfg;
             cfg.unknown_calls_as_text = as_text != 0;
@@ -444,16 +446,14 @@ void test_tool_rules(const text::Tokenizer& tok) {
                                                     tools(f, {"read_file", "search_files"}) + ", " + one_call(f, salt),
                                         stream != 0);
                     const std::vector<FakeEngine::Seen> ps = passes(rig, salt);
-                    const bool resumed = ps.size() == 2 && ps[0].one_call && ps[1].one_call && !ps[1].ids.empty() &&
-                                         ps[1].ids.back() == text::tekken::kToolCalls && ps[0].stopped_at_call &&
-                                         ps[1].stopped_at_call;
+                    const bool one_pass = ps.size() == 1 && ps[0].one_call && ps[0].stopped_at_call;
                     ++requests;
                     expect(x.status == 200 && x.content == "[TOOL_CALLS]" + name + "[ARGS]{}" && x.names == "search_files" &&
-                               x.finish == called(f) && resumed,
+                               x.finish == called(f) && one_pass,
                            "tool rules: one call after one that went out as text (%s, %s%s): text '%s', calls '%s', end %s, "
-                           "%zu passes, the second from the [TOOL_CALLS] with one_call, both ended by its stop: %s: %s",
+                           "%zu passes, one with one_call, ended by its stop at the second call the client would get: %s: %s",
                            as_text ? "--unknown-calls-as-text" : "a 130-character name", family_name(f), stream ? ", streamed" : "",
-                           x.content.c_str(), x.names.c_str(), x.finish.c_str(), ps.size(), resumed ? "yes" : "no", x.body.c_str());
+                           x.content.c_str(), x.names.c_str(), x.finish.c_str(), ps.size(), one_pass ? "yes" : "no", x.body.c_str());
                 }
             }
             // At the cap right after that [TOOL_CALLS] there is no room for the call: the reply ends before it.
@@ -772,13 +772,90 @@ void test_tool_rules(const text::Tokenizer& tok) {
                    stream ? "streamed" : "plain", x.content.c_str(), x.names.c_str(), x.finish.c_str());
         }
     }
+
+    // 10. Lever 70: after a call that went out as text the engine stands where the parser stands
+    // (RequestSpec::text_call), scripted with names that are no tool names (spaces), text by default.
+    {
+        // The engine's ThinkControl (think_control on) and the server's passes (off): the thinking a text call came
+        // from goes on, so its budget counts on (8 tokens: the wrap-up long before "twenty") and the answer follows.
+        const std::string wrote = "[THINK]Let me see[TOOL_CALLS]not a tool[ARGS]{} one two three four five six seven eight nine ten "
+                                  "eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty[/THINK]The answer.";
+        std::string_view wrap = chat::kWrapUpText;
+        wrap.remove_prefix(wrap.find_first_not_of('\n'));
+        for (int engine_think = 0; engine_think < 2; ++engine_think) {
+            FakeOptions tf = fo;
+            tf.think_control = engine_think != 0;
+            Rig rig(tok, tf);
+            const std::string fields = user(Family::chat, "text call in the thinking") + R"(, "max_tokens": 400, )" + kThree +
+                                       R"(, "reasoning_effort": "high", "reasoning_budget_tokens": 8)";
+            const J req("{" + fields + "}");
+            chat::Encoder enc(tok);
+            chat::Prompt pr;
+            std::string err;
+            expect(enc.encode(req.root(), pr, &err), "tool rules: the scripted prompt encodes: %s", err.c_str());
+            std::vector<int32_t> reply;
+            tok.encode_with_special(wrote, reply);
+            reply.push_back(text::tekken::kEos);
+            rig.engine->script(pr.ids, reply);
+            for (int stream = 0; stream < 2; ++stream) {
+                const Reply x = ask(rig, Family::chat, fields, stream != 0);
+                ++requests;
+                // the server's own pass after the wrap-up has no script: the fake's default answer there (a call)
+                const bool answer = !engine_think || (x.content == "The answer." && x.names.empty() && x.finish == "stop");
+                expect(x.status == 200 && x.reasoning.starts_with("Let me see[TOOL_CALLS]not a tool[ARGS]{} one") && x.reasoning.ends_with(wrap) &&
+                           x.reasoning.find("twenty") == std::string::npos && answer,
+                       "tool rules: the budget after a call in the thinking that went out as text (%s%s): reasoning '%s', text "
+                       "'%.40s', calls '%s', end %s",
+                       engine_think ? "ThinkControl" : "the server's passes", stream ? ", streamed" : "", x.reasoning.c_str(),
+                       x.content.c_str(), x.names.c_str(), x.finish.c_str());
+            }
+        }
+
+        // parallel_tool_calls false: the text call, a thinking, then two calls. The engine's stop takes the second
+        // call's [TOOL_CALLS], not the first's: one pass, which the stop ends. Under tool_choice required (the row's
+        // case) a [TOOL_CALLS] in that thinking is thinking text (RequestSpec::think_calls false), and no stop either.
+        Rig rig(tok, fo);
+        for (int required = 0; required < 2; ++required) {
+            const std::string salt = "text-call-" + std::to_string(++salt_n);
+            const std::string fields = user(Family::chat, required ? "text call, then the required call" : "text call, then calls") +
+                                       R"(, "max_tokens": 400, )" + kThree +
+                                       R"(, "reasoning_effort": "high", "parallel_tool_calls": false, "cache_salt": ")" + salt + "\"" +
+                                       (required ? R"(, "tool_choice": "required")" : "");
+            const std::string thought = required ? "Now the call itself.[TOOL_CALLS]get_stock" : "Now the call itself.";
+            const J req("{" + fields + "}");
+            chat::Encoder enc(tok);
+            chat::Prompt pr;
+            std::string err;
+            expect(enc.encode(req.root(), pr, &err), "tool rules: the scripted prompt encodes: %s", err.c_str());
+            std::vector<int32_t> reply;
+            tok.encode_with_special("[TOOL_CALLS]I will check the stock first[ARGS]{}[THINK]" + thought +
+                                        "[/THINK][TOOL_CALLS]get_stock[ARGS]{\"product\": \"x\"}[TOOL_CALLS]get_price[ARGS]{\"product\": \"x\"}",
+                                    reply);
+            reply.push_back(text::tekken::kEos);
+            rig.engine->script(pr.ids, reply);
+            for (int stream = 0; stream < 2; ++stream) {
+                const size_t before = passes(rig, salt).size();
+                const Reply x = ask(rig, Family::chat, fields, stream != 0);
+                const std::vector<FakeEngine::Seen> ps = passes(rig, salt);
+                const bool one = ps.size() == before + 1 && ps.back().one_call && ps.back().stopped_at_call;
+                ++requests;
+                expect(x.status == 200 && x.names == "get_stock" && x.args == R"({"product": "x"})" && x.finish == "tool_calls" &&
+                           x.content == "[TOOL_CALLS]I will check the stock first[ARGS]{}" && x.reasoning == thought && one,
+                       "tool rules: one call after a text call and a thinking (%s%s): calls '%s', arguments '%s', end %s, text "
+                       "'%s', reasoning '%s', %zu passes, ended by the stop at the second call: %s: %s",
+                       required ? "required" : "auto", stream ? ", streamed" : "", x.names.c_str(), x.args.c_str(), x.finish.c_str(),
+                       x.content.c_str(), x.reasoning.c_str(), ps.size() - before, one ? "yes" : "no", x.body.c_str());
+            }
+        }
+    }
     clock.report("tool rules", std::to_string(requests) +
                                    " requests: auto and required let 3 calls through (required with one tool too), "
                                    "parallel_tool_calls false and disable_parallel_tool_use keep 1 and the next turn continues "
                                    "the cache, named keeps 1; an unknown tool a call in every family, text with "
                                    "--unknown-calls-as-text, without tools or under tool_choice none; the one-call stop after "
                                    "text, at the cap, after arguments that are no JSON, after a stray [ARGS], after name{...}, on "
-                                   "the server's passes, ignored by the engine; calls in the thinking; text around a text call");
+                                   "the server's passes, ignored by the engine; calls in the thinking; text around a text call; "
+                                   "after a text call the budget and the stop as the parser reads it (lever 70)");
 }
 
 }  // namespace fp4::server::test

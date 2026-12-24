@@ -9,7 +9,11 @@
 
 namespace fp4::kern {
 
-enum class WFmt : uint8_t { bf16 = 0, nvfp4 = 1 };
+// int4 (src/nano's head screen, lever 92): NVFP4's layout and scales (E4M3 per 16 values, at most 125 here; scale2),
+// each code u the mid-rise level (u - 7.5) s, a 32-bit code word's values 2p, 2p + 1 at its nibbles p, 4 + p. Read by
+// prod() from f16 rows (the loop, not the staged kernel) and by prod_rows / prod_rows_tiles for one-chain matrices;
+// not gated, no A4.
+enum class WFmt : uint8_t { bf16 = 0, nvfp4 = 1, int4 = 2 };
 // Activation rows: f32 (rounded to bf16 / f16 inside the kernel, RN) or already rounded 16-bit values (bf16 for
 // a BF16 matrix, f16 for an NVFP4 matrix). Both give the same bits for the same f32 values.
 enum class XFmt : uint8_t { f32 = 0, x16 = 1 };
@@ -76,7 +80,9 @@ cudaError_t prod_round_rows_bh(XFmt xf, const void* x, int ldx, uint16_t* x16, i
 
 // Tile shape of the many-row path (tests and sweeps): 0 = default.
 struct ProdTileLaunch {
-    int shape = 0;   // 1: 64 x 128 (2 x 4 warps), 2: 128 x 64 (4 x 2 warps), 3: 128 x 128 (2 x 4 warps of 64 x 32)
+    int shape = 0;   // 1: 64 x 128 (2 x 4 warps), 2: 128 x 64 (4 x 2 warps), 3: 128 x 128 (2 x 4 warps of 64 x 32);
+                     // one-chain NVFP4 / int4 only: 4: 256 x 96 (4 x 2 warps of 64 x 48), 5: 256 x 128 (4 x 2
+                     // warps of 64 x 64, 3 stages) (src/nano head screen, lab/screenrows). Every shape: the same bits.
 };
 cudaError_t prod_rows_tiles(const ProdMatrix& m, const uint16_t* x16, int ldx, float* y, int ldy, int ncap,
                             const int* n_live, cudaStream_t stream, bool pdl, ProdTileLaunch launch);

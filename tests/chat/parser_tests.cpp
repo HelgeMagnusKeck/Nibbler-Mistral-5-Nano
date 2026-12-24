@@ -1,7 +1,7 @@
 // parser_tests.cpp - the reply parser's streaming behaviour that the non-streaming reference cannot show
 // (docs/nano/11-chat.md 6.4): when tool_start and tool_end come, held white space, cut calls and their raw text,
 // characters cut by markers or dropped control tokens, the forced opening, reuse after reset; and the server's rules
-// beyond the reference: calls that are text (Unknown) and a [TOOL_CALLS] in the thinking (think_calls).
+// beyond the reference: calls that are text (Unknown, call_is_text) and a [TOOL_CALLS] in the thinking (think_calls).
 #include <cstdio>
 #include <string>
 
@@ -233,6 +233,23 @@ void test_parser(const text::Tokenizer& tok) {
         expect(thinking_ok && r.reasoning == "x[TOOL_CALLS]terminal[ARGS]{}y" && r.content == "z" && r.calls.empty(),
                "parser: no tools: a [TOOL_CALLS] in the thinking is thinking (reasoning '%s', content '%s', in_thinking %s)",
                r.reasoning.c_str(), r.content.c_str(), thinking_ok ? "throughout" : "lost");
+        // call_is_text (lever 70: the engine's call tracking asks it with a name's ids at its [ARGS]): the parser's verdict
+        struct Verdict {
+            const char* name;
+            std::span<const ToolSpec> tools;
+            Unknown unknown;
+            bool text;
+        };
+        const Verdict verdicts[] = {
+            {"read_file", offered, Unknown::name_like, false}, {"I should read it.", offered, Unknown::name_like, true},
+            {"terminal", offered, Unknown::name_like, false},  {"terminal", offered, Unknown::text, true},
+            {"read_file", offered, Unknown::text, false},      {"bad name", offered, Unknown::call, false},
+            {" read_file ", offered, Unknown::text, false},    {"terminal", {}, Unknown::text, true}};
+        for (const Verdict& v : verdicts) {
+            const bool text = call_is_text(tok, v.tools, v.unknown, ids(v.name));
+            expect(text == v.text, "parser: call_is_text('%s', %zu tools, unknown %d): %s, want %s", v.name, v.tools.size(),
+                   static_cast<int>(v.unknown), text ? "text" : "a call", v.text ? "text" : "a call");
+        }
     }
     // finish(): length, cancelled; reset() makes a used parser new
     {

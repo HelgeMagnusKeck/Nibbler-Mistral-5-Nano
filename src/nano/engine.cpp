@@ -1,9 +1,9 @@
 // engine.cpp - the Nano engine of engine.h: N slots, a scheduler on the launch thread. Each round reads one prompt
-// chunk of one slot that is reading (round robin) and runs one decode step for every slot that is writing (one row
-// each, forward.h: every row has the bits it has alone, so a request's tokens do not depend on the others); with
-// mtp, the step is a draft + a verifying window of mtp + 1 rows per slot + accept; with copy, a slot whose text ends
-// with tokens it held before verifies the tokens that followed them there instead (CopyIndex, a window of its own
-// width per slot). The conversation cache keeps each
+// chunk of one slot that is reading (the fewest rows left first, lever 54) and runs one decode step for every slot
+// that is writing (one row each, forward.h: every row has the bits it has alone, so a request's tokens do not depend
+// on the others); with mtp, the step is a draft + a verifying window of mtp + 1 rows per slot + accept; with copy, a
+// slot whose text ends with tokens it held before verifies the tokens that followed them there instead (CopyIndex, a
+// window of its own width per slot). The conversation cache keeps each
 // slot's fed tokens after its request (engine.h) and starts a new request where its prompt leaves them. ThinkControl:
 // the engine ends the thinking itself, its own ids fed as the slot's next rows (as drafts with mtp), so the request
 // never stops for a second pass that would read the whole conversation again. Every
@@ -22,6 +22,7 @@
 #include <deque>
 #include <format>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -31,8 +32,11 @@
 
 #include "src/gpu/gpu.h"
 #include "src/gpu/stream.h"
+#include "src/nano/copy_index.h"
+#include "src/nano/copy_views.h"
 #include "src/nano/ctx_fit.h"
 #include "src/nano/forward.h"
+#include "src/nano/read_ahead.h"
 #include "src/nano/sample.h"
 #include "src/nano/sample_dev.h"
 #include "src/nano/slot_pick.h"
@@ -46,65 +50,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 namespace tk = text::tekken;
 double ms_between(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
-
-// Copy drafts: the text so far (prompt and written tokens) and, per 3-gram, where it ended before. find() takes the
-// latest earlier place whose tokens before it match the end of the text the furthest back (up to kMaxMatch); the
-// tokens that followed it are the proposal (where they reach the end of the text, they go on with the period of the
-// repeat).
-class CopyIndex {
-public:
-    static constexpr int kGram = 3;        // a match is at least the last 3 tokens
-    static constexpr int kMaxMatch = 64;   // matches are compared this far back
-    static constexpr int kTries = 256;     // earlier places looked at, newest first
-
-    void clear() {
-        seq_.clear(), prev_.clear(), last_.clear();
-    }
-    void push(int32_t t) {
-        const int32_t i = static_cast<int32_t>(seq_.size());
-        seq_.push_back(t);
-        int32_t before = -1;
-        if (i >= kGram - 1) {
-            auto [it, fresh] = last_.try_emplace(key(i), i);
-            if (!fresh) before = it->second, it->second = i;
-        }
-        prev_.push_back(before);
-    }
-    struct Match {
-        int length = 0;   // 0: none
-        int end = -1;     // the earlier place's last token
-    };
-    Match find() const {
-        Match m;
-        const int n = static_cast<int>(seq_.size());
-        if (n < kGram) return m;
-        int tries = kTries;
-        for (int j = prev_[static_cast<size_t>(n - 1)]; j >= 0 && tries > 0; j = prev_[static_cast<size_t>(j)], --tries) {
-            int L = kGram;   // the 3-gram key is exact
-            while (L < kMaxMatch && j - L >= 0 && seq_[static_cast<size_t>(j - L)] == seq_[static_cast<size_t>(n - 1 - L)]) ++L;
-            if (L > m.length) m.length = L, m.end = j;
-            if (L >= kMaxMatch) break;
-        }
-        return m;
-    }
-    // The k tokens after m.end into out.
-    void propose(const Match& m, int k, int32_t* out) const {
-        const int n = static_cast<int>(seq_.size()), period = n - 1 - m.end;
-        for (int q = 0; q < k; ++q) {
-            int idx = m.end + 1 + q;
-            while (idx >= n) idx -= period;
-            out[q] = seq_[static_cast<size_t>(idx)];
-        }
-    }
-
-private:
-    uint64_t key(int32_t i) const {   // token ids are below 2^18 (Nano's vocabulary): the key holds all three exactly
-        return (static_cast<uint64_t>(static_cast<uint32_t>(seq_[static_cast<size_t>(i - 2)])) << 40) ^
-               (static_cast<uint64_t>(static_cast<uint32_t>(seq_[static_cast<size_t>(i - 1)])) << 20) ^ static_cast<uint32_t>(seq_[static_cast<size_t>(i)]);
-    }
-    std::vector<int32_t> seq_, prev_;
-    std::unordered_map<uint64_t, int32_t> last_;
-};
 
 // Copy windows are 4, 8, 16 or 32 rows (3, 7, 15, 31 drafts; few step shapes, so few decode graphs), and with
 // copy_wide 64 or 128 (lever 15, README "Wide copy windows"). Rows, not drafts, are powers of two: kern/prod's K8
@@ -132,11 +77,14 @@ int copy_bucket(int match) { return match < 8 ? 0 : match < 16 ? 1 : match < 32 
 // A read keeps a snapshot this many rows before the prompt's end, inside its last piece or where that starts
 // (Forward::run_snap: no extra pass): the same prompt again, or a next turn whose history leaves the written tokens
 // right after the prompt (a client that drops the thinking), reads only these rows. Every prompt row is read in the
-// prompt form (run_snap, also a single row: with the prompt-row options prompt_a8, prompt_moe4 and prompt_t4x2 a
-// decode row has other bits), and no piece of a read leaves a single row (the read loop), so a read's last piece has
-// 2 rows at least unless the whole read is one row (a conversation that goes on by one token). Every resume from a
-// snapshot leaves this many as well, so resumed reads are cut as cold ones are.
+// prompt form (run_snap, also a single row: with the prompt-row options prompt_a8, prompt_moe4, prompt_t4x2 and with
+// moe_sparse a decode row has other bits; lever 89), and no piece of a read leaves a single row (the read loop), so a
+// read's last piece has 2 rows at least unless the whole read is one row (a conversation that goes on by one token).
+// Every resume from a snapshot leaves this many as well, so resumed reads are cut as cold ones are.
 constexpr int kTailRest = 2;
+// Exact repeats (README "Exact repeats"): the GDP inputs a read keeps are those of its last kTailRest rows, the rows
+// after its tail, so the tail plus their replay is the state at the read's end.
+static_assert(kTailRest == Forward::kEndRows);
 // Lever 69: a snapshot where the head the server writes before the conversation ends - <s>, the system prompt, the
 // tool list and the settings, up to the first [INST] (src/chat render) - when that is at least this long (the Qwen
 // engine's snapshot_root_min): a new conversation behind the same system prompt and tools resumes there, in this slot
@@ -144,8 +92,8 @@ constexpr int kTailRest = 2;
 constexpr int kSysMin = 256;
 // What a snapshot entry holds (kind_): a point of the conversation (where a read starts, a long read's last chunk
 // start, stride and fork points; thinned by spread, lever 32), the tail of a read (kTailRest before its end; replaces
-// only other tails), the end of the system head (kSysMin; the slot's guard, never thinned while it is there unless it
-// is the slot's only entry, `snapshots` 1).
+// other tails, else a point other than the guard and the newest entry: lever 90), the end of the system head (kSysMin;
+// the slot's guard, never thinned while it is there unless it is the slot's only entry, `snapshots` 1).
 enum : uint8_t { kPoint = 0, kTail = 1, kSys = 2 };
 constexpr double kRowPriorMs = 1.0;    // round time per extra row where the table has no measurement yet
 // past 32 rows: nano_rows, the App's formats, one slot: 32 / 65 / 96 / 128 rows 53.1 / 80.3 / 98.8 / 110.6 ms (the
@@ -157,6 +105,7 @@ constexpr double kBasePriorMs = 20.0;  // round time of a step never measured (n
 // measured yet are interpolated between measured neighbours, beyond them extended by kRowPriorMs per row.
 class RoundCost {
 public:
+    bool slope_cap = true;   // lever 86: past the measured rows at most their slope per row (NIBBLER_NANO_CAPTURE_SKIP=0 off)
     void add(int rows, double ms) {
         if (rows < 1 || rows >= kN || !(ms > 0)) return;
         double& m = ms_[static_cast<size_t>(rows)];
@@ -173,16 +122,30 @@ public:
             const double a = ms_[static_cast<size_t>(lo)], b = ms_[static_cast<size_t>(hi)];
             return a + (b - a) * (rows - lo) / (hi - lo);
         }
-        if (has_lo) return ms_[static_cast<size_t>(lo)] + extra(lo, rows);
+        if (has_lo) {
+            // lever 86: past the rows measured, no more per row than the measured rows' own slope (lowest to highest,
+            // 3 rows apart at least). A model whose rows cost far less than the priors (the tests' truncated one, a few
+            // hundredths of a ms) reached rows past its measured ones only while the first steps' graph captures padded
+            // the measured times; without them nano_engine_test's wide copy window was not tried in 2 of 3 runs
+            // (measured())
+            int f = 1;
+            while (f < lo && n_[static_cast<size_t>(f)] == 0) ++f;
+            const double s = slope_cap && lo - f >= 3
+                                 ? std::max(0.0, (ms_[static_cast<size_t>(lo)] - ms_[static_cast<size_t>(f)]) / (lo - f))
+                                 : -1.0;
+            return ms_[static_cast<size_t>(lo)] + extra(lo, rows, s);
+        }
         if (has_hi) return std::max(1.0, ms_[static_cast<size_t>(hi)] - kRowPriorMs * (hi - rows));
         return kBasePriorMs + extra(0, rows);
     }
 
 private:
-    // the prior's time from rows a to rows b > a
-    static double extra(int a, int b) {
+    // the prior's time from rows a to rows b > a; slope >= 0: at most that per row
+    static double extra(int a, int b, double slope = -1.0) {
         const int narrow = std::max(0, std::min(b, 32) - a);
-        return kRowPriorMs * narrow + kWideRowPriorMs * (b - a - narrow);
+        const double rn = slope >= 0 ? std::min(kRowPriorMs, slope) : kRowPriorMs;
+        const double rw = slope >= 0 ? std::min(kWideRowPriorMs, slope) : kWideRowPriorMs;
+        return rn * narrow + rw * (b - a - narrow);
     }
     static constexpr int kN = kCandMaxRows + 1;
     std::array<double, kN> ms_{};
@@ -312,14 +275,46 @@ struct Job {
     std::string salt;   // cache_salt: shares cached tokens only with the same salt
     bool cache = true;  // cache_prompt: false reads cold, keeps no snapshots and leaves nothing cached in its slot
     std::vector<int32_t> prediction;   // RequestSpec::prediction: a copy source after the prompt (option copy)
+    // levers 83-85: the prompt's copy views by kind (copy_views.h), made at submit for the slot's view indices
+    // (start_slot); empty: none. What they hold and their time
+    ViewTokens view_tokens;
+    ViewStats view_stats;
+    double view_ms = 0;
     bool one_call = false;             // RequestSpec::one_call: a [TOOL_CALLS] in a call's arguments ends the request
     bool think_calls = true;           // RequestSpec::think_calls: a [TOOL_CALLS] in the thinking opens a call
+    TextCall text_call;                // RequestSpec::text_call: which calls the parser writes out as text (lever 70)
     // ThinkControl (engine_api.h), copied at submit; think false: the server ends the thinking itself
     bool think = false;
     int32_t budget = 0, loop_tokens = 0;
     std::vector<int32_t> wrap, close, after;
     std::atomic<bool> cancel{false};
     Clock::time_point submitted;
+    bool ahead = false;   // lever 53: the engine's own read ahead (no client; nothing written, its slot idle afterwards)
+    int32_t ahead_from = 0;   // and where its first part started (a part stopped by a request goes on from its end)
+    bool ahead_spare = false;   // and it runs in another slot than the reply's (a copy nobody depends on)
+    int ahead_src = -1;         // the reply's slot and its prompt's length
+    int32_t ahead_t = 0;
+};
+
+// Lever 53: a reply queued for a read ahead. The prompt, and the content ids the form is made of (ready: `ids` holds
+// the form itself: a test's, or a stopped read ahead's queued again); src: the slot that holds the reply; own: it runs
+// there (the prompt shows a client that sends replies back without their thinking: read_ahead.h holds_reply).
+struct AheadJob {
+    int src = -1;
+    std::vector<int32_t> prompt, ids;
+    bool ready = false;
+    bool own = false;
+    int tries = 0;     // times a request stopped it
+    int from = -1;     // where its first part started (-1: not started)
+    std::string salt;
+};
+
+// The read ahead's sink: it has no client.
+class NullSink final : public Sink {
+public:
+    void progress(const Progress&) override {}
+    void tokens(std::span<const int32_t>, std::span<const TokenInfo>) override {}
+    void done(Finish) override {}
 };
 
 // A request in a slot, as the launch thread sees it.
@@ -335,15 +330,18 @@ struct Slot {
     bool reading = false;           // a prompt chunk has run (read_start is set)
     double ttft_ms = -1, prompt_ms = -1, read_ms = 0;
     Clock::time_point read_start, decode_start;
+    bool end = false;               // an exact repeat: the first token from the slot's kept end (start_slot, answer_end)
     std::vector<int32_t> history;   // prompt and written tokens (penalties)
     int32_t next = 0;               // writing: the token the next step feeds
     bool device_greedy = false;     // greedy without penalties: the device argmax
     int32_t rounds = 0;             // decode rounds (tokens per round = generated / rounds with mtp)
     int64_t drafted = 0, accepted = 0;   // MTP drafts fed and kept (the API's draft_n / draft_n_accepted)
+    int64_t hot_noted0 = 0;              // the hot ring's ids put in before this request (NIBBLER_NANO_HOT_TRACE)
     // copy drafts (option copy): the text so far, the next copy window's width, counts for the trace
     CopyIndex copy;
     int copy_width = kCopyStart;                // NIBBLER_NANO_COPY_RULE=double: the next window's width
     int run_age = 0;                             // lever 15: tokens of the confirmed copy run so far (0: not confirmed)
+    int run_src = 0;                             // levers 83-85: its last window's source (pick_copy; runs_ by source)
     int copy_match = 0;                          // the proposal's match length (tests' oracle: CopyIndex::kMaxMatch)
     double mtp_q = 0.6;                          // MTP acceptance per draft, a running average
     int64_t copy_rounds = 0, copy_offered = 0, copy_kept = 0;
@@ -353,17 +351,36 @@ struct Slot {
     int32_t pred_begin = 0, pred_end = 0;
     bool copy_pred = false;
     int64_t pred_kept = 0;
+    // levers 83-85: the prompt's views by kind (kept for the slot's next request as `copy` is: a next turn indexes only
+    // its new views), the source that last won a contested lookup (pick_copy), the current copy window's source (0 the
+    // text, k + 1 view k), the rounds from views and their kept drafts (trace)
+    std::array<CopyIndex, kViewKinds> views;
+    int view_form = 0;
+    int copy_src = 0;
+    int64_t view_rounds = 0, view_kept = 0;
+    int64_t corpus_rounds = 0, corpus_kept = 0;   // lever 75: copy rounds from the corpus and their kept drafts (trace)
     int64_t other_rounds = 0, other_tokens = 0;
-    // ThinkControl: where the reply stands as src/chat's parser reads it, the thinking tokens counted (the markers
-    // not), the run of one token, whether the budget was spent; the ids the engine writes next (fq[fq_at ..])
-    enum class Reply : uint8_t { content, reasoning, name, args, ended } reply = Reply::content;
+    // ThinkControl: where the reply stands as src/chat's parser reads it (lever 70: a call that went out as text puts
+    // it back where it stood) and whether it ended, the thinking tokens counted (the markers not), the run of one
+    // token, whether the budget was spent; the ids the engine writes next (fq[fq_at ..])
+    CallTrack reply;
+    bool reply_end = false;
     int32_t thought = 0, run_n = 0, run_id = -1;
     bool spent = false;
     std::vector<int32_t> fq;
     size_t fq_at = 0;
     size_t forced_left() const { return fq.size() - fq_at; }
-    CallPlace place = CallPlace::outside;   // one_call: where the reply stands in a call (engine_api.h call_place)
+    CallTrack place;   // one_call: where the reply stands in a call (engine_api.h call_step, with lever 70's text calls)
     CacheDivergence divergence;   // lever 47: where the prompt left the conversation it continues (note_divergence)
+    // Lever 54 (read order, README "Read order"): rows read in all when the request got its slot (read_total_ then). A
+    // follower (started false: start_slot not run yet) waits for slot `lead`'s request `lead_id` to read up to
+    // `lead_at`, where this prompt leaves that one, then starts from the snapshot there; pick_r: where its pick at
+    // admission started (its rank until then). A leader's read is cut at `sibs` (its followers' points, ascending).
+    int64_t wait_from = 0;
+    bool started = true;
+    int lead = -1, lead_at = 0, pick_r = 0;
+    SlotId lead_id = 0;
+    std::vector<int> sibs;
 };
 
 // What a slot's caches hold between requests: the tokens at positions 0 .. pos - 1 (its snapshots are the Forward's).
@@ -373,6 +390,12 @@ struct Cached {
     uint64_t used = 0;     // round of its last request (least recently used goes first)
     int32_t prompt = 0;    // how many of ids its last request's prompt was (slot_pick.h same_ending; lever 47's cache_divergence)
     bool valid = false;    // false: nothing usable (never used, a request is running, or the last one failed)
+    // lever 53: a read ahead nobody has taken yet (whole, or stopped part way), read from position ahead_from on; spare:
+    // in another slot than the reply's (whose conversation still holds the reply): the slot choice counts it as empty,
+    // so it goes first when a request needs a slot. In the reply's own slot it is that conversation.
+    bool ahead = false, spare = false;
+    int32_t ahead_from = 0;
+    int32_t ahead_src = -1, ahead_t = 0;   // a spare's reply: its slot and its prompt's length
 };
 
 // choose_slot (slot_pick.h): a takeover must reuse more than this many times the tokens it drops of the slot's idle
@@ -391,12 +414,246 @@ struct Pick {
     // lever 69: r comes from slot copy_src's snapshot copy_k (copy_m: the tokens the prompt shares with that slot);
     // own_r: where the request would have started from the slot's own state (the cache's counters)
     int copy_src = -1, copy_k = -1, copy_m = 0, own_r = 0;
+    bool end = false;   // an exact repeat of the slot's last read (r = the whole prompt): its kept end (end_ok)
+};
+
+// Exact repeats: what slot's last read kept (Forward::end_at / end_rows) as the engine knows it is still valid. T: the
+// read's end (-1: nothing valid); k: the snapshot entry at T - kTailRest the kept rows go on from, with its generation
+// (Forward::snap_gen) when they were kept (-1: none); live: the slot has stayed at T since (its request wrote at most
+// one token, or an exact repeat brought it back there and wrote at most one).
+struct KeptEnd {
+    int T = -1, k = -1;
+    uint32_t gen = 0;
+    bool live = false;
 };
 
 // A resume point in some slot for a request (best_copy): its snapshot k at position q, m tokens shared with it.
 struct CopyFrom {
     int src = -1, k = -1, q = 0, m = 0;
 };
+
+// The options as open_engine takes them: clamped to the engine's ranges. `note`: a copy cut to what the sampler's rows
+// hold (open_engine prints it; plan_start leaves stdout to the server's JSON).
+EngineOptions normalized(const EngineOptions& options, std::string* note) {
+    EngineOptions o = options;
+    o.max_context = std::clamp(o.max_context, 2, 1 << 21);
+    o.prompt_chunk = o.prompt_chunk <= 0 ? 0 : std::min(o.prompt_chunk, 16384);   // 0: auto (fit_start)
+    o.slots = std::clamp(o.slots, 1, 32);
+    o.snapshots = std::clamp(o.snapshots, 0, 8);
+    o.snap_stride = std::max(0, o.snap_stride);
+    o.prompt_a8 = std::clamp(o.prompt_a8, 0, 2);
+    o.copy = o.copy < kCopyMin ? 0 : std::min(o.copy, 32);
+    // wide copy windows: 64 or 128 rows, after a confirmed copy (windows of 16+ rows)
+    o.copy_wide = o.copy <= kConfirmDrafts ? 0 : o.copy_wide >= 128 ? 128 : o.copy_wide >= 64 ? 64 : 0;
+    // every row of a step gets its sampler candidates on the GPU (sample_dev.h): the windows of all slots must fit
+    if (const int cap = kCandMaxRows / o.slots - 1; o.copy > cap) {
+        if (note) *note = std::format("copy {} with {} slots is more rows per step than {}: copy {}", o.copy, o.slots, kCandMaxRows, cap);
+        o.copy = cap < kCopyMin ? 0 : cap;
+    }
+    // lever 75: the copy corpus only feeds copy drafts
+    o.copy_corpus_mib = o.copy > 0 ? std::clamp(o.copy_corpus_mib, 0, 4096) : 0;
+    return o;
+}
+
+// lever 15: wide copy windows' rows (0 off), the most drafts a proposal holds, a step's rows at most (every slot's
+// widest narrow window, or one wide window)
+int wide_of(const EngineOptions& o) { return o.copy > 0 ? o.copy_wide : 0; }
+int copy_max_of(const EngineOptions& o) { return std::max(o.copy, wide_of(o) > 0 ? wide_of(o) - 1 : 0); }
+int step_rows_of(const EngineOptions& o) { return std::min(kCandMaxRows, std::max(o.slots * (std::max(o.mtp, o.copy) + 1), wide_of(o))); }
+// exact repeats (EngineOptions::repeat; < 0: NIBBLER_NANO_REPEAT=0 turns them off), with the conversation cache only
+bool repeat_of(const EngineOptions& o) {
+    return o.cache && (o.repeat >= 0 ? o.repeat != 0 : !(std::getenv("NIBBLER_NANO_REPEAT") && std::getenv("NIBBLER_NANO_REPEAT")[0] == '0'));
+}
+// lever 53, read ahead (EngineOptions::read_ahead; < 0: NIBBLER_NANO_READ_AHEAD=0 turns it off): it goes on from the
+// reply's tail snapshot, so the cache with snapshots only
+bool read_ahead_of(const EngineOptions& o) {
+    const char* e = std::getenv("NIBBLER_NANO_READ_AHEAD");
+    return o.cache && o.snapshots > 0 && (o.read_ahead >= 0 ? o.read_ahead != 0 : !(e && e[0] == '0'));
+}
+// A reply's content shorter than this is not read ahead: the next turn reads it in the chunk of its own new rows, about
+// 0.4 ms a row past a chunk's fixed cost (some 13 ms for 32), not worth a slot.
+constexpr int kAheadMin = 32;
+// A stopped read ahead is queued again (it goes on from where it stopped) at most this many times.
+constexpr int kAheadTries = 4;
+
+// What a start takes and the context it runs with (README "Context"): the weights' plan, the forward pass's options
+// with the prompt chunk and the context fitted to the memory `fm` by ctx_fit.h's rules, and what the start says about
+// it. run() and plan_start() (the server's --plan) share it, so the plan is the start's own choice. No CUDA call:
+// make_plan reads the checkpoint's headers.
+struct StartFit {
+    Plan plan;
+    PlanOptions po;
+    ForwardOptions fo;
+    int prompt_chunk = 0;   // the chunk taken (0 asked for: kChunkLong where it fits, else kChunkShort)
+    FitChoice fit;          // fit.largest == fo.max_context asked for when it fits as asked
+    uint64_t free = 0, kept = 0, fixed = 0;
+    // kv_pool: the pool's bytes (fo.kv_pool_bytes) and the most one request can hold in it (at most fo.max_context)
+    uint64_t pool = 0;
+    int n_ctx = 0;
+    std::string note;       // a shortened context: the line the start prints (after "nano engine: ")
+    std::string error;      // a refused start: its message
+};
+
+// The reserve: what the process takes beyond the arena after the fit (kernel code loaded at first use, graph captures,
+// the driver's stack: 0.14-0.21 GiB at -Best, README "Context"; unified memory keeps kFitUnifiedKeep more for what is
+// not counted there); the load's staging is freed after the load and stays free as headroom (1 GiB until 2026-12-20,
+// when the dsa stack fix had freed the 0.9 GiB the driver's stack took of it)
+constexpr uint64_t kFitReserve = 512ull << 20;
+
+Result<StartFit> fit_start(const EngineOptions& o, const FitMemory& memory) {
+    StartFit s;
+    const int nb = 40;
+    PlanOptions& po = s.po;
+    po.end_block = std::clamp(o.end_block, 1, nb);
+    po.head = o.end_block < nb ? 1 : -1;
+    po.trunk8 = o.trunk8, po.head8 = o.head8, po.trunk4 = o.trunk4, po.mtp = o.mtp > 0;
+    po.trunk4_skip = o.trunk4_skip, po.trunk4_file = o.trunk4_file;
+    po.head_screen = o.head8 && o.head_screen > 0;
+    po.moe_sparse = o.moe_sparse;
+    po.expert_s2 = o.moe_sparse && o.expert_s2;
+    po.experts_host = po.expert_s2 ? o.experts_host : 0;
+    // prompt_chunk 0: kChunkLong where it leaves the context asked for, or kChunkLongCtx when more is asked for
+    // (8,192-row chunks read 16K / 64K about 9-10 % faster than 4,096, but take about 0.8 GiB more work memory:
+    // reading speed before the last 16K of context per slot), else kChunkShort
+    const bool auto_chunk = o.prompt_chunk <= 0;
+    s.prompt_chunk = auto_chunk ? kChunkShort : o.prompt_chunk;
+    // trunk4's f16 rows: a whole chunk at K = 4,096; with prompt_t4x2 the chunks' NVFP4 products take A4 rows, so
+    // only decode steps and the head use them (linear() runs longer inputs in pieces)
+    const bool h16_chunk = !(o.trunk4 != 0 && o.prompt_t4x2);
+    po.h16_rows = h16_chunk ? std::max(1, s.prompt_chunk) : kChunkShort;
+    auto plan = make_plan(o.model_dir, po);
+    if (!plan) return std::unexpected(plan.error());
+    ForwardOptions& fo = s.fo;
+    fo.max_chunk = std::max(1, s.prompt_chunk);
+    fo.max_logit_rows = o.slots;
+    fo.max_context = o.max_context;
+    fo.slots = o.slots;
+    fo.mtp = o.mtp;
+    fo.mtp_prob = o.mtp_auto && o.mtp > 0;
+    fo.mtp_hot = o.mtp_hot;
+    fo.copy = copy_max_of(o);
+    fo.step_rows = step_rows_of(o);
+    fo.head_screen = po.head_screen ? o.head_screen : 0;
+    fo.prompt_a8 = o.trunk8 ? o.prompt_a8 : 0;   // it changes only K8 block linears
+    fo.prompt_moe4 = o.prompt_moe4;
+    fo.prompt_t4x2 = o.trunk4 != 0 && o.prompt_t4x2;   // it changes only NVFP4 block linears
+    fo.kv8 = o.kv8;
+    fo.moe_sparse = o.moe_sparse;
+    fo.snapshots = o.cache ? std::clamp(o.snapshots, 0, 8) : 0;
+    fo.keep_end = repeat_of(o);
+    fo.kv_pool = o.kv_pool;
+    const size_t per_token = Forward::cache_bytes_per_token(fo);
+    // kv_pool (levers 20 / 33): the caches are not in device_bytes; a start takes at least a pool that holds one request
+    // of the context asked for (ctx_strict) or of up to kFitMin, and the long chunks are kept where the pool beside them
+    // still holds one whole request
+    const auto pool_for = [&](const ForwardOptions& t, int rows) -> uint64_t {
+        return t.kv_pool ? KvPool::chunks_for(Forward::kv_layout(t), rows) * KvPool::kChunk : 0;
+    };
+    const auto pool_least = [&](const ForwardOptions& t) {
+        return pool_for(t, o.ctx_strict ? t.max_context : std::min(t.max_context, kFitMin));
+    };
+    // Context auto-fit: weights (and the K8 staging of the load), caches, snapshots and work memory must fit the
+    // free memory less kFitReserve; else the largest context below that fits (a multiple of 4,096, at least 8,192),
+    // or with ctx_strict an error (ctx_fit.h). On unified memory (the DGX Spark) the free memory is MemAvailable less
+    // the pinned host memory the load takes, one pool there, and less kFitUnifiedKeep; elsewhere what CUDA and the
+    // share have free (ctx_fit.h says why)
+    FitMemory fm = memory;
+    fm.pinned = plan->pinned_bytes();
+    const uint64_t free_b = o.test_gpu_free ? o.test_gpu_free : fit_free(fm);
+    const uint64_t budget = fit_budget(fm, free_b, kFitReserve);   // the plan made below pins the same
+    s.free = free_b;
+    s.kept = kFitReserve + (fm.unified ? kFitUnifiedKeep : 0);
+    uint64_t fixed = plan->device_bytes() + plan->stage_bytes();
+    if (auto_chunk) {   // the f16 scratch of a longer chunk: at most (kChunkLong - kChunkShort) rows x 4,096 x 2 bytes more
+        const uint64_t h16_more = h16_chunk ? static_cast<uint64_t>(kChunkLong - kChunkShort) * 4096 * 2 : 0;
+        const auto need_long = [&](int ctx) {
+            ForwardOptions t = fo;
+            t.max_chunk = kChunkLong;
+            t.max_context = ctx;
+            return fixed + h16_more + Forward::device_bytes(t) + pool_for(t, ctx);
+        };
+        const bool long_ok = fo.kv_pool ? need_long(fo.max_context) <= budget
+                                        : fit_long_chunk(fo.max_context, kChunkLongCtx, o.ctx_strict, budget, need_long);
+        if (long_ok) {
+            if (h16_chunk) {
+                po.h16_rows = kChunkLong;
+                auto p2 = make_plan(o.model_dir, po);
+                if (!p2) return std::unexpected(p2.error());
+                plan = std::move(p2);
+                fixed = plan->device_bytes() + plan->stage_bytes();
+            }
+            s.prompt_chunk = fo.max_chunk = kChunkLong;
+        }
+    }
+    s.fixed = fixed;
+    auto need = [&](int ctx) {
+        ForwardOptions t = fo;
+        t.max_context = ctx;
+        return fixed + Forward::device_bytes(t) + pool_least(t);
+    };
+    const FitChoice fit = fit_context(fo.max_context, budget, fm.unified, o.ctx_strict, need);
+    s.fit = fit;
+    if (fit.largest != fo.max_context) {
+        constexpr double kGiB = 1073741824.0;
+        // The figures behind the choice. Unified: MemAvailable, and cudaMemGetInfo's figure beside it, which
+        // leaves the page cache out (issue 8's reports carry both); then the pinned memory taken off it first
+        const std::string source = o.test_gpu_free ? std::string()
+                                   : fm.used       ? std::format(" (MemAvailable; cudaMemGetInfo {:.2f} GiB)", fm.cuda_free / kGiB)
+                                                   : std::string(" (cudaMemGetInfo: no MemAvailable)");
+        const uint64_t kept = s.kept;
+        const std::string mem = !fm.unified ? std::format("{:.2f} GiB free", free_b / kGiB)
+                                            : std::format("{:.2f} GiB free{}, {:.2f} GiB of it for pinned host memory",
+                                                          free_b / kGiB, source, fm.pinned / kGiB);
+        const std::string why = std::format("{}, {:.1f} GiB kept free; weights {:.2f} GiB with the load's staging {:.2f} GiB, "
+                                            "caches {} bytes per token x {} slots, snapshots {:.2f} GiB",
+                                            mem, kept / kGiB, fixed / kGiB, plan->stage_bytes() / kGiB, per_token, o.slots,
+                                            static_cast<double>(Forward::snapshot_bytes(fo)) * fo.snapshots * o.slots / kGiB);
+        if (fit.refuse) {
+            // what the user can do about it: on Windows the share to set (the bytes in use now plus the start's)
+#ifdef _WIN32
+            const std::string advice =
+                std::format("Give the GPU a larger memory share (NVIDIA app > System > Advanced > GPU memory, at least {} GB, "
+                            "then restart the computer) or close other programs that use the GPU (another Nibbler server?)",
+                            fit_share_gb(fm.share, free_b, need(fo.max_context) + kept));
+#else
+            const std::string advice =
+                fm.unified ? "The GPU and all programs share this computer's memory: close other programs (another Nibbler "
+                             "server?) and start again"
+                           : "Close other programs that use the GPU (another Nibbler server?) and start again";
+#endif
+            const int least = std::min(fo.max_context, kFitMin);
+            if (!o.ctx_strict)   // unified memory, not even `least` fits (ctx_fit.h)
+                s.error = std::format("not enough free memory for the model: the weights and a context of {} need "
+                                      "{:.2f} GiB ({}). {}",
+                                      least, (need(least) + kept + fm.pinned) / kGiB, why, advice);
+            else {
+                const std::string largest = fit.largest > 0           ? std::format(": the largest that fits is {}", fit.largest)
+                                            : fo.max_context > kFitMin ? std::format(": not even {} fits", kFitMin)
+                                                                       : std::string();
+                s.error = std::format("context {} does not fit the free GPU memory ({}){}; --ctx-strict starts with "
+                                      "the context asked for or not at all. {}, or ask for a smaller --ctx",
+                                      fo.max_context, why, largest, advice);
+            }
+        } else if (fit.largest > 0) {
+            s.note = std::format("context {} does not fit the free GPU memory ({}): context {}", fo.max_context, why, fit.context);
+            fo.max_context = fit.context;
+        }
+    }
+    s.n_ctx = fo.max_context;
+    if (fo.kv_pool) {
+        // the pool: what the fixed caches would have taken, all that the budget leaves beside the weights and the
+        // buffers (at least the least pool: a start that cannot have it fails at the arena or the pool's own allocation)
+        const uint64_t other = fixed + Forward::device_bytes(fo);
+        const uint64_t room = budget > other ? budget - other : 0;
+        uint64_t bytes = o.test_kv_pool ? o.test_kv_pool : std::max(room, pool_least(fo));
+        bytes = bytes / KvPool::kChunk * KvPool::kChunk;
+        s.pool = bytes;
+        fo.kv_pool_bytes = bytes;
+        s.n_ctx = std::min(fo.max_context, KvPool::capacity(Forward::kv_layout(fo), bytes / KvPool::kChunk));
+    }
+    s.plan = std::move(*plan);
+    return s;
+}
 
 class NanoEngine final : public Engine {
 public:
@@ -465,9 +722,16 @@ public:
         j->cache = spec.cache_prompt;
         j->one_call = spec.one_call;
         j->think_calls = spec.think_calls;
+        j->text_call = spec.text_call;
         if (o_.copy > 0)   // without copy drafts nothing reads it; more than the context could never be repeated
             j->prediction.assign(spec.prediction.begin(),
                                  spec.prediction.begin() + std::min<ptrdiff_t>(std::ssize(spec.prediction), o_.max_context));
+        if (o_.copy > 0 && views_ && o_.tokenizer) {   // levers 83-85: here on the caller's thread, not the launch thread
+            const Clock::time_point t0 = Clock::now();
+            build_copy_views(*o_.tokenizer, spec.ids, views_, 2 * static_cast<size_t>(o_.max_context), j->view_tokens, &j->view_stats,
+                             &view_cache_);
+            j->view_ms = ms_between(t0, Clock::now());
+        }
         if (think_ && spec.think.thinking) {
             j->think = true;
             j->budget = std::max(0, spec.think.budget);
@@ -513,7 +777,7 @@ private:
         for (size_t i = 0; i < slots_.size(); ++i) {
             const Slot& l = slots_[i];
             SlotStatus& st = s.slots[i];
-            if (!l.job) continue;
+            if (!l.job || l.job->ahead) continue;   // a read ahead is no request (lever 53)
             st.request = l.job->id;
             st.state = l.state;
             st.prompt_tokens = static_cast<int32_t>(l.job->ids.size());
@@ -563,7 +827,19 @@ private:
         f.divergence = l.divergence;
         f.prompt_ms = l.prompt_ms > 0 ? l.prompt_ms : l.read_ms;
         if (l.generated > 0) f.predicted_ms = ms_between(l.decode_start, Clock::now());
-        if (trace_ && o_.copy > 0)
+        const bool ahead = l.job->ahead;
+        if (!ahead && ahead_on_ && l.started) {
+            queue_ahead(i, why);
+            idle_from_ = Clock::now();   // a read ahead waits read_ahead_ms from here
+        }
+        if (ahead) end_ahead(i, why);
+        if (hot_trace_ && F_->hot_ring() > 0 && !ahead)   // lever 46d: how fast the shared ring turns over while a request lives
+            std::printf("nano hot: request %llu, slot %d, %zu prompt tokens, %d written, MTP drafts %lld of %lld kept: %lld ids into the ring of %d "
+                        "while it ran (%lld in all)\n",
+                        static_cast<unsigned long long>(l.job->id), i, l.job->ids.size(), l.generated, static_cast<long long>(l.accepted),
+                        static_cast<long long>(l.drafted), F_->hot_stats().noted - l.hot_noted0, F_->hot_ring(), F_->hot_stats().noted),
+                std::fflush(stdout);
+        if (trace_ && o_.copy > 0 && !ahead)
             std::printf("nano copy: request %llu, %d tokens in %.0f ms: %lld copy rounds (%lld drafts offered, %lld kept, %lld of them from %zu predicted tokens, "
                         "%.1f ms a round), %lld other rounds (%.2f tokens, %.1f ms a round)\n",
                         static_cast<unsigned long long>(l.job->id), l.generated, f.predicted_ms, static_cast<long long>(l.copy_rounds),
@@ -572,27 +848,223 @@ private:
                         l.copy_rounds ? l.copy_ms / static_cast<double>(l.copy_rounds) : 0.0, static_cast<long long>(l.other_rounds),
                         l.other_rounds ? static_cast<double>(l.other_tokens) / static_cast<double>(l.other_rounds) : 0.0,
                         l.other_rounds ? l.other_ms / static_cast<double>(l.other_rounds) : 0.0),
+                std::printf("nano copy views: request %llu, %zu view tokens of %d pieces (%d numbered, %d cached%s) made in %.2f ms; %lld copy rounds from them, %lld drafts kept\n",
+                            static_cast<unsigned long long>(l.job->id), l.job->view_stats.tokens, l.job->view_stats.pieces,
+                            l.job->view_stats.numbered, l.job->view_stats.cached, l.job->view_stats.diff ? ", diff" : "", l.job->view_ms,
+                            static_cast<long long>(l.view_rounds), static_cast<long long>(l.view_kept)),
                 std::fflush(stdout);
+        // lever 75: what the request wrote, behind its prompt's new tail, into the copy corpus for the requests after it
+        // (also when cancelled: a client that stops a reply and asks again is the retry it is for). Not with a salt (it
+        // would let them time each other) or cache_prompt false (it asks to leave nothing behind), not after an error.
+        if (corpus_ && l.generated > 0 && l.job->salt.empty() && l.job->cache && why != FinishReason::error) {
+            const Clock::time_point t0 = Clock::now();
+            const size_t T = std::min(l.job->ids.size(), l.history.size());
+            const size_t fresh = T - std::min(T, static_cast<size_t>(std::max(0, l.reused)));
+            size_t from = T - std::min(T, std::clamp<size_t>(fresh, CopyIndex::kMaxMatch, CopyCorpus::kPromptMax));
+            for (size_t k = T; k-- > from;)   // a picture's rows (ids past the vocabulary) are no text: only what follows them
+                if (l.history[k] >= kVocab || l.history[k] < 0) {
+                    from = k + 1;
+                    break;
+                }
+            corpus_->add(std::span<const int32_t>(l.history).subspan(from));
+            if (trace_)
+                std::printf("nano copy corpus: request %llu, %lld copy rounds from it, %lld drafts kept; added %zu prompt and %zu written tokens "
+                            "in %.3f ms, it holds %zu of %zu tokens (%.1f MiB)\n",
+                            static_cast<unsigned long long>(l.job->id), static_cast<long long>(l.corpus_rounds),
+                            static_cast<long long>(l.corpus_kept), T - from, l.history.size() - T, ms_between(t0, Clock::now()),
+                            corpus_->tokens(), corpus_->capacity(), corpus_->bytes() / 1048576.0),
+                    std::fflush(stdout);
+        } else if (trace_ && corpus_) {
+            std::printf("nano copy corpus: request %llu, %lld copy rounds from it, %lld drafts kept; nothing added%s\n",
+                        static_cast<unsigned long long>(l.job->id), static_cast<long long>(l.corpus_rounds), static_cast<long long>(l.corpus_kept),
+                        !l.job->salt.empty() ? " (cache_salt: neither added nor read)" : ""),
+                std::fflush(stdout);
+        }
         Cached& c = cached_[static_cast<size_t>(i)];
         // the slot's caches hold the fed tokens: prompt and written but the last (not kept with cache_prompt false)
-        if (o_.cache && l.job->cache && why != FinishReason::error) {
+        if (!l.started) {
+            // a follower that never started (lever 54): the slot's idle conversation stays as it was
+        } else if (o_.cache && l.job->cache && why != FinishReason::error) {
             const size_t pos = std::min(static_cast<size_t>(F_->pos(i)), l.history.size());
             c.ids.assign(l.history.begin(), l.history.begin() + static_cast<ptrdiff_t>(pos));
             c.salt = l.job->salt;
             c.prompt = static_cast<int32_t>(std::min(pos, l.job->ids.size()));
             c.used = round_;
             c.valid = true;
+            c.ahead = ahead, c.spare = ahead && l.job->ahead_spare, c.ahead_from = ahead ? l.job->ahead_from : 0;
+            c.ahead_src = c.spare ? l.job->ahead_src : -1, c.ahead_t = c.spare ? l.job->ahead_t : 0;
         } else {
             c = Cached{};
             for (int k = 0; k < F_->snapshots(); ++k) F_->drop_snap(i, k);
+            end_[static_cast<size_t>(i)] = KeptEnd{};
         }
         const std::shared_ptr<Job> j = std::move(l.job);
+        CopyIndex copy = std::move(l.copy);   // kept for the slot's next request (start_slot; lever 88)
+        std::array<CopyIndex, kViewKinds> views = std::move(l.views);   // and its views (levers 83-85)
         l = Slot{};
-        {
+        l.copy = std::move(copy);
+        l.views = std::move(views);
+        if (!ahead) {   // a read ahead was never submitted (and is stopped with mu_ held: lever 53's stop_ahead)
             std::lock_guard lock(mu_);
             std::erase_if(live_, [&](const std::shared_ptr<Job>& p) { return p == j; });
         }
         j->sink->done(f);
+    }
+
+    // Lever 53 (README "Read ahead"): queues a read ahead of the reply request i just wrote, when it is worth one
+    // (read_ahead.h ahead_content, or the tests' test_ahead): the prompt and the reply's content ids, the form made
+    // when it starts. A newer reply of the same conversation replaces an older one still queued; at most `slots` wait.
+    void queue_ahead(int i, FinishReason why) {
+        const Slot& l = slots_[static_cast<size_t>(i)];
+        const Job& j = *l.job;
+        if (!o_.cache || !j.cache || !j.rows.empty() || why == FinishReason::error || why == FinishReason::cancelled) return;
+        const size_t T = j.ids.size();
+        if (l.history.size() <= T) return;
+        const std::span<const int32_t> w(l.history.data() + T, l.history.size() - T);
+        AheadJob a;
+        if (o_.test_ahead) {
+            if (!o_.test_ahead(j.id, w, a.ids) || a.ids.empty()) return;
+            a.ready = true;
+        } else {
+            // a reply cut at max_tokens goes back as the client got it, its content and </s>
+            if (why != FinishReason::stop && why != FinishReason::length) return;
+            const AheadSpan c = ahead_content(j.ids, w, o_.end_ids, why == FinishReason::length, o_.test_think_open && j.think, kAheadMin);
+            if (c.begin == c.end) return;
+            a.ids.assign(w.begin() + c.begin, w.begin() + c.end);
+        }
+        a.src = i;
+        a.own = holds_reply(j.ids);
+        a.prompt = j.ids;
+        a.salt = j.salt;
+        const size_t before = ahead_q_.size();
+        std::erase_if(ahead_q_, [&](const AheadJob& q) {   // that slot moved on, or an older turn of this conversation
+            return q.src == i || (q.salt == a.salt && q.prompt.size() <= T && shared_prefix(q.prompt, a.prompt) == q.prompt.size());
+        });
+        cstats_.ahead_dropped += static_cast<int64_t>(before - ahead_q_.size());
+        if (ahead_q_.size() >= slots_.size()) ahead_q_.pop_front(), ++cstats_.ahead_dropped;
+        ahead_q_.push_back(std::move(a));
+    }
+
+    // Lever 53: the end of the read ahead in slot i (finish keeps its tokens as the slot's idle conversation, marked
+    // `ahead`): counted when it read all of its rows; stopped by a request, it is queued again to go on from there.
+    // Its rows and time count either way.
+    void end_ahead(int i, FinishReason why) {
+        const Slot& l = slots_[static_cast<size_t>(i)];
+        ahead_slot_ = -1;
+        const int T = static_cast<int>(l.job->ids.size());
+        const double ms = ms_between(ahead_t0_, Clock::now());
+        cstats_.ahead_tokens += l.prefill_done - l.reused;
+        cstats_.ahead_ms += ms;
+        if (why == FinishReason::stop && l.prefill_done == T) {
+            ++cstats_.ahead_reads;
+            if (slot_trace_)
+                std::printf("nano slot: read ahead in slot %d: %d tokens from %d to %d in %.1f ms (%d pieces, the longest %.1f ms)\n", i,
+                            T - l.reused, l.reused, T, ms, ahead_pieces_, ahead_piece_max_), std::fflush(stdout);
+        } else if (why == FinishReason::cancelled) {
+            ++cstats_.ahead_cancelled;
+            if (slot_trace_)
+                std::printf("nano slot: read ahead in slot %d stopped at %d of %d after %.1f ms (a request came; %d pieces, the longest %.1f ms)\n", i,
+                            l.prefill_done, T, ms, ahead_pieces_, ahead_piece_max_), std::fflush(stdout);
+            if (!stopping_ && ahead_cur_.tries < kAheadTries) {
+                ++ahead_cur_.tries;
+                ahead_q_.push_front(std::move(ahead_cur_));
+            } else {
+                ++cstats_.ahead_dropped;
+            }
+        } else {
+            ++cstats_.ahead_dropped;
+        }
+    }
+
+    // Lever 53: the slot a read ahead of job j (its prompt the first T of j.ids) takes, -1: none, -2: a slot holds all
+    // of it already. own: the reply's own slot `src` (its client sends replies back without their thinking, so the
+    // reply as written is what nobody sends; the slot goes on from its tail, or from a part read before). Else (a
+    // conversation's first reply: the client is not known) only what no request would want: a slot holding a part of
+    // this read ahead (it goes on from there), an empty slot, or another conversation's spare read ahead nobody took
+    // (the oldest). Not the reply's own slot then: it holds the reply as written, what a client that sends it back that
+    // way goes on from; with every slot holding a conversation, none.
+    int ahead_target(const Job& j, int T, int src, bool own) const {
+        if (own) return slots_[static_cast<size_t>(src)].job ? -1 : src;
+        int best = -1, rank = 0;
+        uint64_t used = 0;
+        for (size_t s = 0; s < slots_.size(); ++s) {
+            const Cached& c = cached_[s];
+            if (static_cast<int>(s) == src || slots_[s].job) continue;
+            const size_t m = c.valid && c.salt == j.salt ? shared_prefix(c.ids, j.ids) : 0;
+            if (c.valid && c.salt == j.salt && m == j.ids.size()) return -2;
+            int r = 0;
+            if (!c.valid || c.ids.empty()) r = 2;
+            else if (c.salt == j.salt && c.ahead && m == c.ids.size() && m > static_cast<size_t>(T - kTailRest)) r = 3;
+            else if (c.spare) r = 1;
+            if (r > rank || (r == rank && r > 0 && c.used < used)) best = static_cast<int>(s), rank = r, used = c.used;
+        }
+        return best;
+    }
+
+    // Lever 53: starts the first queued read ahead that has a form, a slot and the reply's tail to start from (the
+    // engine is idle: no request in any slot, none queued). The slot goes on from its own state or a copy of the tail
+    // snapshot before the reply (lever 69's copy), and reads the reply's form in pieces (the read loop).
+    void start_ahead() {
+        while (!ahead_q_.empty()) {
+            ahead_cur_ = std::move(ahead_q_.front());
+            ahead_q_.pop_front();
+            AheadJob& a = ahead_cur_;
+            if (!a.ready) {
+                std::vector<int32_t> form;
+                if (!ahead_form(o_.tokenizer, a.ids, form)) {
+                    ++cstats_.ahead_dropped;
+                    continue;
+                }
+                a.ids = std::move(form), a.ready = true;
+            }
+            const int T = static_cast<int>(a.prompt.size()), N = T + static_cast<int>(a.ids.size());
+            auto j = std::make_shared<Job>();
+            j->ids = a.prompt;
+            j->ids.insert(j->ids.end(), a.ids.begin(), a.ids.end());
+            j->salt = a.salt;
+            j->ahead = true;
+            j->max_tokens = 1;
+            j->sink = &null_sink_;
+            j->submitted = Clock::now();
+            const int t = N < o_.max_context ? ahead_target(*j, T, a.src, a.own) : -1;
+            if (t == -2) continue;   // read already
+            const Pick p = t >= 0 ? repick(t, *j) : Pick{};
+            // from the reply's tail or past it (a part read before): the reply's conversation still holds its tail
+            if (t < 0 || p.end || p.r < T - kTailRest) {
+                ++cstats_.ahead_dropped;
+                continue;
+            }
+            // kv_pool: a read ahead takes only free memory (never a conversation's, never what a running request holds
+            // past its needs); without it the reply is not read ahead
+            if (pooled_ && F_->kv_room(t) < N + 1) {
+                auto g = F_->kv_grow(t, N + 1);
+                if (!g) std::printf("nano engine: %s\n", g.error().message.c_str());
+                if (!g || !*g) {
+                    ++cstats_.ahead_dropped;
+                    continue;
+                }
+            }
+            if (a.from < 0) a.from = p.r;
+            j->ahead_from = a.from;
+            j->ahead_spare = t != a.src;
+            j->ahead_src = a.src, j->ahead_t = T;
+            Slot& l = slots_[static_cast<size_t>(t)];
+            l.job = j;
+            l.wait_from = read_total_;
+            ahead_t0_ = Clock::now();
+            ahead_pieces_ = 0, ahead_piece_max_ = 0;
+            ahead_slot_ = t;
+            start_slot(t, p);
+            if (!l.job) ahead_slot_ = -1;   // the slot could not be prepared (finish ran)
+            return;
+        }
+    }
+
+    // Lever 53: a request came (or the engine stops): the read ahead ends after the piece that ran (end_ahead queues it
+    // again). Called with mu_ held: finish takes it only for a submitted request.
+    void stop_ahead() {
+        if (ahead_slot_ >= 0 && slots_[static_cast<size_t>(ahead_slot_)].job) finish(ahead_slot_, FinishReason::cancelled);
+        ahead_slot_ = -1;
     }
 
     // How a request ends with token id as its generated-th, the slot at fed_pos once it is fed (none: nullopt);
@@ -620,11 +1092,11 @@ private:
         if (o_.copy > 0) l.copy.push(id);
         l.next = id;
         j.sink->tokens(std::span<const int32_t>(&id, 1), info ? std::span<const TokenInfo>(info, 1) : std::span<const TokenInfo>());
-        if (const auto why = ends(j, id, l.generated, fed_pos, l.place)) {
+        if (const auto why = ends(j, id, l.generated, fed_pos, l.place.at)) {
             finish(i, *why);
             return false;
         }
-        l.place = call_place(l.place, id, j.think_calls);
+        call_step(l.place, id, j.think_calls, j.text_call);
         return true;
     }
 
@@ -635,32 +1107,18 @@ private:
     }
 
     // The reply's state after a delivered token, as src/chat's Parser moves it (markers [THINK] [/THINK] [TOOL_CALLS]
-    // [ARGS], </s> ends it; a [TOOL_CALLS] in the thinking only where RequestSpec::think_calls); `after` follows a
-    // [/THINK] that leaves the thinking. (A call the parser turns into text, a name no client offered, is a call here.)
+    // [ARGS], </s> ends it; a [TOOL_CALLS] in the thinking only where RequestSpec::think_calls; lever 70: a call the
+    // parser turns into text, a name no client offered, puts it back where it stood); `after` follows a [/THINK] that
+    // leaves the thinking.
     static void follow(Slot& l, int32_t id) {
-        using R = Slot::Reply;
-        if (l.reply == R::ended) return;
+        if (l.reply_end) return;
         if (id == tk::kEos) {
-            l.reply = R::ended;
+            l.reply_end = true;
             return;
         }
-        switch (l.reply) {
-            case R::content:
-            case R::reasoning:
-                if (id == tk::kThink) l.reply = R::reasoning;
-                else if (id == tk::kThinkEnd) {
-                    if (l.reply == R::reasoning) force(l, l.job->after);
-                    l.reply = R::content;
-                } else if (id == tk::kToolCalls && (l.reply == R::content || l.job->think_calls)) l.reply = R::name;
-                break;
-            case R::name:
-                if (id == tk::kArgs) l.reply = R::args;
-                break;
-            case R::args:
-                if (id == tk::kToolCalls) l.reply = R::name;
-                break;
-            case R::ended: break;
-        }
+        const bool was_in = l.reply.at == CallPlace::thinking;
+        call_step(l.reply, id, l.job->think_calls, l.job->text_call);
+        if (id == tk::kThinkEnd && was_in && l.reply.at == CallPlace::outside) force(l, l.job->after);
     }
 
     // ThinkControl on the model's token `id` (the rules the server applies with a second pass otherwise,
@@ -669,7 +1127,7 @@ private:
     // row `close`, and thinking opened again after the wrap-up is closed at once. Returns the id delivered.
     int32_t watch(Slot& l, int32_t id, bool& own) {
         const Job& j = *l.job;
-        const bool was_in = l.reply == Slot::Reply::reasoning;
+        const bool was_in = l.reply.at == CallPlace::thinking;
         own = false;
         if (was_in && id == tk::kEos && !j.close.empty()) {
             own = true;
@@ -678,7 +1136,7 @@ private:
             return j.close[0];
         }
         follow(l, id);
-        if (l.reply != Slot::Reply::reasoning) return id;
+        if (l.reply.at != CallPlace::thinking) return id;
         if (l.spent) {
             force(l, j.close);
             return id;
@@ -795,10 +1253,10 @@ private:
             // the rows up to the request's last token only: the slot then holds exactly the fed tokens of its history
             // (the conversation cache), not drafts past a stop
             int keep = static_cast<int>(ids_.size());
-            CallPlace place = l.place;
+            place_ = l.place;   // a copy into the engine's own (its name's capacity kept from round to round)
             for (int k = 0; k < keep; ++k) {
-                if (ends(j, ids_[static_cast<size_t>(k)], l.generated + k + 1, p0 + k + 1, place)) keep = k + 1;
-                place = call_place(place, ids_[static_cast<size_t>(k)], j.think_calls);
+                if (ends(j, ids_[static_cast<size_t>(k)], l.generated + k + 1, p0 + k + 1, place_.at)) keep = k + 1;
+                call_step(place_, ids_[static_cast<size_t>(k)], j.think_calls, j.text_call);
             }
             if (!F_->accept(i, keep)) {
                 finish(i, FinishReason::error, "the engine could not keep the verified rows");
@@ -812,17 +1270,20 @@ private:
             if (const int D = copy_d.empty() ? 0 : copy_d[static_cast<size_t>(s)]; D > 0) {   // a copy that held grows
                 const int kept = std::max(0, keep - 1);
                 l.copy_width = kept == D ? std::min(o_.copy, std::max(l.copy_width, next_width(D))) : kCopyStart;
-                const size_t b = static_cast<size_t>(copy_bucket(l.copy_match));
-                copy_kept_w_[b] = copy_kept_w_[b] * kCopyDecay + kept;
-                copy_refused_w_[b] = copy_refused_w_[b] * kCopyDecay + (kept < D && keep == static_cast<int>(ids_.size()) ? 1 : 0);
+                const size_t b = static_cast<size_t>(copy_bucket(l.copy_match)), v = static_cast<size_t>(l.copy_src);
+                copy_kept_w_[v][b] = copy_kept_w_[v][b] * kCopyDecay + kept;
+                copy_refused_w_[v][b] = copy_refused_w_[v][b] * kCopyDecay + (kept < D && keep == static_cast<int>(ids_.size()) ? 1 : 0);
                 ++l.copy_rounds, l.copy_offered += D, l.copy_kept += kept;
                 if (l.copy_pred) l.pred_kept += kept;
+                if (l.copy_src == kCorpusSource) ++l.corpus_rounds, l.corpus_kept += kept;
+                else if (l.copy_src > 0) ++l.view_rounds, l.view_kept += kept;
                 // lever 15: a window kept whole (15+ drafts) confirms the copy and adds to its run; a refused draft ends
                 // the run, whose length the survival model learns
                 if (kept == D && D >= kConfirmDrafts) {
                     l.run_age += keep;
+                    l.run_src = l.copy_src;
                 } else {
-                    if (l.run_age > 0 && kept < D && keep == static_cast<int>(ids_.size())) runs_.observe(l.run_age + kept);
+                    if (l.run_age > 0 && kept < D && keep == static_cast<int>(ids_.size())) runs_[v].observe(l.run_age + kept);
                     l.run_age = 0;
                 }
             } else if (W > 1 && o_.mtp_auto && fedp_.size() == drafts.size()) {
@@ -837,7 +1298,7 @@ private:
                 l.mtp_q = 0.9 * l.mtp_q + 0.1 * static_cast<double>(std::max(0, keep - 1)) / (W - 1);
             }
             if (copy_d.empty() || copy_d[static_cast<size_t>(s)] == 0) {   // a round without a copy window ends a copy run
-                if (l.run_age > 0) runs_.observe(l.run_age);
+                if (l.run_age > 0) runs_[static_cast<size_t>(l.run_src)].observe(l.run_age);
                 l.run_age = 0;
             }
             bool live = true;
@@ -857,18 +1318,36 @@ private:
         if (D < kCopyMin || D <= n_mtp) return 0;
         const int t = o_.test_copy ? o_.test_copy(l.job->id, l.generated, std::span<int32_t>(out, static_cast<size_t>(D))) : -1;
         l.copy_pred = false;
+        l.copy_src = 0;
         if (t >= 0) {
             D = std::min(D, t);
             l.copy_match = CopyIndex::kMaxMatch;
             if (D < kCopyMin || D <= n_mtp) return 0;
         } else {
-            const CopyIndex::Match m = l.copy.find();
-            l.copy_match = m.length;
-            if (m.length < CopyIndex::kGram) return 0;
-            l.copy.propose(m, D, out);
-            l.copy_pred = m.end + 1 >= l.pred_begin && m.end + 1 < l.pred_end;
+            // levers 83-85: the slot's text or one of the prompt's views, whichever matches the text's end the furthest
+            // back; lever 75: or the copy corpus (not for a request with a cache_salt)
+            const CopyPick p = pick_copy(l.copy, l.views, l.view_form, corpus_ && l.job->salt.empty() ? corpus_.get() : nullptr);
+            l.copy_match = p.match.length;
+            if (p.source < 0) return 0;
+            if (p.source == 0) {
+                l.copy.propose(p.match, D, out);
+                l.copy_pred = p.match.end + 1 >= l.pred_begin && p.match.end + 1 < l.pred_end;
+            } else if (p.source == kCorpusSource) {
+                D = corpus_->propose(CopyCorpus::Match{p.match, p.half}, D, out);
+                l.copy_src = p.source;
+                if (D < kCopyMin || D <= n_mtp) return 0;
+            } else {
+                D = l.views[static_cast<size_t>(p.source - 1)].propose_piece(p.match, D, out);
+                l.copy_src = p.source;
+                if (D < kCopyMin || D <= n_mtp) return 0;
+            }
         }
-        if (mtp_d0 >= 0 && out[0] != mtp_d0) {
+        // lever 75: a corpus copy that matches the full 64 tokens back (a retry, the same task sent again: another
+        // request's reply that this one has followed so far) goes on where the head expects another token. The head is
+        // wrong in about a third of the rounds, and each such refusal cost a round and broke the copy run (a greedy
+        // retry, nano_copy_test: 21 of its 58 rounds)
+        const bool sure = l.copy_src == kCorpusSource && l.copy_match >= CopyIndex::kMaxMatch;
+        if (mtp_d0 >= 0 && out[0] != mtp_d0 && !sure) {
             l.copy_width = kCopyStart;
             return 0;
         }
@@ -908,8 +1387,8 @@ private:
             copy_d_[k] = 0;
             if (avail_[k] <= 0) continue;
             const Slot& l = slots_[static_cast<size_t>(who[k])];
-            const size_t b = static_cast<size_t>(copy_bucket(l.copy_match));
-            const double p = copy_kept_w_[b] / (copy_kept_w_[b] + copy_refused_w_[b]);
+            const size_t b = static_cast<size_t>(copy_bucket(l.copy_match)), src = static_cast<size_t>(l.copy_src);
+            const double p = copy_kept_w_[src][b] / (copy_kept_w_[src][b] + copy_refused_w_[src][b]);
             const double e0 = mtp_tokens(l);
             // lever 15 (copy_wide): a confirmed copy is priced by the survival of copy runs, and may take a wide window
             const bool conf = wide_ > 0 && l.run_age > 0;
@@ -918,7 +1397,7 @@ private:
             int best_d = 0;
             for (int D = first_width(); D <= dmax && R - W + D + 1 <= step_rows_; D = next_width(D)) {
                 if (D <= N) continue;
-                const double e = conf ? runs_.window_tokens(l.run_age, D) : window_tokens(p, D);
+                const double e = conf ? runs_[src].window_tokens(l.run_age, D) : window_tokens(p, D);
                 const double v = (E - e0 + e) / cost_.at(R - W + D + 1);
                 if (v > best) best = v, best_d = D, best_e = e;
             }
@@ -956,7 +1435,8 @@ private:
         const Clock::time_point now = Clock::now();
         const size_t ns = who.size();
         if (k != dpass_k_) {   // the first call after a pass
-            if (k > 0 && dpass_n_ > 0) pass_cost_.add(dpass_n_, ms_between(dcb_, now));   // that pass ran dpass_n_ rows
+            // that pass ran dpass_n_ rows; not when it captured its graph (lever 86, measured())
+            if (k > 0 && dpass_n_ > 0 && measured(dcap_)) pass_cost_.add(dpass_n_, ms_between(dcb_, now));
             if (k == 0) {
                 plan_copies(1, 2);
                 drows_ = 0;
@@ -985,8 +1465,16 @@ private:
         }
         if (go) ++dpass_n_;
         dcb_ = Clock::now();
+        dcap_ = F_->graph_stats().captures;
         return go;
     }
+    // Lever 86: whether the time since the graph capture count was `before` measures the rows that ran. A step or MTP
+    // pass of a shape not seen yet (rows, slots, window form) captures its graph first, about 3 ms of host time that
+    // comes once per shape. The cost tables (cost_, step_cost_, pass_cost_) keep a shape's first time until it is
+    // measured again, and a row count that looks that dear is not chosen again: one capture in the first rounds kept 2
+    // at once from feeding MTP drafts in 87 % of its slot rounds and 8 at once in 99 % (README "Cost tables without
+    // graph captures"). NIBBLER_NANO_CAPTURE_SKIP=0: such times counted as before.
+    bool measured(long long before) const { return !skip_capture_ || F_->graph_stats().captures == before; }
     // The drafts each slot's MTP window feeds (wins_): by chance of being kept, all slots together, while a draft beats
     // the rate times the row it adds; ThinkControl's own ids all.
     void depth_windows(std::span<const int> who, int N) {
@@ -1026,21 +1514,36 @@ private:
             if (copy_d_[q] == 0) wins_[q] = 1 + fed[q];
     }
 
+    // Exact repeats: whether slot i can give the first token after T tokens from its kept end, bit for bit as its tail
+    // read again would. The caller has checked that the slot's cached tokens hold the prompt (T of them); start_slot
+    // drops the kept end whenever a request leaves those tokens, so they are the read's. Either the slot is still at T
+    // (live), or the snapshot at T - 2 is the one the kept rows go on from (its generation unchanged).
+    bool end_ok(int i, int T) const {
+        const KeptEnd& e = end_[static_cast<size_t>(i)];
+        if (!repeat_ || e.T != T || F_->end_at(i) != T) return false;
+        if (e.live && F_->pos(i) == T) return true;
+        return e.k >= 0 && F_->end_rows(i) == T - kTailRest && F_->snap_pos(i, e.k) == T - kTailRest && F_->snap_gen(i, e.k) == e.gen;
+    }
+
     // Conversation cache: where job j would start in free slot i.
     Pick pick_for(int i, const Job& j) const {
         Pick p;
         const Cached& c = cached_[static_cast<size_t>(i)];
         if (c.valid) p.lost = static_cast<int>(c.ids.size());
         if (!o_.cache || !j.cache || !c.valid || c.salt != j.salt) return p;
-        const size_t L = c.ids.size(), T = j.ids.size(), lim = std::min(L, T);
-        size_t m = 0;
-        while (m < lim && c.ids[m] == j.ids[m]) ++m;
+        const size_t L = c.ids.size(), T = j.ids.size();
+        const size_t m = shared_prefix(c.ids, j.ids);
         p.m = static_cast<int>(m);
         p.lost = static_cast<int>(L - m);
         // nobody comes back to what it drops when the prompt is the conversation's own next turn whose copy of the last
         // answer differs from the written tokens (an answer cut at max_tokens is spelled anew), a new answer to its last
         // prompt, or a new version of that prompt (an edit earlier on, the same end)
         if (p.lost > 0 && (p.m >= c.prompt || same_ending(c.ids, c.prompt, j.ids))) p.lost = 0;
+        // an exact repeat: the prompt is all of the tokens the slot's last read ended with, its kept end still valid
+        if (m == T && end_ok(i, static_cast<int>(T))) {
+            p.r = static_cast<int>(T), p.end = true;
+            return p;
+        }
         if (L > 0 && m == L && T > L) {   // the prompt goes on from all of it: the slot's own state
             p.r = static_cast<int>(L), p.live = true;
             return p;
@@ -1063,7 +1566,8 @@ private:
         const int T = static_cast<int>(j.ids.size()), K = F_->snapshots();
         for (size_t s = 0; s < slots_.size(); ++s) {
             const std::vector<int32_t>* ids = nullptr;
-            if (const std::shared_ptr<Job>& r = slots_[s].job) {
+            // a follower not started yet (lever 54) holds its idle conversation still
+            if (const std::shared_ptr<Job>& r = slots_[s].job; r && slots_[s].started) {
                 if (r->cache && r->salt == j.salt) ids = &r->ids;
             } else if (cached_[s].valid && cached_[s].salt == j.salt) {
                 ids = &cached_[s].ids;
@@ -1072,9 +1576,7 @@ private:
             int top = 0;   // only a slot with a snapshot past the best so far needs the comparison
             for (int k = 0; k < K; ++k) top = std::max(top, F_->snap_pos(static_cast<int>(s), k));
             if (top <= best.q) continue;
-            const size_t lim = std::min(ids->size(), j.ids.size());
-            size_t m = 0;
-            while (m < lim && (*ids)[m] == j.ids[m]) ++m;
+            const size_t m = shared_prefix(*ids, j.ids);
             for (int k = 0; k < K; ++k) {
                 const int q = F_->snap_pos(static_cast<int>(s), k);
                 if (q >= 1 && q <= static_cast<int>(m) && q <= T - kTailRest && q > best.q) best = {static_cast<int>(s), k, q, static_cast<int>(m)};
@@ -1098,7 +1600,8 @@ private:
             if (slots_[i].job) continue;
             p[i] = pick_for(static_cast<int>(i), j);
             const Cached& a = cached_[i];
-            c[i] = SlotCand{true, !a.valid || a.ids.empty(), p[i].r, p[i].lost, a.used, cp.src == static_cast<int>(i) ? 0 : cp.q};
+            // an untaken spare read ahead (lever 53) counts as empty: the first to go, unless this request goes on from it
+            c[i] = SlotCand{true, !a.valid || a.ids.empty() || a.spare, p[i].r, p[i].lost, a.used, cp.src == static_cast<int>(i) ? 0 : cp.q};
         }
         const int best = pick_slot(std::span<const SlotCand>(c.data(), S), slot_keep_);
         if (best < 0) return best;
@@ -1116,6 +1619,311 @@ private:
     // at 8,192, the Qwen engine's kForkMin; closer, the next question reads little anyway) and before the last token.
     int fork_min() const { return std::max(16, o_.snap_stride / 8); }
 
+    // Lever 54 (README "Read order"; the Qwen engine's lever 55, its src/engine/read_order.h): the reading slot whose
+    // chunk the round runs. Rank = rows left after the cache match less the rows read for other slots since the request
+    // got its slot = T - reused - (rows read in all since then): every row read lowers every waiting rank by one, so
+    // the order of those admitted stays (the shortest first, each read to its end), and a later arrival goes first only
+    // while its own rest is smaller than what an earlier one still has to wait (the cap: once the rows read for others
+    // reach its rest, nothing that comes later overtakes it). Ties to the earlier request. A leader takes the rank of
+    // its most urgent waiting follower (as that would rank with its pick at admission), so a short request that waits
+    // for a long read's shared part does not wait behind other reads too. -1: no slot reads.
+    int next_read() const {
+        const int S = static_cast<int>(slots_.size());
+        const std::array<int64_t, 32> rank = read_ranks();
+        int best = -1;
+        for (int i = 0; i < S; ++i) {
+            const Slot& l = slots_[static_cast<size_t>(i)];
+            if (!l.job || l.state != SlotState::prefill || !l.started || l.end) continue;
+            const int64_t r = rank[static_cast<size_t>(i)], b = best >= 0 ? rank[static_cast<size_t>(best)] : 0;
+            if (best < 0 || r < b || (r == b && l.job->id < slots_[static_cast<size_t>(best)].job->id)) best = i;
+        }
+        return best;
+    }
+    // next_read's ranks by slot (a leader's the lowest of its own and its followers'; INT64_MAX: no read of its own)
+    std::array<int64_t, 32> read_ranks() const {
+        const int S = static_cast<int>(slots_.size());
+        std::array<int64_t, 32> rank;
+        rank.fill(INT64_MAX);
+        for (int i = 0; i < S; ++i) {
+            const Slot& l = slots_[static_cast<size_t>(i)];
+            if (!l.job || l.state != SlotState::prefill) continue;
+            const int64_t r = std::ssize(l.job->ids) - (l.started ? l.reused : l.pick_r) - (read_total_ - l.wait_from);
+            const int at = l.started ? i : l.lead;
+            rank[static_cast<size_t>(at)] = std::min(rank[static_cast<size_t>(at)], r);
+        }
+        return rank;
+    }
+
+    // One read's piece of a round's chunk (round step 3): plan_read decides its rows and its snapshots (those before
+    // the chunk taken right there, those inside it planned), read_done counts it once the chunk ran.
+    struct ReadPlan {
+        int i = -1, n = 0, T = 0, logit_rows = 0, nin = 0, had = 0;
+        bool keep_end = false;
+        std::array<Forward::SnapAt, Forward::kSnapsInChunk> in{};
+    };
+    // The rows of slot i's next piece: a chunk, prompt_budget's piece while others write, cut at the next stride point,
+    // the fork point and a follower's point; plan_read's rows, without moving the slot's last cut.
+    int piece_rows(int i, bool writers) const {
+        const Slot& l = slots_[static_cast<size_t>(i)];
+        const int T = static_cast<int>(l.job->ids.size()), b = l.prefill_done, stride = o_.snap_stride;
+        int n = std::min(o_.prompt_chunk, T - b);
+        // prompt_budget: while other slots write, a long prompt goes in pieces over rounds (same values: a row's bits
+        // do not depend on where the chunks are cut), so the writers keep stepping
+        if (o_.prompt_budget > 0 && writers) n = std::min(n, o_.prompt_budget);
+        // lever 53: a read ahead goes in pieces, so a request that comes waits for one at most
+        if (l.job->ahead) n = std::min(n, std::max(2, o_.read_ahead_piece));
+        // stride points every snap_stride tokens after the last cut: from a read's start (position 0 or a snapshot, so
+        // at whole chunks: the chunks a read cuts anyway) and from the fork point (and from a follower's point, lever
+        // 54: a cut like the fork point, so a snapshot is taken there)
+        const int cut = b == l.fork || std::ranges::binary_search(l.sibs, b) ? b : l.cut;
+        const int next = stride > 0 ? cut + ((b - cut) / stride + 1) * stride : T;
+        if (next < T) n = std::min(n, next - b);
+        if (l.fork > b) n = std::min(n, l.fork - b);
+        if (const auto s = std::ranges::upper_bound(l.sibs, b); s != l.sibs.end()) n = std::min(n, *s - b);
+        // no piece leaves a single row (a chunk, budget or stride cut at T - 1; the fork point lies before it): the
+        // read's last piece has 2 rows at least, so the tail lies inside it or where it starts, as in a resumed read. A
+        // row's bits do not depend on the cut.
+        if (T - b - n == 1) n = n > 2 ? n - 1 : n + 1;
+        return n;
+    }
+    // false: a snapshot could not be kept (the caller finishes the request)
+    bool plan_read(int i, bool writers, ReadPlan& rp) {
+        Slot& l = slots_[static_cast<size_t>(i)];
+        const Job& j = *l.job;
+        const int T = static_cast<int>(j.ids.size()), b = l.prefill_done, stride = o_.snap_stride;
+        if (!l.reading) l.read_start = Clock::now(), l.reading = true;
+        if (b == l.fork || std::ranges::binary_search(l.sibs, b)) l.cut = b;
+        const int n = piece_rows(i, writers);
+        // Snapshots (README "Which entry"). Where the chunk starts: the system head end when a cut put it there; where
+        // the read starts (the slot's own position: the end of the last reply, where an edit of the last message comes
+        // back to; a snapshot the read resumed from is there already); stride points every snap_stride tokens after the
+        // last cut and the fork point.
+        const int K = F_->snapshots(), tail = T - kTailRest;
+        const bool last = n == T - b;
+        // lever 53: a read ahead keeps no snapshot (the next turn goes on from the slot's own state, and takes its own
+        // read start there), writes no logits row and keeps no end
+        const bool snaps = j.cache && !j.ahead;
+        bool kept = true;
+        if (snaps) {
+            if (b == l.sys) kept = keep_snapshot(i, kSys);
+            if (kept && b > 0 && (b == l.reused || (stride > 0 && (b - l.cut) % stride == 0))) kept = keep_snapshot(i, kPoint);
+            // a last piece of 2 rows starts at the tail
+            if (kept && last && b == tail && b != l.sys) kept = keep_snapshot(i, kTail);
+        }
+        // Inside the chunk (Forward::run_snap, no extra pass): the system head end (new conversations behind the same
+        // system prompt and tools), and in the read's last chunk its tail (the same prompt again, or a next turn whose
+        // history leaves the written tokens right after the prompt); with both, the planned system head end is the
+        // guard the tail must not take (it may replace an older tail below it).
+        int k_sys = -1, k_tail = -1;
+        const bool sys_in = snaps && l.sys > b && l.sys < b + n, tail_in = snaps && last && tail > b && tail != l.sys;
+        const auto place = [&] {
+            k_sys = sys_in ? std::max(-1, entry_for(i, l.sys, -1)) : -1;
+            k_tail = tail_in ? tail_entry(i, tail, k_sys, k_sys) : -1;
+        };
+        if (kept) place();
+        // The last chunk's start when the read has more than one (a prompt that leaves this one inside its last chunk):
+        // kept when nothing inside the chunk takes an entry, else only into an entry those leave empty; never in place
+        // of where the read started (an edit anywhere in this turn comes back to that one).
+        if (kept && snaps && last && b > l.reused) {
+            int empty = 0, start = -1;
+            for (int e = 0; e < K; ++e) {
+                empty += F_->snap_pos(i, e) < 0 && e != k_sys && e != k_tail;
+                if (l.reused > 0 && F_->snap_pos(i, e) == l.reused) start = e;
+            }
+            if ((k_sys < 0 && k_tail < 0) || empty > 0) {
+                kept = keep_snapshot(i, kPoint, start);
+                if (kept) place();   // that snapshot may have taken a planned entry
+            }
+        }
+        if (!kept) return false;
+        rp = ReadPlan{};
+        rp.i = i, rp.n = n, rp.T = T;
+        std::array<uint8_t, Forward::kSnapsInChunk> in_kind{};
+        if (k_sys >= 0) rp.in[static_cast<size_t>(rp.nin)] = {k_sys, l.sys - b}, in_kind[static_cast<size_t>(rp.nin++)] = kSys;
+        if (k_tail >= 0) rp.in[static_cast<size_t>(rp.nin)] = {k_tail, tail - b}, in_kind[static_cast<size_t>(rp.nin++)] = kTail;
+        for (int x = 0; x < rp.nin; ++x) {
+            rp.had += F_->snap_pos(i, rp.in[static_cast<size_t>(x)].k) >= 0;
+            kind_[static_cast<size_t>(i * K + rp.in[static_cast<size_t>(x)].k)] = in_kind[static_cast<size_t>(x)];
+        }
+        rp.logit_rows = last && !j.ahead ? 1 : 0;  // the head only for the prompt's last row (about 6 ms a chunk)
+        rp.keep_end = repeat_ && snaps && last;    // the read's last piece keeps its end for exact repeats
+        return true;
+    }
+    // After the chunk ran: snapshot counts, the kept end, the read's counters and progress. True: the read ended (the
+    // caller then chooses its first token from the piece's logits row).
+    bool read_done(const ReadPlan& rp) {
+        const int i = rp.i, T = rp.T, K = F_->snapshots();
+        Slot& l = slots_[static_cast<size_t>(i)];
+        Job& j = *l.job;
+        cstats_.snapshots_taken += rp.nin, cstats_.snapshots_thinned += rp.had;
+        if (rp.keep_end) {   // the slot's kept end is this read's now, with the snapshot its last 2 rows go on from
+            KeptEnd& e = end_[static_cast<size_t>(i)];
+            e = KeptEnd{};
+            if (F_->end_at(i) == T) {
+                e.T = T, e.live = true;
+                for (int s = 0; s < K && F_->end_rows(i) == T - kTailRest; ++s)
+                    if (F_->snap_pos(i, s) == T - kTailRest) e.k = s, e.gen = F_->snap_gen(i, s);
+            }
+        }
+        l.prefill_done += rp.n;
+        read_total_ += rp.n;
+        l.read_ms = ms_between(l.read_start, Clock::now());
+        Progress pr;
+        pr.total = T, pr.cached = l.reused, pr.processed = l.prefill_done, pr.ms = l.read_ms;
+        j.sink->progress(pr);
+        if (j.ahead) {   // lever 53
+            if (o_.test_ahead_piece) o_.test_ahead_piece(l.prefill_done, T);
+            if (l.prefill_done == T) finish(i, FinishReason::stop);   // the slot idles, holding the read ahead
+            return false;
+        }
+        if (l.prefill_done != T) return false;
+        l.prompt_ms = l.read_ms;
+        return true;
+    }
+    // Lever 78 (README "Prompts of several slots in one pass"): pack_ holds the round's first piece; the whole rests of
+    // other reads (text only, each read to its end in this chunk) join it in the read order while joining pays. A read
+    // left out is read in a later round, after this chunk and a writers' round: joining moves it, and every read that
+    // would wait behind it, up by its own chunk and that round less what it adds to this chunk (chunk_ms(R + b) -
+    // chunk_ms(R)), and moves the reads already packed back by the latter. Every row has the bits it has read alone
+    // (Forward::run_packed), so only the times change. At most the chunk's rows (prompt_budget's while others write,
+    // NIBBLER_NANO_PACK's).
+    void pack_reads(bool writers) {
+        const int S = static_cast<int>(slots_.size());
+        int cap = std::min(o_.prompt_chunk, pack_rows_);
+        if (o_.prompt_budget > 0 && writers) cap = std::min(cap, o_.prompt_budget);
+        int R = pack_[0].n;
+        if (R >= cap) return;
+        const std::array<int64_t, 32> rank = read_ranks();
+        const auto before = [&](int a, int b) {   // a reads before b (ties: the earlier request)
+            const int64_t ra = rank[static_cast<size_t>(a)], rb = rank[static_cast<size_t>(b)];
+            return ra < rb || (ra == rb && slots_[static_cast<size_t>(a)].job->id < slots_[static_cast<size_t>(b)].job->id);
+        };
+        const auto rest = [&](int c) {
+            const Slot& q = slots_[static_cast<size_t>(c)];
+            return static_cast<int>(q.job->ids.size()) - q.prefill_done;
+        };
+        const auto packed = [&](int c) { return std::ranges::any_of(pack_, [c](const ReadPlan& p) { return p.i == c; }); };
+        std::vector<int> cand;
+        for (int c = 0; c < S; ++c) {
+            const Slot& q = slots_[static_cast<size_t>(c)];
+            if (packed(c) || !q.job || q.state != SlotState::prefill || !q.started || q.end || !q.job->rows.empty() || q.job->ahead)
+                continue;
+            // kv_pool: only a read whose rows have their memory (admission gave it; the guard in the read loop is not run here)
+            if (pooled_ && F_->kv_room(c) < static_cast<int>(q.job->ids.size())) continue;
+            if (const int b = rest(c); b >= 1 && b <= cap - R && piece_rows(c, writers) == b) cand.push_back(c);
+        }
+        std::ranges::sort(cand, before);
+        // the writers' part of a round: slots that write now, and the reads that end in this chunk (they step in this
+        // round's decode step already; without it seven cold prompts of 60 rows went as six and one)
+        double round = writers || pack_[0].logit_rows > 0 ? writer_ms_ : 0.0;
+        for (const int c : cand) {
+            const int b = rest(c);
+            if (R + b > cap) continue;
+            int behind = 0;   // reads that wait for c's piece when it goes alone: those after it, followers of reads after it or of it
+            for (int o = 0; o < S; ++o) {
+                const Slot& q = slots_[static_cast<size_t>(o)];
+                if (o == c || !q.job || q.state != SlotState::prefill || q.end) continue;
+                const int at = q.started ? o : q.lead;
+                if (at == c || (!packed(at) && slots_[static_cast<size_t>(at)].job && before(c, at))) ++behind;
+            }
+            const double add = chunk_ms(R + b) - chunk_ms(R);
+            if ((1 + behind) * (round + chunk_ms(b) - add) <= static_cast<double>(pack_.size()) * add) continue;
+            ReadPlan rp;
+            if (!plan_read(c, writers, rp)) {
+                finish(c, FinishReason::error, "the engine could not keep a snapshot");
+                continue;
+            }
+            pack_.push_back(rp);
+            R += rp.n;
+            round = writer_ms_;
+        }
+    }
+    // Lever 78: a prompt chunk's time by its rows (README "Read order": the App's fastest settings, one request at a
+    // time, the steplog's chunk ms, medians of three), interpolated, past the table at its last slope; pack_reads weighs
+    // only differences and ratios of it.
+    static double chunk_ms(int rows) {
+        static constexpr std::array<std::pair<int, double>, 16> t = {{{2, 31.9},
+                                                                     {4, 36.0},
+                                                                     {8, 43.6},
+                                                                     {16, 58.0},
+                                                                     {32, 71.8},
+                                                                     {48, 76.2},
+                                                                     {64, 85.9},
+                                                                     {96, 101.2},
+                                                                     {128, 106.3},
+                                                                     {192, 132.0},
+                                                                     {256, 154.5},
+                                                                     {384, 179.1},
+                                                                     {512, 213.0},
+                                                                     {1024, 313.1},
+                                                                     {2048, 514.5},
+                                                                     {4096, 922.7}}};
+        if (rows <= t[0].first) return t[0].second;
+        for (size_t k = 1; k < t.size(); ++k)
+            if (rows <= t[k].first)
+                return t[k - 1].second + (t[k].second - t[k - 1].second) * (rows - t[k - 1].first) / (t[k].first - t[k - 1].first);
+        const auto& a = t[t.size() - 2];
+        const auto& z = t[t.size() - 1];
+        return z.second + (z.second - a.second) * (rows - z.first) / (z.first - a.first);
+    }
+
+    // Lever 54, one leader per shared prefix (the SGLang study 2026-12-21; the Qwen engine's open_read point (6)): job j,
+    // just given slot i with pick p, shares more of its prompt with a read in progress than the cache gives it now. It
+    // waits (a follower) until that read stands at the point where the two prompts part, the leader keeps a snapshot
+    // there, and the follower starts from a copy of it (lever 69) instead of reading the shared part too. The point is
+    // one the leader's read takes anyway (its system head end, fork point, another follower's point, its tail) when one
+    // lies within fork_min below where they part; else the leader's read is cut there (a pass more for it, so the wait
+    // must save fork_min rows; a point it takes anyway, kLeadMin). False: no such read, start now.
+    static constexpr int kLeadMin = 16;
+    bool follow(int i, const Pick& p) {
+        Slot& l = slots_[static_cast<size_t>(i)];
+        const Job& j = *l.job;
+        if (read_rr_ || p.end || !o_.cache || !j.cache || o_.snap_stride <= 0 || F_->snapshots() <= 0 || slot_keep_ <= 0) return false;
+        const int T = static_cast<int>(j.ids.size()), fm = fork_min();
+        int lead = -1, at = 0;
+        bool cut = false;
+        for (size_t s = 0; s < slots_.size(); ++s) {
+            const Slot& o = slots_[s];
+            if (static_cast<int>(s) == i || !o.job || !o.started || o.state != SlotState::prefill || o.end || !o.job->cache || o.job->salt != j.salt)
+                continue;
+            const int To = static_cast<int>(o.job->ids.size()), b = o.prefill_done, tail = To - kTailRest;
+            int q = std::min({static_cast<int>(shared_prefix(o.job->ids, j.ids)), T - kTailRest, tail});
+            if (q <= b) continue;   // read past it already: best_copy saw its snapshots
+            int fp = q == tail ? q : -1;
+            for (const int x : {o.sys, o.fork})
+                if (x > b && x <= q) fp = std::max(fp, x);
+            for (const int x : o.sibs)
+                if (x > b && x <= q) fp = std::max(fp, x);
+            const bool c = fp < 0 || q - fp >= fm;
+            if (!c) q = fp;
+            if (q - p.r < (c ? fm : kLeadMin) || q <= at) continue;
+            lead = static_cast<int>(s), at = q, cut = c;
+        }
+        if (lead < 0) return false;
+        Slot& o = slots_[static_cast<size_t>(lead)];
+        l.state = SlotState::prefill;
+        l.started = false;
+        l.lead = lead, l.lead_id = o.job->id, l.lead_at = at, l.pick_r = p.r;
+        if (cut && !std::ranges::binary_search(o.sibs, at)) o.sibs.insert(std::ranges::upper_bound(o.sibs, at), at);
+        if (slot_trace_)
+            std::printf("nano slot: request %llu (%zu ids) -> slot %d: waits for slot %d's read to reach %d (its pick: %d)\n",
+                        static_cast<unsigned long long>(j.id), j.ids.size(), i, lead, at, p.r), std::fflush(stdout);
+        return true;
+    }
+
+    // A follower's start (lever 54): its slot's own pick, or a copy of another slot's snapshot when that reuses more (as
+    // choose_slot's fallback, now that its leader has read the shared part).
+    Pick repick(int i, const Job& j) const {
+        Pick p = pick_for(i, j);
+        if (p.end || slot_keep_ <= 0) return p;
+        if (const CopyFrom cp = best_copy(j); cp.src >= 0 && cp.src != i && cp.q > p.r) {
+            p.own_r = p.r;
+            p.r = cp.q, p.snap = -1, p.live = false;
+            p.copy_src = cp.src, p.copy_k = cp.k, p.copy_m = cp.m;
+        }
+        return p;
+    }
+
     // The entry the thinning never takes (README "Which entry"): the slot's system head end (new conversations come
     // back to it), else its lowest snapshot (the conversation's first). -1: none.
     int guard(int i) const {
@@ -1132,13 +1940,13 @@ private:
 
     // With every entry of slot i taken: the one a new snapshot at b replaces, never the guard (unless it is the only
     // entry; `g` >= 0: that entry, a system head end planned for this chunk) nor `except` (an entry already planned for
-    // this chunk). Of all kinds: the one whose neighbours, b counted,
+    // this chunk) nor `keep` (tail_entry's newest entry). Of all kinds: the one whose neighbours, b counted,
     // lie closest together (of equal gaps the lowest; position 0 counts as the lowest's left neighbour), so the kept
     // ones stay spread over the conversation and an edit anywhere in it finds one near (lever 32; with 2 per slot this
     // is the newer one). tails_only: the lowest tail - the newer ones are where this turn's read started (the last
     // turn's tail) and the next turn's resume point, the snapshots its client most likely comes back to (review of
     // lever 68: the spread rule kept an old tail and dropped the read start). -1: none.
-    int thin(int i, int b, int except, bool tails_only, int g = -1) const {
+    int thin(int i, int b, int except, bool tails_only, int g = -1, int keep = -1) const {
         const int K = F_->snapshots();
         if (g < 0) g = guard(i);
         if (tails_only) {
@@ -1159,7 +1967,7 @@ private:
         int dst = -1, gap = 0;
         for (int s = 0; s < n; ++s) {
             const int k = e[static_cast<size_t>(s)].second;
-            if (k < 0 || k == except || (k == g && K > 1)) continue;
+            if (k < 0 || k == except || k == keep || (k == g && K > 1)) continue;
             const int left = s > 0 ? e[static_cast<size_t>(s - 1)].first : 0, right = e[static_cast<size_t>(s + 1 < n ? s + 1 : s)].first;
             if (dst < 0 || right - left < gap) dst = k, gap = right - left;
         }
@@ -1198,18 +2006,25 @@ private:
 
     // The entry for a read's tail at position `at` (kTailRest before its end): an empty one (not `except`), else the
     // slot's lowest tail other than the guard (thin(); `g` >= 0: the guard is that entry, the system head end planned in
-    // the same chunk), else none (-1). A tail never thins the others: they mark points along the conversation (the
-    // system head end, where reads start, stride and fork points) that later questions and edits come back to, while a
-    // tail serves mainly the next request.
+    // the same chunk), else (lever 90) a point by the spread rule, but never the guard nor the slot's newest entry, else
+    // none (-1). Points mark places along the conversation (the system head end, where reads start, stride and fork
+    // points) that later questions and edits come back to, the newest of them where a new question about what was just
+    // read resumes (the last stride point, the fork point); the tail is where the next turn resumes when its client
+    // sends the last reply back otherwise (drops the thinking, spells it anew) and where the same prompt again does. A
+    // long read's stride points used to fill every entry, so with 3 per slot no tail was kept and every such turn read
+    // all turns since the last point again (up to the fork point's eighth of the stride, plus the turn).
     int tail_entry(int i, int at, int except, int g = -1) const {
         const int K = F_->snapshots();
-        int dst = -1;
+        int dst = -1, top = -1;
         for (int k = 0; k < K; ++k) {
             const int q = F_->snap_pos(i, k);
             if (q == at) return -1;
             if (q < 0 && dst < 0 && k != except) dst = k;
+            if (q >= 0 && k != except && (top < 0 || q > F_->snap_pos(i, top))) top = k;
         }
-        return dst >= 0 || K <= 0 ? dst : thin(i, at, except, true, g);
+        if (dst >= 0 || K <= 0) return dst;
+        dst = thin(i, at, except, true, g);
+        return dst >= 0 ? dst : thin(i, at, except, false, g, top);
     }
 
     // Lever 47 (engine_api.h cache_divergence, as the Qwen engine's ConvCache::find): the idle conversation the request
@@ -1225,9 +2040,7 @@ private:
         for (size_t k = 0; k < cached_.size(); ++k) {
             const Cached& c = cached_[k];
             if (!c.valid || c.salt != j.salt) continue;
-            const size_t lim = std::min(c.ids.size(), j.ids.size());
-            size_t m = 0;
-            while (m < lim && c.ids[m] == j.ids[m]) ++m;
+            const size_t m = shared_prefix(c.ids, j.ids);
             if (m > 0 && (m > lcp || (m == lcp && c.used > cached_[static_cast<size_t>(parent)].used)))
                 parent = static_cast<int>(k), lcp = m;
         }
@@ -1242,31 +2055,154 @@ private:
         l.divergence = d;
     }
 
+    // Levers 20 / 33 (kv_pool, README "One cache pool shared by all slots"). A slot's memory runs this many rows ahead
+    // of what it needs, so the pool maps in batches (a map costs tens of microseconds of host time, lab/kvpool) rather
+    // than in many rounds.
+    static constexpr int kKvAhead = 4096;
+    // The most rows slot i may hold now: the context, or where its cache memory ends (without the pool: the context).
+    int lim(int i) const { return std::min(o_.max_context, F_->kv_room(i)); }
+    // The rows slot s must keep: a reader its prompt and the first row it writes (and a follower that has not started
+    // the idle conversation its start may go on from), a writer its next round's widest window, an idle slot its cached
+    // conversation, an empty one none.
+    int kv_keep(int s) const {
+        const Slot& l = slots_[static_cast<size_t>(s)];
+        const int pos = F_->pos(s), C = F_->max_context();
+        if (l.job) {
+            if (l.state == SlotState::decoding) return std::min(C, pos + F_->max_window() + 1);
+            return std::min(C, std::max(static_cast<int>(l.job->ids.size()) + 1, pos));
+        }
+        return cached_[static_cast<size_t>(s)].valid ? pos : 0;
+    }
+    // Slot s down to the rows it must keep: what it holds past them is no conversation's (a reply's rows ahead, an
+    // earlier conversation's tail). An empty slot is reset first (its position goes to 0 with its memory).
+    bool kv_trim(int s) {
+        const int keep = kv_keep(s);
+        if (F_->kv_room(s) <= keep) return true;
+        if (keep < F_->pos(s)) {
+            if (!F_->reset(s)) return false;
+            end_[static_cast<size_t>(s)] = KeptEnd{};
+        }
+        auto r = F_->kv_shrink(s, keep);
+        if (!r) std::printf("nano engine: %s\n", r.error().message.c_str());
+        return static_cast<bool>(r);
+    }
+    // An idle conversation gives its memory back: the slot as if it had never held it (its snapshots and kept end go).
+    bool kv_evict(int s) {
+        cached_[static_cast<size_t>(s)] = Cached{};
+        for (int k = 0; k < F_->snapshots(); ++k) F_->drop_snap(s, k);
+        end_[static_cast<size_t>(s)] = KeptEnd{};
+        ++cstats_.evictions, ++cstats_.evictions_pages;
+        if (slot_trace_) std::printf("nano slot: slot %d's idle conversation gives its cache memory back\n", s), std::fflush(stdout);
+        if (!F_->reset(s)) return false;
+        auto r = F_->kv_shrink(s, 0);
+        if (!r) std::printf("nano engine: %s\n", r.error().message.c_str());
+        return static_cast<bool>(r);
+    }
+    // The most rows up to `want` that slot i reaches with the chunks it holds and the free ones (at least its kv_room).
+    int kv_reach(int i, int want) const {
+        const size_t free = F_->kv_free_chunks();
+        int lo = F_->kv_room(i), hi = std::min(want, F_->max_context());
+        while (lo < hi) {   // kv_grow_chunks grows with the rows asked for
+            const int mid = lo + (hi - lo + 1) / 2;
+            if (F_->kv_grow_chunks(i, mid) <= free) lo = mid;
+            else hi = mid - 1;
+        }
+        return lo;
+    }
+    // Slot i gets cache memory up to `want` rows, at least up to `must`: what the free chunks reach first, then what
+    // other slots hold past what they keep (nothing lost), then the idle conversations', least recently used first
+    // (never slot `keep`'s, whose rows a copy is about to read). Others give only when the free chunks do not reach
+    // `must`, so two writers in a full pool do not take each other's rows ahead round by round. False: not even `must`
+    // (the pool is full of what running requests hold), or the driver refused (printed).
+    bool kv_make_room(int i, int want, int must, int keep) {
+        want = std::min(want, F_->max_context());
+        must = std::min(must, want);
+        bool failed = false;
+        const auto grow = [&](int n) {
+            if (F_->kv_room(i) >= n) return true;
+            auto g = F_->kv_grow(i, n);
+            if (!g) std::printf("nano engine: %s\n", g.error().message.c_str()), failed = true;
+            return g && *g;
+        };
+        // all of want, else as far as the free chunks reach when that is far enough
+        const auto take = [&] {
+            if (grow(want)) return true;
+            const int n = kv_reach(i, want);
+            return !failed && n >= must && grow(n);
+        };
+        if (take()) return true;
+        const int S = static_cast<int>(slots_.size());
+        for (int s = 0; s < S && !failed; ++s)
+            if (s != i && !kv_trim(s)) failed = true;
+        if (failed) return false;
+        if (take()) return true;
+        std::vector<int> idle;
+        for (int s = 0; s < S; ++s)
+            if (s != i && s != keep && !slots_[static_cast<size_t>(s)].job && cached_[static_cast<size_t>(s)].valid) idle.push_back(s);
+        std::ranges::sort(idle, [&](int a, int b) { return cached_[static_cast<size_t>(a)].used < cached_[static_cast<size_t>(b)].used; });
+        // no conversation is given up for nothing: all of them together must make room (a bound: a chunk two slots
+        // share counts for each)
+        size_t gain = F_->kv_free_chunks();
+        for (const int s : idle) gain += F_->kv_held_chunks(s);
+        if (gain < F_->kv_grow_chunks(i, must)) return false;
+        for (const int s : idle) {
+            if (!kv_evict(s) || failed) return false;
+            if (take()) return true;
+        }
+        return false;
+    }
+    // A request's prompt gets its memory when it takes slot i (pick p): every row it reads and its first written row,
+    // so a read never stops for memory halfway. A copy's source keeps its rows; when that is what leaves too little, the
+    // slot's own pick is tried without the copy. False: the job waits in the queue.
+    bool kv_admit(int i, const Job& j, Pick& p) {
+        const int T = static_cast<int>(j.ids.size());
+        if (kv_make_room(i, T + kKvAhead, T + 1, p.copy_src)) return true;
+        if (p.copy_src < 0) return false;
+        Pick own = pick_for(i, j);
+        if (!kv_make_room(i, T + kKvAhead, T + 1, -1)) return false;
+        p = own;
+        return true;
+    }
+
     // A new request in slot i: from the slot's position, a snapshot, a copy of another slot's snapshot (lever 69), or
     // position 0.
     void start_slot(int i, const Pick& p) {
         Slot& l = slots_[static_cast<size_t>(i)];
-        note_divergence(i, p);
+        // lever 53: a read ahead leaves the copy index, the views and the hot ids as its slot's last request left them
+        // (the next request takes them back to what it shares, as from any other conversation), and is no lookup
+        const bool ahead = l.job->ahead;
+        if (!ahead) note_divergence(i, p);
         l.state = SlotState::prefill;
         l.history = l.job->ids;
-        if (o_.copy > 0) {
-            for (int32_t t : l.job->ids) l.copy.push(as_token(t));
+        if (o_.copy > 0 && !ahead) {
+            // the slot's index from its last request, taken back to the part this prompt shares with it (lever 88: a
+            // conversation's next turn indexes only its new tokens; the same index as one built anew)
+            l.copy.start(l.job->ids, as_token);
             // the prediction after the prompt: newer than it, so the lookup (newest places first, kTries of them)
             // reaches it before the prompt's many repeats of common 3-grams, and the written text right after it goes
             // on from it. The 3-grams across its two ends are junk the window policy pays for once or twice.
             l.pred_begin = static_cast<int32_t>(l.job->ids.size());
             for (int32_t t : l.job->prediction) l.copy.push(t);
             l.pred_end = l.pred_begin + static_cast<int32_t>(l.job->prediction.size());
+            // levers 83-85: the views as the copy index, from the slot's last request's (the same views up to where the
+            // prompts' pieces part); then the job's tokens are not needed
+            for (size_t k = 0; k < kViewKinds; ++k) {
+                l.views[k].start(l.job->view_tokens[k], [](int32_t t) { return t; });
+                std::vector<int32_t>().swap(l.job->view_tokens[k]);
+            }
         }
         // the drafts' hot set takes the prompt's ids outside it (a topic word the reply will repeat), the prediction's last
         // (forward.h hot_note; nothing without mtp_hot's ring)
-        if (o_.mtp > 0) {
+        if (o_.mtp > 0 && !ahead) {
+            l.hot_noted0 = F_->hot_stats().noted;
             F_->hot_note(l.job->ids);
             F_->hot_note(l.job->prediction);
         }
         l.device_greedy = l.job->sp.temperature <= 0.0f && !(l.job->sp.penalized() && l.job->sp.last_n > 0);
-        l.place = call_place_start(l.job->ids);
-        l.reply = o_.test_think_open && l.job->think ? Slot::Reply::reasoning : Slot::Reply::content;
+        l.place = call_track_start(l.job->ids);
+        // lever 70: ThinkControl starts where one_call does (a pass that goes on from the server's [TOOL_CALLS] or a
+        // forced opening starts in that call), not in the answer
+        l.reply = o_.test_think_open && l.job->think ? CallTrack{CallPlace::thinking} : call_track_start(l.job->ids);
         {   // head_screen: the margin the slot's choice needs (choose_and_emit: device argmax, or candidates with top_p 1)
             const SampleParams& sp = l.job->sp;
             const bool whole = sp.penalized() || l.job->top_logprobs >= 0 || (sp.top_p < 1.0f && sp.top_k > 0);
@@ -1275,9 +2211,25 @@ private:
         const int K = F_->snapshots(), T = static_cast<int>(l.job->ids.size());
         for (int k = 0; k < K; ++k)   // past the shared tokens they hold another conversation's state
             if (F_->snap_pos(i, k) > p.m) F_->drop_snap(i, k);
+        // exact repeats: the slot's kept end stays valid while the requests that take the slot keep its tokens up to there
+        // (they rewrite nothing below it, or the same rows: end_ok), not after a copy into the slot, whose cache entries
+        // may come from rows read in another form; the slot leaves the end's position
+        KeptEnd& e = end_[static_cast<size_t>(i)];
+        if (!p.end) {
+            if (p.copy_src >= 0 || p.m < e.T) e = KeptEnd{};
+            e.live = false;
+        }
         int from = p.snap;   // the entry the read resumes from
         Result<void> r{};
-        if (p.copy_src >= 0) {
+        if (p.end) {
+            // the read's end again (answer_end runs the head): the slot is still there, or back from the tail and the 2
+            // rows replayed on the GDP states. Its time counts as the read's
+            l.read_start = Clock::now(), l.reading = true;
+            if (!(e.live && F_->pos(i) == T)) {
+                r = F_->end_restore(i, e.k);
+                e.live = static_cast<bool>(r);
+            }
+        } else if (p.copy_src >= 0) {
             bool copied = false;
             // lever 69: the source's cache entries below the snapshot and the snapshot into one of this slot's entries
             // (it stays there: the slot can be the source of the next copy, and keeps the guard a system head end is),
@@ -1305,23 +2257,50 @@ private:
         if (r && from >= 0 && T - p.r > o_.prompt_chunk && kind_[static_cast<size_t>(i * K + from)] == kTail)
             kind_[static_cast<size_t>(i * K + from)] = kPoint;
         Cached& c = cached_[static_cast<size_t>(i)];
-        if (o_.cache && l.job->cache) {   // counted as the Qwen engine counts (cache_prompt false: no lookup)
+        if (o_.cache && l.job->cache && !ahead) {   // counted as the Qwen engine counts (cache_prompt false: no lookup)
             ++cstats_.lookups;
             if (p.r > 0) ++cstats_.hits, cstats_.tokens_reused += p.r;
         }
+        // lever 53: an untaken read ahead in the slot: used when this request goes on past where it started (its tokens
+        // that the request did not read), else given up
+        const int own = p.copy_src >= 0 ? p.own_r : p.r;
+        if (c.valid && c.ahead) {
+            if (!ahead && own > c.ahead_from) {
+                ++cstats_.ahead_hits, cstats_.ahead_used += own - c.ahead_from;
+                // a spare's client went on without the reply as written: what the reply's slot still holds past its
+                // prompt is what nobody sends, so that slot is a spare now too (the first to go; its snapshots stay)
+                if (c.spare && c.ahead_src >= 0 && c.ahead_src != i && !slots_[static_cast<size_t>(c.ahead_src)].job) {
+                    Cached& rc = cached_[static_cast<size_t>(c.ahead_src)];
+                    if (rc.valid && !rc.ahead && rc.salt == l.job->salt && rc.prompt == c.ahead_t && rc.ids.size() > static_cast<size_t>(c.ahead_t) &&
+                        shared_prefix(rc.ids, l.job->ids) >= static_cast<size_t>(c.ahead_t))
+                        rc.spare = true;
+                }
+                // a part stopped by this request: the rest is read now, its queued remainder is done with
+                std::erase_if(ahead_q_, [&](const AheadJob& q) {
+                    return q.ready && q.salt == l.job->salt && q.prompt.size() + q.ids.size() <= l.job->ids.size() &&
+                           std::equal(q.prompt.begin(), q.prompt.end(), l.job->ids.begin()) &&
+                           std::equal(q.ids.begin(), q.ids.end(), l.job->ids.begin() + static_cast<ptrdiff_t>(q.prompt.size()));
+                });
+            } else if (shared_prefix(c.ids, l.job->ids) < c.ids.size()) {
+                ++cstats_.ahead_dropped;   // (not a part this one goes on from)
+            }
+        }
         // another conversation takes the slot: all of the idle one, or (a takeover for a snapshot inside a shared part)
         // what it held past that part, which its owner's next turn reads again (evictions_branched); a copy counts the
-        // slot's own reuse
-        const int own = p.copy_src >= 0 ? p.own_r : p.r;
-        if (c.valid && !c.ids.empty() && (own == 0 || p.lost > 0)) ++cstats_.evictions, cstats_.evictions_branched += own > 0;
+        // slot's own reuse. A spare read ahead is no conversation of anybody's, and a read ahead leaves its own (lever 53)
+        if (c.valid && !c.ids.empty() && !c.spare && !ahead && (own == 0 || p.lost > 0)) ++cstats_.evictions, cstats_.evictions_branched += own > 0;
         if (slot_trace_) {
             const std::string from_copy = p.copy_src >= 0 ? std::format(" (a copy of slot {}'s snapshot, shares {} with it)", p.copy_src, p.copy_m) : "";
-            std::printf("nano slot: request %llu (%zu ids) -> slot %d: reads from %d%s (shares %d), drops %d tokens of an idle conversation%s\n",
-                        static_cast<unsigned long long>(l.job->id), l.job->ids.size(), i, p.r, from_copy.c_str(), p.m, c.valid ? p.lost : 0,
-                        p.live ? " (live)" : ""), std::fflush(stdout);
+            const std::string who = ahead ? std::string("read ahead") : std::format("request {}", l.job->id);
+            std::printf("nano slot: %s (%zu ids) -> slot %d: reads from %d%s (shares %d), drops %d tokens of an idle conversation%s%s\n",
+                        who.c_str(), l.job->ids.size(), i, p.r, from_copy.c_str(), p.m, c.valid ? p.lost : 0,
+                        p.end ? " (exact repeat: the head on the kept row)" : p.live ? " (live)" : "",
+                        c.valid && c.ahead ? (ahead ? " (an untaken read ahead)" : " (a read ahead)") : ""), std::fflush(stdout);
         }
         c.valid = false;
+        c.ahead = c.spare = false;
         c.used = round_;
+        l.end = p.end;
         l.reused = l.prefill_done = l.cut = p.r;
         // snap_stride's fork point (the Qwen engine's, src/engine README "Snapshots along long reads"): where this
         // prompt leaves the slot's cached tokens (with a copy: the source's), when that lies well past where the read
@@ -1339,162 +2318,70 @@ private:
         if (!r) finish(i, FinishReason::error, "the engine could not prepare a slot");
     }
 
+    // Exact repeats: slot i's first token from the head over the row its last read kept (start_slot put the slot back at
+    // that read's end): the logits of the read's last row, so the token, the logprobs and the slot's state are those
+    // of the tail read again; one progress for the whole prompt, all of it cached.
+    void answer_end(int i) {
+        Slot& l = slots_[static_cast<size_t>(i)];
+        Job& j = *l.job;
+        if (!F_->end_head(i)) {
+            finish(i, FinishReason::error, "the head failed on the kept row");
+            return;
+        }
+        const int T = static_cast<int>(j.ids.size());
+        l.read_ms = l.prompt_ms = ms_between(l.read_start, Clock::now());
+        Progress pr;
+        pr.total = T, pr.cached = l.reused, pr.processed = T, pr.ms = l.read_ms;
+        j.sink->progress(pr);
+        const int who = i;
+        choose_and_emit(std::span<const int>(&who, 1));
+    }
+
     void run(std::promise<std::string>& ready) {
         auto dev = gpu::start();
         if (!dev) return ready.set_value(dev.error().message);
         (void)gpu::pin_launch_thread();
-        // k8_tma (lever 49): the kernel's choice is process-wide and read at each launch or capture, so it is set
-        // before the load and Forward::create capture anything; -1 leaves it to NIBBLER_K8_TMA
-        if (o_.k8_tma >= 0) kern::prod8g_tma_select(o_.k8_tma);
-        const int nb = 40;
-        PlanOptions po;
-        po.end_block = std::clamp(o_.end_block, 1, nb);
-        po.head = o_.end_block < nb ? 1 : -1;
-        po.trunk8 = o_.trunk8, po.head8 = o_.head8, po.trunk4 = o_.trunk4, po.mtp = o_.mtp > 0;
-        po.trunk4_skip = o_.trunk4_skip, po.trunk4_file = o_.trunk4_file;
-        po.head_screen = o_.head8 && o_.head_screen > 0;
-        po.moe_sparse = o_.moe_sparse;
-        po.expert_s2 = o_.moe_sparse && o_.expert_s2;
-        if (o_.head_screen > 0 && !po.head_screen) std::printf("nano engine: head_screen needs head8: off\n");
-        // prompt_chunk 0: kChunkLong where it leaves the context asked for, or kChunkLongCtx when more is asked for
-        // (8,192-row chunks read 16K / 64K about 9-10 % faster than 4,096, but take about 0.8 GiB more work memory:
-        // reading speed before the last 16K of context per slot), else kChunkShort
-        const bool auto_chunk = o_.prompt_chunk <= 0;
-        if (auto_chunk) o_.prompt_chunk = kChunkShort;
-        // trunk4's f16 rows: a whole chunk at K = 4,096; with prompt_t4x2 the chunks' NVFP4 products take A4 rows, so
-        // only decode steps and the head use them (linear() runs longer inputs in pieces)
-        const bool h16_chunk = !(o_.trunk4 != 0 && o_.prompt_t4x2);
-        po.h16_rows = h16_chunk ? std::max(1, o_.prompt_chunk) : kChunkShort;
-        auto plan = make_plan(o_.model_dir, po);
-        if (!plan) return ready.set_value(plan.error().message);
-        ForwardOptions fo;
-        fo.max_chunk = std::max(1, o_.prompt_chunk);
-        fo.max_logit_rows = o_.slots;
-        fo.max_context = o_.max_context;
-        fo.slots = o_.slots;
-        fo.mtp = o_.mtp;
-        fo.mtp_prob = o_.mtp_auto && o_.mtp > 0;
-        fo.mtp_hot = o_.mtp_hot;
-        fo.copy = copy_max_;
-        fo.step_rows = step_rows_;
-        fo.head_screen = po.head_screen ? o_.head_screen : 0;
-        fo.prompt_a8 = o_.trunk8 ? o_.prompt_a8 : 0;   // it changes only K8 block linears
-        fo.prompt_moe4 = o_.prompt_moe4;
-        fo.prompt_t4x2 = o_.trunk4 != 0 && o_.prompt_t4x2;   // it changes only NVFP4 block linears
-        fo.kv8 = o_.kv8;
-        fo.moe_sparse = o_.moe_sparse;
-        fo.snapshots = o_.cache ? std::clamp(o_.snapshots, 0, 8) : 0;
-        const size_t per_token = Forward::cache_bytes_per_token(fo);
-        // Context auto-fit: weights (and the K8 staging of the load), caches, snapshots and work memory must fit the
-        // free GPU memory less kFitReserve; else the largest context below that fits (a multiple of 4,096, at least
-        // 8,192), or with ctx_strict an error (ctx_fit.h). The reserve covers what the process takes beyond the arena
-        // after this point (kernel code loaded at first use, graph captures, the driver's stack: 0.14-0.21 GiB at
-        // -Best, README "Context"; unified memory keeps kFitUnifiedKeep more for what is not counted there); the
-        // load's staging is freed after the load and stays free as headroom (1 GiB until 2026-12-20, when the dsa stack
-        // fix had freed the 0.9 GiB the driver's stack took of it)
-        {
-            // On unified memory (the DGX Spark) MemAvailable less the pinned host memory the load takes, one pool there,
-            // and less kFitUnifiedKeep; elsewhere what CUDA and the share have free (ctx_fit.h says why)
-            FitMemory fm;
-            fm.unified = gpu::device().unified_memory;
-            fm.share = gpu::device().share_bytes;
-            if (auto used = gpu::adapter_dedicated_used()) fm.used = *used;
-            size_t cf = 0, ct = 0;
-            if (cudaMemGetInfo(&cf, &ct) != cudaSuccess) cf = 0, (void)cudaGetLastError();
-            fm.cuda_free = cf;
-            fm.pinned = plan->pinned_bytes();
-            const uint64_t free_b = o_.test_gpu_free ? o_.test_gpu_free : fit_free(fm);
-            constexpr uint64_t kFitReserve = 512ull << 20;
-            const uint64_t budget = fit_budget(fm, free_b, kFitReserve);   // the plan made below pins the same
-            uint64_t fixed = plan->device_bytes() + plan->stage_bytes();
-            if (auto_chunk) {   // the f16 scratch of a longer chunk: at most (kChunkLong - kChunkShort) rows x 4,096 x 2 bytes more
-                const uint64_t h16_more = h16_chunk ? static_cast<uint64_t>(kChunkLong - kChunkShort) * 4096 * 2 : 0;
-                const auto need_long = [&](int ctx) {
-                    ForwardOptions t = fo;
-                    t.max_chunk = kChunkLong;
-                    t.max_context = ctx;
-                    return fixed + h16_more + Forward::device_bytes(t);
-                };
-                if (fit_long_chunk(fo.max_context, kChunkLongCtx, o_.ctx_strict, budget, need_long)) {
-                    if (h16_chunk) {
-                        po.h16_rows = kChunkLong;
-                        auto p2 = make_plan(o_.model_dir, po);
-                        if (!p2) return ready.set_value(p2.error().message);
-                        plan = std::move(p2);
-                        fixed = plan->device_bytes() + plan->stage_bytes();
-                    }
-                    o_.prompt_chunk = fo.max_chunk = kChunkLong;
-                }
-            }
-            auto need = [&](int ctx) {
-                ForwardOptions t = fo;
-                t.max_context = ctx;
-                return fixed + Forward::device_bytes(t);
-            };
-            const FitChoice fit = fit_context(fo.max_context, budget, fm.unified, o_.ctx_strict, need);
-            if (fit.largest != fo.max_context) {
-                constexpr double kGiB = 1073741824.0;
-                // The figures behind the choice. Unified: MemAvailable, and cudaMemGetInfo's figure beside it, which
-                // leaves the page cache out (issue 8's reports carry both); then the pinned memory taken off it first
-                const std::string source = o_.test_gpu_free ? std::string()
-                                           : fm.used        ? std::format(" (MemAvailable; cudaMemGetInfo {:.2f} GiB)", cf / kGiB)
-                                                            : std::string(" (cudaMemGetInfo: no MemAvailable)");
-                const uint64_t kept = kFitReserve + (fm.unified ? kFitUnifiedKeep : 0);
-                const std::string mem = !fm.unified ? std::format("{:.2f} GiB free", free_b / kGiB)
-                                                    : std::format("{:.2f} GiB free{}, {:.2f} GiB of it for pinned host memory",
-                                                                  free_b / kGiB, source, fm.pinned / kGiB);
-                const std::string why = std::format("{}, {:.1f} GiB kept free; weights {:.2f} GiB with the load's staging {:.2f} GiB, "
-                                                    "caches {} bytes per token x {} slots, snapshots {:.2f} GiB",
-                                                    mem, kept / kGiB, fixed / kGiB, plan->stage_bytes() / kGiB, per_token, o_.slots,
-                                                    static_cast<double>(Forward::snapshot_bytes(fo)) * fo.snapshots * o_.slots / kGiB);
-                if (fit.refuse) {
-                    // what the user can do about it: on Windows the share to set (the bytes in use now plus the start's)
-#ifdef _WIN32
-                    const std::string advice =
-                        std::format("Give the GPU a larger memory share (NVIDIA app > System > Advanced > GPU memory, at least {} GB, "
-                                    "then restart the computer) or close other programs that use the GPU (another Nibbler server?)",
-                                    fit_share_gb(fm.share, free_b, need(fo.max_context) + kept));
-#else
-                    const std::string advice =
-                        fm.unified ? "The GPU and all programs share this computer's memory: close other programs (another Nibbler "
-                                     "server?) and start again"
-                                   : "Close other programs that use the GPU (another Nibbler server?) and start again";
-#endif
-                    const int least = std::min(fo.max_context, kFitMin);
-                    if (!o_.ctx_strict)   // unified memory, not even `least` fits (ctx_fit.h)
-                        return ready.set_value(std::format("not enough free memory for the model: the weights and a context of {} need "
-                                                           "{:.2f} GiB ({}). {}",
-                                                           least, (need(least) + kept + fm.pinned) / kGiB, why, advice));
-                    const std::string largest = fit.largest > 0           ? std::format(": the largest that fits is {}", fit.largest)
-                                                : fo.max_context > kFitMin ? std::format(": not even {} fits", kFitMin)
-                                                                           : std::string();
-                    return ready.set_value(std::format("context {} does not fit the free GPU memory ({}){}; --ctx-strict starts with "
-                                                       "the context asked for or not at all. {}, or ask for a smaller --ctx",
-                                                       fo.max_context, why, largest, advice));
-                }
-                if (fit.largest > 0) {
-                    std::printf("nano engine: context %d does not fit the free GPU memory (%s): context %d\n", fo.max_context,
-                                why.c_str(), fit.context);
-                    std::fflush(stdout);
-                    o_.max_context = fo.max_context = fit.context;
-                }
-            }
+        if (o_.head_screen > 0 && !o_.head8) std::printf("nano engine: head_screen needs head8: off\n");
+        // The memory the fit starts from (ctx_fit.h): what CUDA and the share have free, on unified memory (the DGX
+        // Spark) MemAvailable; fit_start counts the weights, caches, snapshots and work memory into it
+        FitMemory mem;
+        mem.unified = gpu::device().unified_memory;
+        mem.share = gpu::device().share_bytes;
+        if (auto used = gpu::adapter_dedicated_used()) mem.used = *used;
+        size_t cf = 0, ct = 0;
+        if (cudaMemGetInfo(&cf, &ct) != cudaSuccess) cf = 0, (void)cudaGetLastError();
+        mem.cuda_free = cf;
+        auto sf = fit_start(o_, mem);
+        if (!sf) return ready.set_value(sf.error().message);
+        if (!sf->error.empty()) return ready.set_value(sf->error);
+        if (!sf->note.empty()) {
+            std::printf("nano engine: %s\n", sf->note.c_str());
+            std::fflush(stdout);
         }
+        const PlanOptions po = sf->po;
+        const ForwardOptions fo = sf->fo;
+        o_.prompt_chunk = sf->prompt_chunk;
+        o_.max_context = sf->n_ctx;   // kv_pool: what one request can hold (Forward's rows per slot: fo.max_context)
+        pooled_ = fo.kv_pool;
+        Plan plan = std::move(sf->plan);
+        const size_t per_token = Forward::cache_bytes_per_token(fo);
         // the caches grow with context x slots: say what they ask for when the share does not hold them
-        const double cache_gib = static_cast<double>(per_token) * o_.max_context * o_.slots / 1073741824.0;
-        auto arena = gpu::Arena::create(plan->device_bytes() + Forward::device_bytes(fo));
+        const double cache_gib = fo.kv_pool ? static_cast<double>(fo.kv_pool_bytes) / 1073741824.0
+                                            : static_cast<double>(per_token) * o_.max_context * o_.slots / 1073741824.0;
+        auto arena = gpu::Arena::create(plan.device_bytes() + Forward::device_bytes(fo));
         if (!arena)
             return ready.set_value(std::format("{} (weights {:.2f} GiB; caches {:.2f} GiB = context {} x {} slots x {} bytes per token)",
-                                               arena.error().message, plan->device_bytes() / 1073741824.0, cache_gib, o_.max_context,
+                                               arena.error().message, plan.device_bytes() / 1073741824.0, cache_gib, o_.max_context,
                                                o_.slots, per_token));
         auto stream = gpu::Stream::create(dev->priority_greatest);
         if (!stream) return ready.set_value(stream.error().message);
-        auto w = load(std::move(*plan), **arena, stream->get());
+        auto w = load(std::move(plan), **arena, stream->get());
         if (!w) return ready.set_value("load: " + w.error().message);
         auto f = Forward::create(**w, **arena, fo, stream->get());
         if (!f) return ready.set_value(f.error().message);
         F_ = f->get();
         kind_.assign(static_cast<size_t>(o_.slots * F_->snapshots()), kPoint);
+        end_.assign(static_cast<size_t>(o_.slots), KeptEnd{});
         // without them every sampled row is read whole (slow, not wrong): say so and go on. NIBBLER_SAMPLE_HOST=1: the
         // whole rows on purpose (the old path, to compare: with top_p = 1 both choose the same tokens)
         if (std::getenv("NIBBLER_SAMPLE_HOST")) {
@@ -1503,13 +2390,17 @@ private:
             std::printf("nano engine: no pinned memory for the sampler's candidates; sampled rows are read whole\n");
             (void)cudaGetLastError();
         }
+        if (o_.experts_host && !po.experts_host) std::printf("nano engine: experts_host needs moe_sparse and expert_s2: off\n");
+        if (const int he = (*w)->stats.host_experts; he > 0)
+            std::printf("nano engine: experts_host: %d routed experts' codes (%.2f GiB) in pinned host memory, the least chosen first\n", he,
+                        he * static_cast<double>(kExpertCodes) / 1073741824.0);
         std::string t4 = o_.trunk4 ? ", trunk4 " + trunk4_text(o_.trunk4) : std::string();
         if (o_.trunk4 && o_.trunk4_skip) t4 += " (blocks " + blocks_text(o_.trunk4_skip) + " left out)";
         if (o_.trunk4 && !o_.trunk4_file.empty())
             t4 += std::format(" ({} of {} NVFP4 matrices calibrated, from {})", (*w)->stats.t4_file_mats, (*w)->plan().n_q4, o_.trunk4_file);
         const char* a8 = fo.prompt_a8 == 1 ? ", prompt_a8 (scale per row)"
                          : fo.prompt_a8 == 2 ? (kern::prod8g_tma_enabled() ? ", prompt_a8 (scale per 32 values)"
-                                                                           : ", prompt_a8 (scale per 32 values, k8 tma off)")
+                                                                           : ", prompt_a8 (scale per 32 values, no tensor-map encoder: k8 tma off)")
                                              : "";
         if (o_.prompt_a8 > 0 && !o_.trunk8) std::printf("nano engine: prompt_a8 needs trunk8 (it runs K8 block linears): off\n");
         if (o_.prompt_t4x2 && !o_.trunk4) std::printf("nano engine: prompt_t4x2 needs trunk4 (it runs NVFP4 block linears): off\n");
@@ -1520,18 +2411,29 @@ private:
                     fo.prompt_t4x2 ? ", prompt_t4x2" : "", po.expert_s2 ? ", expert_s2" : "",
                     (*w)->stats.total_s, (*arena)->device_used() / 1073741824.0, o_.slots, o_.max_context, per_token, fo.kv8 ? (fo.moe_sparse ? ", kv8, moe_sparse" : ", kv8") : (fo.moe_sparse ? ", moe_sparse" : ""), cache_gib, o_.prompt_chunk, o_.mtp, F_->mtp_hot(), F_->hot_ring(), o_.copy,
                     wide_ == 128 ? " (wide 128)" : wide_ == 64 ? " (wide 64)" : "", o_.cache ? "on" : "off", fo.snapshots, Forward::snapshot_bytes(fo) / 1e6, o_.snap_stride);
+        if (pooled_)
+            std::printf("nano engine: KV pool %.2f GiB for all %d slots (%llu tokens of %zu bytes; one request up to %d, of %d asked for), "
+                        "chunks of %zu MiB\n",
+                        cache_gib, o_.slots, static_cast<unsigned long long>(fo.kv_pool_bytes / per_token), per_token, o_.max_context,
+                        fo.max_context, KvPool::kChunk >> 20);
+        if (corpus_)
+            std::printf("nano engine: copy corpus %d MiB (%.1f MiB of host memory, up to %zu tokens of earlier requests' replies and prompt tails as "
+                        "copy drafts for the others; requests with a cache_salt neither add nor read)\n",
+                        o_.copy_corpus_mib, corpus_->bytes() / 1048576.0, corpus_->capacity());
+        std::fflush(stdout);
         publish();   // before ready: the server reads n_ctx from the first status
         if (graph_mem_) graph_mem(0, 0);
         ready.set_value(std::string());
         const int S = static_cast<int>(slots_.size());
         int rr = 0;   // round robin over the slots that read
+        cost_.slope_cap = step_cost_.slope_cap = pass_cost_.slope_cap = skip_capture_;   // lever 86 (RoundCost::at)
         // NIBBLER_NANO_STEPLOG=<file>: one line per round with its parts' times (diagnostics; off by default)
         FILE* steplog = nullptr;
         if (const char* path = std::getenv("NIBBLER_NANO_STEPLOG"); path && *path) {
             steplog = std::fopen(path, "w");
             if (steplog)
                 std::fprintf(steplog, "t_ms\tround\twall_ms\tjoined\tchunk_slot\tchunk_n\tchunk_ms\tslots\tW\tdraft_ms\tstep_ms\temit_ms\t"
-                                      "captures\tcapture_ms\tfinished\tpublish_ms\ttokens\n");
+                                      "captures\tcapture_ms\tfinished\tpublish_ms\ttokens\tpack\n");
         }
         // NIBBLER_NANO_ROUNDS=<file>: one line per writing slot and round (lever 15's copy-run study, tools/nano/copy_model.py):
         // its window, copy drafts, the proposal, the tokens it kept, the step's rows and the round's time
@@ -1545,13 +2447,25 @@ private:
             std::vector<std::shared_ptr<Job>> got;
             {
                 std::unique_lock lock(mu_);
+                const auto come = [&] { return quit_ || !incoming_.empty(); };
+                // lever 53: a request (or the end) stops a read ahead after the piece that ran
+                if (ahead_slot_ >= 0 && come()) stop_ahead();
                 const auto busy = [&] { return std::any_of(slots_.begin(), slots_.end(), [](const Slot& l) { return l.job != nullptr; }); };
                 if (!busy() && incoming_.empty()) {
                     if (quit_) break;
                     lock.unlock();
                     publish();
                     lock.lock();
-                    cv_.wait(lock, [&] { return quit_ || !incoming_.empty(); });
+                    // lever 53: a queued read ahead starts once the engine has idled read_ahead_ms since the last request
+                    // ended (a client that sends its next request at once never meets one)
+                    if (!ahead_q_.empty() && !come() &&
+                        !cv_.wait_until(lock, idle_from_ + std::chrono::milliseconds(o_.read_ahead_ms), come)) {
+                        lock.unlock();
+                        start_ahead();
+                        lock.lock();
+                        if (ahead_slot_ >= 0 && come()) stop_ahead();
+                    }
+                    if (!busy()) cv_.wait(lock, come);
                     if (quit_) break;
                 }
                 int free_slots = 0;
@@ -1564,123 +2478,143 @@ private:
             const Clock::time_point r0 = Clock::now();
             const Forward::GraphStats g0 = F_->graph_stats();
             const uint64_t e0 = emitted_;
-            int lg_chunk_slot = -1, lg_chunk_n = 0, lg_slots = 0, lg_W = 0, lg_finished = 0;
+            int lg_chunk_slot = -1, lg_chunk_n = 0, lg_slots = 0, lg_W = 0, lg_finished = 0, lg_pack = 0;
             double lg_chunk_ms = 0, lg_draft_ms = 0, lg_step_ms = 0, lg_emit_ms = 0;
             int busy0 = 0;
             for (const Slot& l : slots_) busy0 += l.job ? 1 : 0;
             busy0 += static_cast<int>(got.size());
-            for (auto& j : got) {   // in arrival order, each to the free slot it shares the most with
+            for (size_t g = 0; g < got.size(); ++g) {   // in arrival order, each to the free slot it shares the most with
+                const std::shared_ptr<Job>& j = got[g];
                 Pick p;
                 const int i = choose_slot(*j, p);
                 slots_[static_cast<size_t>(i)].job = j;
-                start_slot(i, p);
+                // kv_pool: the prompt's memory first; without it the job and those behind it wait at the queue's front
+                // (a job alone in an empty pool always fits: submit refused prompts longer than n_ctx)
+                if (pooled_ && !kv_admit(i, *j, p)) {
+                    slots_[static_cast<size_t>(i)].job = nullptr;
+                    const bool alone = std::none_of(slots_.begin(), slots_.end(), [](const Slot& l) { return l.job != nullptr; });
+                    if (alone) {   // nothing will free memory: say so rather than wait for ever
+                        slots_[static_cast<size_t>(i)].job = j;
+                        slots_[static_cast<size_t>(i)].started = true;
+                        finish(i, FinishReason::error, "the KV pool cannot hold this prompt");
+                        continue;
+                    }
+                    std::lock_guard lock(mu_);
+                    for (size_t k = got.size(); k-- > g;) incoming_.push_front(got[k]);
+                    break;
+                }
+                slots_[static_cast<size_t>(i)].wait_from = read_total_;
+                if (!follow(i, p)) start_slot(i, p);   // lever 54: or it waits for a read it shares a long prefix with
             }
             // 2. Cancel flags, latched at the start of the round: nothing more is delivered for them.
             for (int i = 0; i < S; ++i) {
                 const Slot& l = slots_[static_cast<size_t>(i)];
                 if (l.job && (l.job->cancel.load() || stopping_.load())) finish(i, FinishReason::cancelled);
             }
-            // 3. One prompt chunk of one reading slot; its last chunk gives the slot's first token.
-            for (int k = 0; k < S; ++k) {
-                const int i = (rr + k) % S;
+            // 2b. Lever 54: a follower starts once its leader's read stands at its point (the leader's snapshot there
+            // taken now when no chunk has taken it yet), has passed it, or is gone; from what the cache holds then.
+            for (int i = 0; i < S; ++i) {
                 Slot& l = slots_[static_cast<size_t>(i)];
-                if (!l.job || l.state != SlotState::prefill) continue;
+                if (!l.job || l.started) continue;
+                Slot& o = slots_[static_cast<size_t>(l.lead)];
+                const bool same = o.job && o.job->id == l.lead_id && o.state == SlotState::prefill;
+                if (same && o.prefill_done < l.lead_at) continue;
+                if (same && o.prefill_done == l.lead_at &&
+                    !keep_snapshot(l.lead, l.lead_at == static_cast<int>(o.job->ids.size()) - kTailRest ? kTail : kPoint))
+                    finish(l.lead, FinishReason::error, "the engine could not keep a snapshot");
+                l.started = true;
+                start_slot(i, repick(i, *l.job));
+            }
+            // 3a. Exact repeats: the first token from the slot's kept end, the head's pass alone (before any chunk, so a
+            // long read in another slot does not hold it up a round).
+            for (int i = 0; i < S; ++i) {
+                const Slot& l = slots_[static_cast<size_t>(i)];
+                if (l.job && l.state == SlotState::prefill && l.end) answer_end(i);
+            }
+            // 3. One prompt chunk: one reading slot's piece (its last piece gives the slot's first token), and with it
+            // (lever 78, pack_reads) the whole rests of other short reads, packed into the same chunk. Which slot
+            // first: lever 54's rank (next_read), or round robin (NIBBLER_NANO_READ_ORDER=rr).
+            const int first = read_rr_ ? -1 : next_read();
+            for (int k = 0; k < S; ++k) {
+                const int i = first >= 0 ? first : (rr + k) % S;
+                Slot& l = slots_[static_cast<size_t>(i)];
+                if (!l.job || l.state != SlotState::prefill || !l.started) continue;
                 rr = (i + 1) % S;
-                Job& j = *l.job;
-                const int T = static_cast<int>(j.ids.size()), b = l.prefill_done, stride = o_.snap_stride;
-                if (!l.reading) l.read_start = Clock::now(), l.reading = true;
                 const Clock::time_point c0 = Clock::now();
-                int n = std::min(o_.prompt_chunk, T - b);
-                // prompt_budget: while other slots write, a long prompt goes in pieces over rounds (same values: a
-                // row's bits do not depend on where the chunks are cut), so the writers keep stepping
-                if (o_.prompt_budget > 0 &&
-                    std::any_of(slots_.begin(), slots_.end(), [](const Slot& s) { return s.job && s.state == SlotState::decoding; }))
-                    n = std::min(n, o_.prompt_budget);
-                // stride points every snap_stride tokens after the last cut: from a read's start (position 0 or a
-                // snapshot, so at whole chunks: the chunks a read cuts anyway) and from the fork point
-                if (b == l.fork) l.cut = b;
-                const int next = stride > 0 ? l.cut + ((b - l.cut) / stride + 1) * stride : T;
-                if (next < T) n = std::min(n, next - b);
-                if (l.fork > b) n = std::min(n, l.fork - b);
-                // no piece leaves a single row (a chunk, budget or stride cut at T - 1; the fork point lies before it):
-                // the read's last piece has 2 rows at least, so the tail lies inside it or where it starts, as in a
-                // resumed read. A row's bits do not depend on the cut.
-                if (T - b - n == 1) n = n > 2 ? n - 1 : n + 1;
-                // Snapshots (README "Which entry"). Where the chunk starts: the system head end when a cut put it
-                // there; where the read starts (the slot's own position: the end of the last reply, where an edit of
-                // the last message comes back to; a snapshot the read resumed from is there already); stride points
-                // every snap_stride tokens after the last cut and the fork point.
-                const int K = F_->snapshots(), tail = T - kTailRest;
-                const bool last = n == T - b;
-                bool kept = true;
-                if (j.cache) {
-                    if (b == l.sys) kept = keep_snapshot(i, kSys);
-                    if (kept && b > 0 && (b == l.reused || (stride > 0 && (b - l.cut) % stride == 0))) kept = keep_snapshot(i, kPoint);
-                    // a last piece of 2 rows starts at the tail
-                    if (kept && last && b == tail && b != l.sys) kept = keep_snapshot(i, kTail);
-                }
-                // Inside the chunk (Forward::run_snap, no extra pass): the system head end (new conversations behind
-                // the same system prompt and tools), and in the read's last chunk its tail (the same prompt again, or a
-                // next turn whose history leaves the written tokens right after the prompt); with both, the planned
-                // system head end is the guard the tail must not take (it may replace an older tail below it).
-                int k_sys = -1, k_tail = -1;
-                const bool sys_in = j.cache && l.sys > b && l.sys < b + n, tail_in = j.cache && last && tail > b && tail != l.sys;
-                const auto place = [&] {
-                    k_sys = sys_in ? std::max(-1, entry_for(i, l.sys, -1)) : -1;
-                    k_tail = tail_in ? tail_entry(i, tail, k_sys, k_sys) : -1;
-                };
-                if (kept) place();
-                // The last chunk's start when the read has more than one (a prompt that leaves this one inside its last
-                // chunk): kept when nothing inside the chunk takes an entry, else only into an entry those leave empty;
-                // never in place of where the read started (an edit anywhere in this turn comes back to that one).
-                if (kept && j.cache && last && b > l.reused) {
-                    int empty = 0, start = -1;
-                    for (int e = 0; e < K; ++e) {
-                        empty += F_->snap_pos(i, e) < 0 && e != k_sys && e != k_tail;
-                        if (l.reused > 0 && F_->snap_pos(i, e) == l.reused) start = e;
-                    }
-                    if ((k_sys < 0 && k_tail < 0) || empty > 0) {
-                        kept = keep_snapshot(i, kPoint, start);
-                        if (kept) place();   // that snapshot may have taken a planned entry
+                const bool writers = std::any_of(slots_.begin(), slots_.end(), [](const Slot& s) { return s.job && s.state == SlotState::decoding; });
+                // kv_pool: the prompt's rows got their memory at admission (a read ahead at its start) and kv_trim keeps
+                // them; a guard all the same, before the piece's snapshots are planned
+                if (pooled_) {
+                    const int b = l.prefill_done, n = piece_rows(i, writers);
+                    if (F_->kv_room(i) < b + n && !kv_make_room(i, static_cast<int>(l.job->ids.size()) + 1, b + n, -1)) {
+                        finish(i, FinishReason::error, "no cache memory for the prompt");
+                        break;
                     }
                 }
-                if (!kept) {
+                pack_.clear();
+                pack_.emplace_back();
+                if (!plan_read(i, writers, pack_[0])) {
                     finish(i, FinishReason::error, "the engine could not keep a snapshot");
                     break;
                 }
-                std::array<Forward::SnapAt, Forward::kSnapsInChunk> in{};
-                std::array<uint8_t, Forward::kSnapsInChunk> in_kind{};
-                int nin = 0, had = 0;
-                if (k_sys >= 0) in[static_cast<size_t>(nin)] = {k_sys, l.sys - b}, in_kind[static_cast<size_t>(nin++)] = kSys;
-                if (k_tail >= 0) in[static_cast<size_t>(nin)] = {k_tail, tail - b}, in_kind[static_cast<size_t>(nin++)] = kTail;
-                for (int x = 0; x < nin; ++x) {
-                    had += F_->snap_pos(i, in[static_cast<size_t>(x)].k) >= 0;
-                    kind_[static_cast<size_t>(i * K + in[static_cast<size_t>(x)].k)] = in_kind[static_cast<size_t>(x)];
+                if (pack_rows_ > 0 && l.job->rows.empty() && !l.job->ahead) pack_reads(writers);
+                bool ran = true;
+                int rows = 0;
+                if (pack_.size() == 1) {
+                    const ReadPlan& rp = pack_[0];
+                    Job& j = *l.job;
+                    F_->media_rows = j.rows.empty() ? nullptr : j.rows.data() + l.prefill_done;
+                    // run_snap, also without points: every row in the prompt form (run() reads one row as a decode
+                    // step); the read's last piece keeps its end for exact repeats
+                    ran = static_cast<bool>(F_->run_snap(i, std::span<const int32_t>(j.ids.data() + l.prefill_done, static_cast<size_t>(rp.n)),
+                                                         rp.logit_rows, std::span<const Forward::SnapAt>(rp.in.data(), static_cast<size_t>(rp.nin)),
+                                                         rp.keep_end));
+                    F_->media_rows = nullptr;
+                    if (j.ahead && ran) {   // lever 53: the piece's own time, the longest a request that comes now waits
+                        ran = cudaStreamSynchronize(F_->stream()) == cudaSuccess;
+                        const double ms = ms_between(c0, Clock::now());
+                        ++ahead_pieces_;
+                        ahead_piece_max_ = std::max(ahead_piece_max_, ms);
+                        cstats_.ahead_part_max_ms = std::max(cstats_.ahead_part_max_ms, ms);
+                    }
+                } else {
+                    pieces_.clear();
+                    for (const ReadPlan& rp : pack_) {
+                        const Slot& q = slots_[static_cast<size_t>(rp.i)];
+                        pieces_.push_back({rp.i, std::span<const int32_t>(q.job->ids.data() + q.prefill_done, static_cast<size_t>(rp.n)),
+                                           rp.logit_rows, std::span<const Forward::SnapAt>(rp.in.data(), static_cast<size_t>(rp.nin)), rp.keep_end});
+                    }
+                    ran = static_cast<bool>(F_->run_packed(pieces_));
+                    ++pstats_.chunks, pstats_.pieces += static_cast<int64_t>(pack_.size());
+                    if (slot_trace_) {
+                        std::string t;
+                        for (const ReadPlan& rp : pack_) t += std::format(" {}:{}", rp.i, rp.n);
+                        std::printf("nano read: one chunk for %zu reads (slot:rows%s), %.1f ms; packed chunks %lld, pieces %lld\n", pack_.size(),
+                                    t.c_str(), ms_between(c0, Clock::now()), static_cast<long long>(pstats_.chunks),
+                                    static_cast<long long>(pstats_.pieces));
+                    }
                 }
-                // the head only for the prompt's last row (about 6 ms a chunk)
-                F_->media_rows = j.rows.empty() ? nullptr : j.rows.data() + l.prefill_done;
-                const std::span<const int32_t> rows(j.ids.data() + l.prefill_done, static_cast<size_t>(n));
-                const int logit_rows = l.prefill_done + n == T ? 1 : 0;
-                // run_snap, also without points: every row in the prompt form (run() reads one row as a decode step)
-                const bool ran = static_cast<bool>(F_->run_snap(i, rows, logit_rows, std::span<const Forward::SnapAt>(in.data(), static_cast<size_t>(nin))));
-                F_->media_rows = nullptr;
-                if (!ran) {
-                    finish(i, FinishReason::error, "the forward pass failed while reading the prompt");
-                    break;
+                std::vector<int> ended;
+                for (const ReadPlan& rp : pack_) {
+                    rows += rp.n;
+                    if (!ran) finish(rp.i, FinishReason::error, "the forward pass failed while reading the prompt");
+                    else if (read_done(rp)) ended.push_back(rp.i);
                 }
-                cstats_.snapshots_taken += nin, cstats_.snapshots_thinned += had;
-                l.prefill_done += n;
-                l.read_ms = ms_between(l.read_start, Clock::now());
-                Progress pr;
-                pr.total = T, pr.cached = l.reused, pr.processed = l.prefill_done, pr.ms = l.read_ms;
-                j.sink->progress(pr);
-                if (l.prefill_done == T) {
-                    l.prompt_ms = l.read_ms;
-                    const int who = i;
-                    choose_and_emit(std::span<const int>(&who, 1));   // the prompt's last row: position pos - 1
-                }
-                lg_chunk_slot = i, lg_chunk_n = n, lg_chunk_ms = ms_between(c0, Clock::now());
+                if (ran && pack_.size() > 1 && o_.test_pack) o_.test_pack(static_cast<int>(pack_.size()), rows);
+                // the prompts' last rows (position pos - 1 of each slot), the logits rows in the pieces' order
+                if (!ended.empty()) choose_and_emit(ended);
+                lg_chunk_slot = i, lg_chunk_n = rows, lg_chunk_ms = ms_between(c0, Clock::now());
+                lg_pack = pack_.size() > 1 ? static_cast<int>(pack_.size()) : 0;
                 break;
+            }
+            // 4a. kv_pool: every writer's memory for its next round (its widest window, kKvAhead more); a writer the full
+            // pool leaves no row for ends here, as at the end of the context
+            for (int i = 0; pooled_ && i < S; ++i) {
+                const Slot& l = slots_[static_cast<size_t>(i)];
+                if (!l.job || l.state != SlotState::decoding) continue;
+                const int pos = F_->pos(i), wide = pos + F_->max_window() + 1;
+                if (F_->kv_room(i) >= std::min(F_->max_context(), wide)) continue;
+                if (!kv_make_room(i, wide + kKvAhead, pos + 1, -1)) finish(i, FinishReason::length);
             }
             // 4. One decode step for every writing slot.
             std::vector<int> who;
@@ -1706,7 +2640,7 @@ private:
                 // text repeats verifies a copy window of its own width instead
                 const auto t0 = Clock::now();
                 int W = o_.mtp + 1;
-                for (int i : who) W = std::min(W, o_.max_context - F_->pos(i));
+                for (int i : who) W = std::min(W, lim(i) - F_->pos(i));
                 const int N = W - 1;
                 const size_t ns = who.size();
                 drafts_.assign(ns * static_cast<size_t>(N), 0);
@@ -1727,17 +2661,19 @@ private:
                         const int i = who[k];
                         Slot& l = slots_[static_cast<size_t>(i)];
                         if (l.forced_left() == 0)
-                            avail_[k] = copy_propose(l, N > 0 ? drafts_[k * N] : -1, o_.max_context - F_->pos(i) - 1, n_mtp, copy_buf_.data() + k * cw);
+                            avail_[k] = copy_propose(l, N > 0 ? drafts_[k * N] : -1, lim(i) - F_->pos(i) - 1, n_mtp, copy_buf_.data() + k * cw);
                     }
                     if (o_.copy > 0) choose_widths(who, Wc);
                 };
                 if (aut) depth_start(who, N);
                 const Clock::time_point d0 = Clock::now();
+                const long long cap0 = F_->graph_stats().captures;   // lever 86: captures before the draft and the step
                 bool ok = o_.mtp == 0 ||
                           static_cast<bool>(aut ? F_->draft(who, ids, N, drafts_, dprob_,
                                                             [&](int s, int k, float p) { return depth_more(who, s, k, p, plan_copies); }, dmade_)
                                                 : F_->draft(who, ids, N, drafts_));
                 const Clock::time_point d1 = Clock::now();
+                const long long cap1 = F_->graph_stats().captures;
                 lg_draft_ms = ms_between(d0, d1);
                 if (ok && o_.test_drafts && N > 0)
                     for (size_t k = 0; k < ns; ++k) {
@@ -1777,9 +2713,11 @@ private:
                     for (size_t k = 0; k < ns; ++k) before[k] = slots_[static_cast<size_t>(who[k])].generated;
                     choose_and_emit(who, wins_, fed_, copy_d_);
                     lg_emit_ms = ms_between(d2, Clock::now());
-                    cost_.add(static_cast<int>(rows_.size()), ms_between(d0, Clock::now()));
+                    // lever 86: a round whose draft or step captured a graph is no measure of its rows (measured())
+                    const bool clean = measured(cap0);
+                    if (clean) cost_.add(static_cast<int>(rows_.size()), ms_between(d0, Clock::now()));
                     if (aut) {   // the verify step by its rows; the rate of rounds without a copy window
-                        step_cost_.add(static_cast<int>(rows_.size()), lg_step_ms);
+                        if (measured(cap1)) step_cost_.add(static_cast<int>(rows_.size()), lg_step_ms);
                         bool copied = false;
                         int64_t gained = 0;
                         for (size_t k = 0; k < ns; ++k) {
@@ -1787,7 +2725,7 @@ private:
                             const Slot& l = slots_[static_cast<size_t>(who[k])];
                             gained += l.job ? l.generated - before[k] : 1;
                         }
-                        if (!copied) rate_tok_ = 0.98 * rate_tok_ + static_cast<double>(gained), rate_ms_ = 0.98 * rate_ms_ + ms_between(t0, Clock::now());
+                        if (!copied && clean) rate_tok_ = 0.98 * rate_tok_ + static_cast<double>(gained), rate_ms_ = 0.98 * rate_ms_ + ms_between(t0, Clock::now());
                     }
                     if (rounds_log_) {
                         const double ms = ms_between(t0, Clock::now());
@@ -1810,6 +2748,8 @@ private:
                     }
                 }
             }
+            // lever 78: what the writers' part of a round costs (a read left out of a pack waits for one more)
+            if (lg_slots > 0 && lg_step_ms > 0) writer_ms_ = 0.8 * writer_ms_ + 0.2 * (lg_draft_ms + lg_step_ms + lg_emit_ms);
             ++round_;
             const Clock::time_point p0 = Clock::now();
             publish();
@@ -1820,11 +2760,11 @@ private:
                 for (const Slot& l : slots_) busy1 += l.job ? 1 : 0;
                 lg_finished = busy0 - busy1;
                 const Forward::GraphStats& g1 = F_->graph_stats();
-                std::fprintf(steplog, "%.1f\t%llu\t%.2f\t%d\t%d\t%d\t%.2f\t%d\t%d\t%.2f\t%.2f\t%.2f\t%lld\t%.1f\t%d\t%.2f\t%llu\n",
+                std::fprintf(steplog, "%.1f\t%llu\t%.2f\t%d\t%d\t%d\t%.2f\t%d\t%d\t%.2f\t%.2f\t%.2f\t%lld\t%.1f\t%d\t%.2f\t%llu\t%d\n",
                              ms_between(log0, r0), static_cast<unsigned long long>(round_), ms_between(r0, r1), static_cast<int>(got.size()),
                              lg_chunk_slot, lg_chunk_n, lg_chunk_ms, lg_slots, lg_W, lg_draft_ms, lg_step_ms, lg_emit_ms,
                              g1.captures - g0.captures, g1.capture_ms - g0.capture_ms, lg_finished, ms_between(p0, r1),
-                             static_cast<unsigned long long>(emitted_ - e0));
+                             static_cast<unsigned long long>(emitted_ - e0), lg_pack);
                 std::fflush(steplog);
             }
         }
@@ -1866,7 +2806,9 @@ private:
     std::vector<Slot> slots_;
     std::vector<Cached> cached_;
     std::vector<uint8_t> kind_;   // [slots][snapshots]: what the entry holds (kPoint, kTail, kSys), while it holds one
+    std::vector<KeptEnd> end_;    // [slots]: exact repeats, the end each slot's last read kept while it is valid
     CacheStatus cstats_;     // the cache's running counts (lookups, hits, evictions, snapshots taken)
+    bool pooled_ = false;    // kv_pool: the caches are one pool (Forward::kv_grow / kv_shrink, the methods kv_*)
     // NIBBLER_GRAPH_MEM=1 (development, as src/gpu's for the Qwen engine): one stderr line whenever the driver's
     // per-thread stack limit (cudaLimitStackSize: grown at a launch to the largest stack a kernel needs, for every
     // thread of the GPU at once, 72 KiB per byte) or the free GPU memory (graph captures, ...) changed by 16 MiB or
@@ -1890,12 +2832,24 @@ private:
     uint64_t emitted_ = 0;   // tokens delivered so far (the step log)
     // ThinkControl honoured (EngineOptions::think_control; NIBBLER_THINK_CONTROL=0 turns it off, to compare)
     const bool think_ = o_.think_control && !(std::getenv("NIBBLER_THINK_CONTROL") && std::getenv("NIBBLER_THINK_CONTROL")[0] == '0');
+    const bool repeat_ = repeat_of(o_);   // exact repeats
+    // lever 53, read ahead: on (read_ahead_of), the replies queued, the one running (slot, its job, when it started, its
+    // pieces and the longest), when the last request ended
+    const bool ahead_on_ = read_ahead_of(o_);
+    std::deque<AheadJob> ahead_q_;
+    AheadJob ahead_cur_;
+    int ahead_slot_ = -1;
+    Clock::time_point ahead_t0_, idle_from_;
+    int ahead_pieces_ = 0;
+    double ahead_piece_max_ = 0;
+    NullSink null_sink_;
     Sampler sampler_;
     std::vector<float> row_ = std::vector<float>(kVocab);
     CandBuffers cand_;
     std::vector<unsigned char> cand_slot_;
     std::vector<int32_t> greedy_, ids_, drafts_;
     std::vector<TokenInfo> infos_;
+    CallTrack place_;                                 // choose_and_emit: a slot's place stepped over its round's tokens
     std::vector<int> row0_, dr0_, wins_, copy_d_;    // a round's windows: first rows, first drafts, widths, copy drafts
     std::vector<int32_t> rows_, fed_, copy_buf_;      // its rows' ids, the drafts fed, the slots' copy proposals (copy each)
     std::vector<int> avail_;                          // drafts in each slot's copy proposal (0: none)
@@ -1919,54 +2873,87 @@ private:
     std::vector<int> dtest_;   // EngineOptions::test_depth's depth per slot of the round (-1: the policy's)
     int dpass_k_ = -1, dpass_n_ = 0, drows_ = 0;
     Clock::time_point dcb_;
+    long long dcap_ = 0;   // lever 86: graph captures when dcb_ was taken
+    // lever 86: cost tables without the rounds and passes that captured a graph (measured(); NIBBLER_NANO_CAPTURE_SKIP=0 off)
+    const bool skip_capture_ = !(std::getenv("NIBBLER_NANO_CAPTURE_SKIP") && std::getenv("NIBBLER_NANO_CAPTURE_SKIP")[0] == '0');
     struct DCand {
         double c;
         int s, j;
     };
     std::vector<DCand> dcand_;
-    // copy acceptance per draft by match length, all slots together: drafts kept and windows refused (start 4 : 1)
-    std::array<double, kCopyBuckets> copy_kept_w_ = {4, 4, 4, 4, 4}, copy_refused_w_ = {1, 1, 1, 1, 1};
+    // copy acceptance per draft by match length, all slots together: drafts kept and windows refused (start 4 : 1). By
+    // source (levers 83-85; [0] the slot's text, [k + 1] view k), as runs_: a view of a file rewritten whole holds far
+    // longer than a text copy or a patch's lines. With one table a text copy that breaks at every line (an edit's
+    // functions written dedented) was priced by the views' runs (a replay: 1,402 drafts offered, 243 kept), with one
+    // for all views a patch by the rewrites' runs before it (660 offered, 88 kept). [kCorpusSource]: the copy corpus
+    // (lever 75), whose copies of another request's text hold as long as that request's reply goes on as this one
+    static constexpr size_t kCopySources = kCopySourceCount;
+    std::array<std::array<double, kCopyBuckets>, kCopySources> copy_kept_w_ = [] {
+        std::array<std::array<double, kCopyBuckets>, kCopySources> a;
+        for (auto& t : a) t.fill(4);
+        return a;
+    }();
+    std::array<std::array<double, kCopyBuckets>, kCopySources> copy_refused_w_ = [] {
+        std::array<std::array<double, kCopyBuckets>, kCopySources> a;
+        for (auto& t : a) t.fill(1);
+        return a;
+    }();
     const bool rule_double_ = std::getenv("NIBBLER_NANO_COPY_RULE") && std::string_view(std::getenv("NIBBLER_NANO_COPY_RULE")) == "double";
     const bool pow2d_ = std::getenv("NIBBLER_NANO_COPY_POW2D") && std::getenv("NIBBLER_NANO_COPY_POW2D")[0] == '1';
-    // lever 15: wide copy windows' rows (0 off), the most drafts a proposal holds, a step's rows at most (every slot's
-    // widest narrow window, or one wide window), the copy runs seen end
-    const int wide_ = o_.copy > 0 ? o_.copy_wide : 0;
-    const int copy_max_ = std::max(o_.copy, wide_ > 0 ? wide_ - 1 : 0);
-    const int step_rows_ = std::min(kCandMaxRows, std::max(o_.slots * (std::max(o_.mtp, o_.copy) + 1), wide_));
-    CopyRuns runs_;
+    // lever 15: wide copy windows' rows (0 off), the most drafts a proposal holds, a step's rows at most (wide_of and
+    // the others above, which fit_start sizes the step with), the copy runs seen end
+    const int wide_ = wide_of(o_);
+    const int copy_max_ = copy_max_of(o_);
+    const int step_rows_ = step_rows_of(o_);
+    std::array<CopyRuns, kCopySources> runs_;   // by source as copy_kept_w_
     bool trace_ = std::getenv("NIBBLER_NANO_COPY_TRACE") != nullptr;   // a line per request on its copy rounds
+    const bool hot_trace_ = std::getenv("NIBBLER_NANO_HOT_TRACE") != nullptr;   // a line per request on the hot ring (46d)
+    const unsigned views_ = copy_views_from_env();   // levers 83-85: the copy views made (kView*; with o_.tokenizer)
+    // their pieces as made before (any submit thread): a conversation's next turn makes only its new pieces' views
+    ViewCache view_cache_{std::max<size_t>(size_t{1} << 20, 8 * static_cast<size_t>(o_.max_context))};
+    // lever 75: the copy corpus (EngineOptions::copy_corpus_mib; null: off), written in finish() and read in
+    // copy_propose, both on the launch thread
+    std::unique_ptr<CopyCorpus> corpus_ = o_.copy_corpus_mib > 0 ? std::make_unique<CopyCorpus>(int64_t{o_.copy_corpus_mib} << 20) : nullptr;
     FILE* rounds_log_ = nullptr;   // NIBBLER_NANO_ROUNDS: a line per writing slot and round
     // choose_slot: a takeover's loss counts this many times against its reuse (EngineOptions::slot_keep, < 0:
     // NIBBLER_NANO_SLOT_PICK, else kSlotKeep; 0: the earlier rule). NIBBLER_NANO_SLOT_TRACE: a line per request
     const int slot_keep_ = o_.slot_keep >= 0 ? o_.slot_keep
                            : std::getenv("NIBBLER_NANO_SLOT_PICK") ? std::max(0, std::atoi(std::getenv("NIBBLER_NANO_SLOT_PICK"))) : kSlotKeep;
     const bool slot_trace_ = std::getenv("NIBBLER_NANO_SLOT_TRACE") != nullptr;
+    // lever 54: the read order (EngineOptions::read_order; round robin with NIBBLER_NANO_READ_ORDER=rr), prompt rows
+    // read in all (the ranks' clock)
+    const bool read_rr_ = o_.read_order >= 0 ? o_.read_order == 0
+                                             : std::getenv("NIBBLER_NANO_READ_ORDER") && std::string_view(std::getenv("NIBBLER_NANO_READ_ORDER")) == "rr";
+    int64_t read_total_ = 0;
+    // lever 78: a packed chunk's rows at most (EngineOptions::pack; 0: no packing), the round's pieces and the
+    // Forward's view of them, the writers' part of a round (pack_reads' price of a read left out), packed chunks and
+    // their pieces so far
+    const int pack_rows_ = [this] {
+        int v = o_.pack;
+        if (v < 0) {
+            const char* e = std::getenv("NIBBLER_NANO_PACK");
+            v = e && *e ? std::max(0, std::atoi(e)) : 1;
+        }
+        return v == 1 ? std::numeric_limits<int>::max() : v;   // 1: on, up to the chunk
+    }();
+    std::vector<ReadPlan> pack_;
+    std::vector<Forward::Piece> pieces_;
+    double writer_ms_ = 25.0;
+    struct PackStats {
+        int64_t chunks = 0, pieces = 0;
+    } pstats_;
 };
 
 }  // namespace
 
 Result<std::unique_ptr<Engine>> open_engine(const EngineOptions& options) {
-    EngineOptions o = options;
-    o.max_context = std::clamp(o.max_context, 2, 1 << 21);
-    o.prompt_chunk = o.prompt_chunk <= 0 ? 0 : std::min(o.prompt_chunk, 16384);   // 0: auto (run())
-    o.slots = std::clamp(o.slots, 1, 32);
-    o.snapshots = std::clamp(o.snapshots, 0, 8);
-    o.snap_stride = std::max(0, o.snap_stride);
-    o.prompt_a8 = std::clamp(o.prompt_a8, 0, 2);
-    o.copy = o.copy < kCopyMin ? 0 : std::min(o.copy, 32);
-    // wide copy windows: 64 or 128 rows, after a confirmed copy (windows of 16+ rows)
-    o.copy_wide = o.copy <= kConfirmDrafts ? 0 : o.copy_wide >= 128 ? 128 : o.copy_wide >= 64 ? 64 : 0;
-    // every row of a step gets its sampler candidates on the GPU (sample_dev.h): the windows of all slots must fit
-    if (const int cap = kCandMaxRows / o.slots - 1; o.copy > cap) {
-        std::printf("nano engine: copy %d with %d slots is more rows per step than %d: copy %d\n", o.copy, o.slots, kCandMaxRows, cap);
-        o.copy = cap < kCopyMin ? 0 : cap;
-    }
+    std::string note;
+    const EngineOptions o = normalized(options, &note);
+    if (!note.empty()) std::printf("nano engine: %s\n", note.c_str());
     auto e = std::make_unique<NanoEngine>(o);
     FP4_TRY(e->start());
     return std::unique_ptr<Engine>(std::move(e));
 }
-
-bool k8_tma_enabled() { return kern::prod8g_tma_enabled(); }
 
 Result<std::unique_ptr<Engine>> open_engine(const Settings& s) {
     EngineOptions o;
@@ -1976,6 +2963,62 @@ Result<std::unique_ptr<Engine>> open_engine(const Settings& s) {
     if (s.slots > 0) o.slots = s.slots;
     if (s.snap_stride > 0) o.snap_stride = s.snap_stride;
     return open_engine(o);
+}
+
+Result<StartPlan> plan_start(const EngineOptions& options, const FitMemory& m) {
+    const EngineOptions o = normalized(options, nullptr);
+    auto sf = fit_start(o, m);
+    if (!sf) return std::unexpected(sf.error());
+    const ForwardOptions& fo = sf->fo;
+    StartPlan p;
+    p.asked = o.max_context;
+    p.context = sf->n_ctx;
+    p.slots = o.slots;
+    p.snapshots = fo.snapshots;
+    p.prompt_chunk = sf->prompt_chunk;
+    p.free = sf->free;
+    p.kept = sf->kept;
+    p.weights = sf->plan.device_bytes();
+    p.stage = sf->plan.stage_bytes();
+    p.engine = Forward::device_bytes(fo);
+    p.per_token = Forward::cache_bytes_per_token(fo);
+    p.kv = p.per_token * static_cast<uint64_t>(fo.max_context) * static_cast<uint64_t>(o.slots);
+    p.kv_tokens = static_cast<uint64_t>(fo.max_context) * static_cast<uint64_t>(o.slots);
+    if (fo.kv_pool) {   // the pool is not in device_bytes: the engine's buffers with it, as the fixed caches were
+        p.kv_pool = true;
+        p.kv = sf->pool;
+        p.kv_tokens = sf->pool / p.per_token;
+        p.engine += sf->pool;
+    }
+    p.slot_state = static_cast<uint64_t>(Forward::snapshot_bytes(fo)) * static_cast<uint64_t>(fo.snapshots) * static_cast<uint64_t>(o.slots);
+    ForwardOptions step = fo;   // a decode step's work memory: the chunk's beyond it is the prompt's
+    step.max_chunk = 1;
+    const uint64_t engine_step = Forward::device_bytes(step) + (fo.kv_pool ? sf->pool : 0);
+    p.prompt = p.engine > engine_step ? p.engine - engine_step : 0;
+    p.pinned = sf->plan.pinned_bytes();
+    p.pinned_tables = sf->plan.mapped_bytes();
+    if (sf->plan.r_hcodes != Plan::kNone) p.pinned_experts = sf->plan.regions[sf->plan.r_hcodes].bytes;
+    const auto need = [&](int ctx) {
+        ForwardOptions t = fo;
+        t.max_context = ctx;
+        const uint64_t pool = t.kv_pool ? KvPool::chunks_for(Forward::kv_layout(t), o.ctx_strict ? ctx : std::min(ctx, kFitMin)) * KvPool::kChunk : 0;
+        return sf->fixed + Forward::device_bytes(t) + pool + sf->kept;
+    };
+    p.least_need = need(o.ctx_strict ? o.max_context : std::min(o.max_context, kFitMin));
+    p.asked_need = need(o.max_context);
+    p.error = sf->error;
+    p.note = sf->note;
+    p.ok = p.error.empty();
+    // Nothing fits and the start goes on with the context asked for (Windows, WSL; ctx_fit.h): Arena::create then
+    // tests the device block alone against what is free
+    if (p.ok && sf->fit.largest == 0 && p.weights + p.engine > sf->free) {
+        constexpr double kGiB = 1073741824.0;
+        p.ok = false;
+        p.error = std::format("not enough GPU memory: the model needs {:.1f} GiB of GPU memory with a context of {}, but only "
+                              "{:.1f} GiB are free",
+                              (p.weights + p.engine) / kGiB, p.context, sf->free / kGiB);
+    }
+    return p;
 }
 
 }  // namespace fp4::nano

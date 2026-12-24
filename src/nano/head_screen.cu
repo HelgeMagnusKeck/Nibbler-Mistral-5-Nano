@@ -5,7 +5,9 @@
 
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 #include "src/load/fragment.h"
 #include "src/nano/convert.h"
@@ -55,13 +57,47 @@ __device__ double block_sum(double x, double* sh) {
     return s;
 }
 
-// Row v: the NVFP4 blocks of its K8 values (codes and scale bytes in fragment order) and E_v (head_screen.h).
+// The int4 screen's scale2 (lever 92): its largest block gets the scale 112 for levels up to 7.5 s (kern/prod's int4
+// decode needs scales of at most 125). 112 = 448 / 4: the study's scales (448 at the top) two binades lower, the same
+// values times scale2 for every block above E4M3's subnormals (2^-6, 13 binades below the top).
+__host__ __device__ inline float int4_scale2(float amax) { return amax > 0.f ? amax / 840.f : 1.f; }
+
+// One int4 block of 16 values (the lever 8 study's quantizer): for f = 0.7, 0.8, 0.9, 1 the scale byte e4m3(f amax /
+// 7.5 / scale2) (at most 112: 0x6E) and codes u = clamp(floor(x / s), -8, 7) + 8, the nearest mid-rise levels
+// (u - 7.5) s; the f of least squared error, the first of equals. Returns the scale byte; u[j] the codes (8 under a
+// zero scale: value 0).
+__device__ uint8_t int4_block(const float x[16], float scale2, uint32_t u[16]) {
+    float a = 0.f;
+    for (int j = 0; j < 16; ++j) a = fmaxf(a, fabsf(x[j]));
+    uint8_t best = 0;
+    float best_err = INFINITY;
+    for (int i = 0; i < 4; ++i) {
+        const float f = 0.7f + 0.1f * static_cast<float>(i);
+        const uint8_t b = static_cast<uint8_t>(min(static_cast<int>(e4m3_rn(f * a / 7.5f / scale2)), 0x6E));
+        const float sv = e4m3_value(b) * scale2;
+        float err = 0.f;
+        for (int j = 0; j < 16; ++j) {
+            const float c = sv > 0.f ? fminf(fmaxf(floorf(x[j] / sv), -8.f), 7.f) : 0.f;
+            const float d = x[j] - (c + 0.5f) * sv;
+            err = err + d * d;
+        }
+        if (err < best_err) best_err = err, best = b;
+    }
+    const float sv = e4m3_value(best) * scale2;
+    for (int j = 0; j < 16; ++j)
+        u[j] = sv > 0.f ? static_cast<uint32_t>(fminf(fmaxf(floorf(x[j] / sv), -8.f), 7.f) + 8.f) : 8u;
+    return best;
+}
+
+// Row v: the screen blocks of its K8 values (codes and scale bytes in fragment order) and E_v (head_screen.h). NVFP4,
+// or with I4 the int4 levels (kern/prod WFmt::int4: a code word's values 2p, 2p + 1 at its nibbles p, 4 + p).
+template <bool I4>
 __global__ void __launch_bounds__(kBlocks16) build_kernel(const uint8_t* __restrict__ w, const float* __restrict__ scale,
                                                           const unsigned* amax_bits, uint8_t* __restrict__ codes,
                                                           uint8_t* __restrict__ scales, float* __restrict__ bound, float* scale2_out) {
     __shared__ double sh[kBlocks16 / 32];
     const int v = blockIdx.x, t = threadIdx.x;
-    const float scale2 = nvfp4_scale2(__uint_as_float(*amax_bits));
+    const float scale2 = I4 ? int4_scale2(__uint_as_float(*amax_bits)) : nvfp4_scale2(__uint_as_float(*amax_bits));
     if (v == 0 && t == 0) *scale2_out = scale2;
     const float s = scale[v];
     const uint4 u = *reinterpret_cast<const uint4*>(w + kern::k8_offset(v, 16 * t, kDim));
@@ -72,17 +108,23 @@ __global__ void __launch_bounds__(kBlocks16) build_kernel(const uint8_t* __restr
         q[j] = static_cast<int>((b[j >> 2] >> (8 * (j & 3))) & 255u) - 128;   // excess-128 (k8.h)
         x[j] = static_cast<float>(q[j]) * s;
     }
-    uint32_t c[2];
-    const uint8_t sb = nvfp4_block(x, scale2, true, c);
+    uint32_t c[2] = {0, 0}, u4[16] = {};
+    uint8_t sb;
+    if constexpr (I4) {
+        sb = int4_block(x, scale2, u4);
+        for (int j = 0; j < 16; ++j) c[j >> 3] |= u4[j] << ((j & 1) ? 16 + 2 * (j & 6) : 2 * (j & 6));
+    } else {
+        sb = nvfp4_block(x, scale2, true, c);
+    }
     scales[load::frag_scale_byte(static_cast<uint32_t>(v), static_cast<uint32_t>(t), kDim)] = sb;
     *reinterpret_cast<uint32_t*>(codes + load::frag_code_word(static_cast<uint32_t>(v), 8u * t, kDim)) = c[0];
     *reinterpret_cast<uint32_t*>(codes + load::frag_code_word(static_cast<uint32_t>(v), 8u * t + 4u, kDim)) = c[1];
-    // exact values in double: w8 = s q (the K8 product's real value), w4 = e2m1 e4m3 scale2 (the screen's)
+    // exact values in double: w8 = s q (the K8 product's real value), w4 = e2m1 (or u - 7.5) e4m3 scale2 (the screen's)
     const double sv = static_cast<double>(e4m3_value(sb)) * static_cast<double>(scale2);
     double r2 = 0.0, a2 = 0.0, b2 = 0.0;
     for (int j = 0; j < 16; ++j) {
         const double w8 = static_cast<double>(q[j]) * static_cast<double>(s);
-        const double w4 = static_cast<double>(e2m1_value((c[j >> 3] >> (4 * (j & 7))) & 15u)) * sv;
+        const double w4 = (I4 ? static_cast<double>(u4[j]) - 7.5 : static_cast<double>(e2m1_value((c[j >> 3] >> (4 * (j & 7))) & 15u))) * sv;
         r2 += (w8 - w4) * (w8 - w4), a2 += w8 * w8, b2 += w4 * w4;
     }
     r2 = block_sum(r2, sh);
@@ -315,7 +357,15 @@ __global__ void scatter_kernel(const float* __restrict__ z, const int32_t* __res
 
 size_t head_screen_bytes() { return kWordsAt + 256; }
 
-cudaError_t head_screen_build(const kern::K8Matrix& head, void* region, HeadScreen& out, cudaStream_t s) {
+bool head_screen_int4() {
+    static const bool i4 = [] {
+        const char* v = std::getenv("NIBBLER_NANO_SCREEN_I4");
+        return !(v && v[0] == '0');
+    }();
+    return i4;
+}
+
+cudaError_t head_screen_build(const kern::K8Matrix& head, void* region, HeadScreen& out, cudaStream_t s, bool i4) {
     if (head.M != kVocab || head.K != kDim || !head.w || !head.scale || !region) return cudaErrorInvalidValue;
     auto* base = static_cast<uint8_t*>(region);
     auto* words = reinterpret_cast<unsigned*>(base + kWordsAt);   // [0] amax bits, [1] scale2
@@ -323,18 +373,38 @@ cudaError_t head_screen_build(const kern::K8Matrix& head, void* region, HeadScre
     if (e != cudaSuccess) return e;
     amax_kernel<<<kVocab, kBlocks16, 0, s>>>(head.w, head.scale, words);
     if ((e = cudaGetLastError()) != cudaSuccess) return e;
-    build_kernel<<<kVocab, kBlocks16, 0, s>>>(head.w, head.scale, words, base, base + kCodes, reinterpret_cast<float*>(base + kBoundAt),
-                                              reinterpret_cast<float*>(words + 1));
+    const kern::WFmt fmt = i4 ? kern::WFmt::int4 : kern::WFmt::nvfp4;
+    auto* bound = reinterpret_cast<float*>(base + kBoundAt);
+    auto* scale2_out = reinterpret_cast<float*>(words + 1);
+    if (i4) build_kernel<true><<<kVocab, kBlocks16, 0, s>>>(head.w, head.scale, words, base, base + kCodes, bound, scale2_out);
+    else build_kernel<false><<<kVocab, kBlocks16, 0, s>>>(head.w, head.scale, words, base, base + kCodes, bound, scale2_out);
     if ((e = cudaGetLastError()) != cudaSuccess) return e;
     float scale2 = 0.f;
     if ((e = cudaMemcpyAsync(&scale2, words + 1, 4, cudaMemcpyDeviceToHost, s)) != cudaSuccess) return e;
     if ((e = cudaStreamSynchronize(s)) != cudaSuccess) return e;
-    out.m = kern::ProdMatrix{kern::WFmt::nvfp4, kVocab, kDim, kern::prod_chains(kern::WFmt::nvfp4, kVocab, kDim), base, base + kCodes, scale2};
+    out.m = kern::ProdMatrix{fmt, kVocab, kDim, kern::prod_chains(fmt, kVocab, kDim), base, base + kCodes, scale2};
     out.bound = reinterpret_cast<const float*>(base + kBoundAt);
     return cudaSuccess;
 }
 
 namespace k {
+
+// lab/screenrows (best of 10, one process, ms; NVFP4, prod_rows before): 17-32 rows prod() with 4 steps per load, 1.80
+// against 1.84 at 32 (equal at 17-24); 33-64 the 128 x 64 tiles, 1.82-2.03 against 2.87-3.06 (prod_rows pads every count
+// to 128 columns of 64 x 128 tiles); 65-96 the 256 x 96 tiles, 2.13-2.31 against 3.10-3.31; 97-128 256 x 128, 2.65-2.79
+// against 3.26-3.43; above 128 rows 256 x 96 again in 2 or 3 column passes (144-192 rows 3.77-3.89 against 6.29-6.31,
+// 224-264 5.45-5.55 against 6.43-9.33). Every form gave prod()'s bits at every count tried. The int4 screen takes the
+// same forms: as fast to 64 rows, 0-7 % slower above (its decode has one more operation a pair).
+cudaError_t screen_product(const HeadScreen& hs, const uint16_t* x16, int n, float* y, int ldy, cudaStream_t s) {
+    static const bool on = [] {
+        const char* e = std::getenv("NIBBLER_NANO_SCREEN_ROWS");
+        return !(e && e[0] == '0');
+    }();
+    if (!on || n <= 16) return kern::prod_rows(hs.m, kern::XFmt::x16, x16, kDim, y, ldy, n, nullptr, s);
+    if (n <= 32) return kern::prod(hs.m, kern::XFmt::x16, x16, kDim, y, ldy, n, nullptr, s, true, kern::ProdLaunch{0, 0, 4});
+    const int shape = n <= 64 || hs.m.chains != 1 ? 2 : n <= 96 ? 4 : n <= 128 ? 5 : 4;
+    return kern::prod_rows_tiles(hs.m, x16, kDim, y, ldy, n, nullptr, s, true, kern::ProdTileLaunch{shape});
+}
 
 cudaError_t screen_prep(const uint16_t* x, int n, uint16_t* x16, float* xn, int32_t* count, cudaStream_t s) {
     if (n <= 0) return cudaSuccess;
@@ -381,6 +451,39 @@ cudaError_t screen_scatter(const float* z, const int32_t* list, int cap, const S
     for (int i = 0; i < g.n; ++i) most = most > g.cnt[i] ? most : g.cnt[i];
     go(scatter_kernel, dim3(static_cast<unsigned>((most + 255) / 256), static_cast<unsigned>(g.n)), 256, 0, s, z, list, cap, g, logits, ld);
     return cudaGetLastError();
+}
+
+cudaError_t screen_rescore(const kern::K8Matrix& head, const int32_t* list, int cap, const int32_t* count, int n, int C, const uint16_t* x,
+                           int ldx, uint8_t* dst_w, float* dst_scale, float* z, float* logits, int ld, cudaStream_t s, bool pdl_products) {
+    if (C < 16 || C % 16) return cudaErrorInvalidValue;
+    ScreenSegs g;
+    int fill = 0;
+    auto flush = [&]() -> cudaError_t {
+        if (g.n == 0) return cudaSuccess;
+        cudaError_t e = screen_gather(head, list, cap, g, dst_w, dst_scale, s);
+        for (int i = 0; e == cudaSuccess && i < g.n; ++i) {
+            const int m16 = (g.cnt[i] + 15) / 16 * 16;
+            const kern::K8Matrix m{m16, kDim, head.chains, dst_w + static_cast<size_t>(g.off[i]) * kDim, dst_scale + g.off[i]};
+            e = kern::prod8(m, kern::XFmt::x16, x + static_cast<size_t>(g.row[i]) * ldx, ldx, z + g.off[i], m16, 1, nullptr, s, pdl_products);
+        }
+        if (e == cudaSuccess) e = screen_scatter(z, list, cap, g, logits, ld, s);
+        g.n = 0, fill = 0;
+        return e;
+    };
+    for (int r = 0; r < n; ++r) {
+        const int c = count[r];
+        if (c < 1 || c > cap) return cudaErrorInvalidValue;
+        for (int lo = 0; lo < c;) {   // pieces of the row's list that fit the batch (lo stays a multiple of 16)
+            if (g.n == 128 || fill == C)
+                if (const cudaError_t e = flush(); e != cudaSuccess) return e;
+            const int piece = std::min(c - lo, C - fill);
+            g.row[g.n] = r, g.cnt[g.n] = piece, g.off[g.n] = fill, g.lo[g.n] = lo;
+            ++g.n;
+            fill += (piece + 15) / 16 * 16;
+            lo += piece;
+        }
+    }
+    return flush();
 }
 
 }  // namespace k

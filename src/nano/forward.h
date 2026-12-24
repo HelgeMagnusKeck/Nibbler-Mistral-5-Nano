@@ -5,10 +5,11 @@
 // tensor-core tiles in one launch (moe_prompt.h; option moe_host: the old host-sorted path, a sync and two launches
 // per expert); a decode step keeps everything on the device (moe_decode.h: the rows' (row, rank) pairs grouped by
 // expert, so rows that share an expert read it once; gdp::decode; each row's slot and position read on the device)
-// and is one CUDA graph per row count. Every row has the bits it has alone: a prompt row, a
-// decode row alone and a decode row beside others agree. Attention is kern/dsa's (the lightning indexer's top-2,048
-// past 2,048 tokens, all earlier tokens before), its caches per layer and slot: BF16 K|V 1,024 B + indexer key 132 B
-// per token.
+// and is one CUDA graph per row count. Every row has the bits it has alone: a decode row alone and a decode row beside
+// others agree, a prompt row whatever the chunk; and a prompt row has a decode row's bits unless prompt chunks run
+// kernels of their own (the prompt-row options prompt_a8, prompt_moe4, prompt_t4x2, and moe_sparse's w2 tiles).
+// Attention is kern/dsa's (the lightning indexer's top-2,048 past 2,048 tokens, all earlier tokens before), its caches
+// per layer and slot: BF16 K|V 1,024 B + indexer key 132 B per token.
 //
 // Option mtp (docs/nano/07): the MTP draft head with its own KV cache per slot. draft() proposes up to `mtp` tokens per
 // slot; step() with a window of W rows per slot verifies them (rows of one slot at consecutive positions, causal
@@ -41,6 +42,9 @@
 // launches per layer), the state copied out between them (any cut of the rows gives the state the same bits), so no
 // weight is read twice. copy_rows() and copy_snap() give a slot another slot's prefix: its KV and indexer entries and
 // a snapshot, so a new conversation behind the same system prompt starts from it without taking that slot.
+// Option keep_end (exact repeats): a read's last chunk also keeps the head's input row of its last row and the GDP
+// layers' input rows of its last 2 rows, per slot; end_restore() brings the slot back to the read's end from the
+// snapshot 2 rows before it (the 2 rows replayed on the GDP states only), end_head() gives the last row's logits.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -57,6 +61,7 @@
 #include "src/kern/dsa/dsa.h"
 #include "src/nano/dims.h"
 #include "src/nano/kernels.h"
+#include "src/nano/kv_pool.h"
 #include "src/nano/moe_prompt.h"
 #include "src/nano/weights.h"
 
@@ -122,9 +127,24 @@ struct ForwardOptions {
     // Prompt chunks and decode steps alike (w1 stays tensor-core tiles; with prompt_moe4 the prompt's w1 runs on A4
     // rows of x and writes h as A4 rows, and w2 runs on them over the unit-major codes: the bits of prompt_moe4's
     // fused kernel; Forward::w2a4 false: f16 h and f16 w2 tiles).
-    // Not the bits of the fragment-order products: a fixed sum of its own (every row still has the bits it has alone,
-    // prompt and decode agree on w2). Option, default off.
+    // Not the bits of the fragment-order products, and prompt rows no longer have decode's bits (lever 89, README
+    // "Prompt and decode rows with moe_sparse"): a decode pair's units are summed in 8 fixed f32 chains and a tree
+    // (moe_sparse.h experts_w2_sparse_parts), a prompt chunk's in f16 (or A4) tensor-core tiles over every unit
+    // (experts_w2_units16 / _units_a4), other sums of the same products, so a few of a layer's bf16 outputs round
+    // differently. Within each form every row still has the bits it has alone (a decode row beside others or in a
+    // window of any width, a prompt row in any chunk). Option, default off.
     bool moe_sparse = false;
+    // Exact repeats (engine.cpp, README "Exact repeats"): run_snap(..., keep_end) keeps per slot the head's input row
+    // of the run's last row (bf16 [3072]) and, when the run's last chunk has 2 rows or more, the GDP layers' input rows
+    // of its last 2 rows (bf16 [32][2][18528], the values the GDP core reads): 2.37 MB per slot.
+    bool keep_end = false;
+    // Levers 20 / 33 (kv_pool.h, README "One cache pool shared by all slots"): the attention caches as reserved
+    // addresses, [layers][slots][max_context] rows as before, with kv_pool_bytes of physical memory (whole
+    // KvPool::kChunk chunks) mapped under a slot's rows by kv_grow and given back by kv_shrink. max_context is then the
+    // most one request can hold, not every slot's share. A row past a slot's kv_room is refused (no pass writes or
+    // reads rows without memory). The same kernels on the same rows: the same bits. Option, default off.
+    bool kv_pool = false;
+    uint64_t kv_pool_bytes = 0;
 };
 
 // Probe::input kinds: the distinct inputs of the block linears (a fused product's tensors share one), as the trunk4
@@ -161,6 +181,8 @@ public:
     static size_t device_bytes(const ForwardOptions& o);
     // Attention cache bytes per token of one slot (KV + indexer keys of every attention layer, the MTP head's too).
     static size_t cache_bytes_per_token(const ForwardOptions& o);
+    // kv_pool: the caches' layout as the pool maps it (KvPool::chunks_for, capacity: what one request can hold).
+    static KvPool::Layout kv_layout(const ForwardOptions& o);
     static Result<std::unique_ptr<Forward>> create(const Weights& w, gpu::Arena& arena, const ForwardOptions& o, cudaStream_t s);
     ~Forward();
     Forward(const Forward&) = delete;
@@ -176,9 +198,9 @@ public:
     Result<void> run(int slot, std::span<const int32_t> ids, int logit_rows = 1);
     Result<void> run(std::span<const int32_t> ids, int logit_rows = 1) { return run(0, ids, logit_rows); }
     // The engine's prompt reads: run() with every row in the prompt form, also a single one (run() reads one id as a
-    // decode step, which the tools and tests that step with it expect; with prompt_a8, prompt_moe4 or prompt_t4x2 a
-    // decode row has other bits than a prompt row, and a cached read must have a cold read's), that also keeps `slot`'s
-    // state after the first `at` of the ids (1 .. ids.size() - 1) in its snapshot k (the conversation cache below),
+    // decode step, which the tools and tests that step with it expect; with prompt_a8, prompt_moe4, prompt_t4x2 or
+    // moe_sparse a decode row has other bits than a prompt row, and a cached read must have a cold read's), that also
+    // keeps `slot`'s state after the first `at` of the ids (1 .. ids.size() - 1) in its snapshot k (the conversation cache below),
     // taken inside the chunk that holds that row: the chunks and their bits are those of run(). snap_pos(slot, k) is
     // pos + at once the run succeeded, -1 if it failed on the GPU (the entry's old content is gone; positions are set only
     // after the whole run). Several points: ascending `at`, distinct entries, at most kSnapsInChunk inside one chunk (a
@@ -189,11 +211,42 @@ public:
         int at = 0;
     };
     static constexpr int kSnapsInChunk = 2;
-    Result<void> run_snap(int slot, std::span<const int32_t> ids, int logit_rows, std::span<const SnapAt> at);
+    // keep_end (with the option keep_end and logit rows): the run's last chunk keeps what end_restore() and end_head()
+    // need (below); end_at(slot) is the slot's position after the run once it succeeded.
+    Result<void> run_snap(int slot, std::span<const int32_t> ids, int logit_rows, std::span<const SnapAt> at, bool keep_end = false);
     Result<void> run_snap(int slot, std::span<const int32_t> ids, int logit_rows, int k, int at) {
         const SnapAt a{k, at};
         return run_snap(slot, ids, logit_rows, std::span<const SnapAt>(&a, 1));
     }
+    // Lever 78 (src/nano README "Prompts of several slots in one pass"): run_snap of several slots at once, their rows
+    // one piece after the other in one prompt chunk, so the weights are read once for all of them. Each piece is what
+    // run_snap(slot, ids, logit_rows, at, keep_end) gives with the piece in one chunk, bit for bit: every product, the
+    // routed experts and the head treat a row alone whatever rows share its chunk, the GDP cores run one sequence per
+    // piece (its in-chunk points cut only its own sequence), kern/dsa's prompt launches take one piece's rows each.
+    // Pieces: distinct slots, at most max_chunk rows in all, no pictures (media_rows null), the whole model, no probe;
+    // each piece's points inside it (at most kSnapsInChunk). Logits rows in piece order, each piece's last logit_rows
+    // rows. Everything is checked before anything runs: a refusal leaves every slot, position and entry as it was.
+    struct Piece {
+        int slot = -1;
+        std::span<const int32_t> ids;
+        int logit_rows = 0;
+        std::span<const SnapAt> at;
+        bool keep_end = false;
+    };
+    Result<void> run_packed(std::span<const Piece> pieces);
+    // Exact repeats (option keep_end). end_at: where the slot's last run_snap with keep_end ended (its last row's head
+    // input kept), -1: none (or that run failed). end_rows: the position of the first of the 2 rows whose GDP inputs
+    // were kept (end_at - 2), -1: none (a last chunk of one row). end_restore: restore(slot, k) of the snapshot at
+    // end_rows, then the 2 kept rows through every GDP layer's core (kern/gdp's prompt kernel, the state's bits of the
+    // run: f32 and bf16 rows read alike, any cut of the rows gives the same state), with mtp the kept row as the head's
+    // pending row: the slot as the run left it, at end_at. The caller guarantees the slot's cache entries below end_at
+    // are still those of the run's tokens. end_head: the output head over the kept row into logits row 0
+    // (logit_rows() 1), the logits of the run's last row, bit for bit; the slot must be at end_at.
+    static constexpr int kEndRows = 2;
+    int end_at(int slot) const noexcept { return end_at_.empty() ? -1 : end_at_[static_cast<size_t>(slot)]; }
+    int end_rows(int slot) const noexcept { return end_rows_.empty() ? -1 : end_rows_[static_cast<size_t>(slot)]; }
+    Result<void> end_restore(int slot, int k);
+    Result<void> end_head(int slot);
     // One token for each of `slots` (distinct): row r is slots[r] fed ids[r]; logits row r is its next token's. A
     // graph per row count when `graphs` and no probe is set.
     Result<void> step(std::span<const int> slots, std::span<const int32_t> ids) { return step(slots, ids, 1); }
@@ -235,7 +288,13 @@ public:
     int snap_pos(int slot, int k) const noexcept { return snap_pos_[static_cast<size_t>(slot * o_.snapshots + k)]; }
     // The entry's bytes on the device (snapshot_bytes(): the 32 GDP states, then the MTP head's h), for tests.
     const uint8_t* snap_data(int slot, int k) const noexcept { return snap_entry(slot, k); }
-    void drop_snap(int slot, int k) noexcept { snap_pos_[static_cast<size_t>(slot * o_.snapshots + k)] = -1; }
+    void drop_snap(int slot, int k) noexcept {
+        snap_pos_[static_cast<size_t>(slot * o_.snapshots + k)] = -1;
+        ++snap_gen_[static_cast<size_t>(slot * o_.snapshots + k)];
+    }
+    // Counts every write and drop of the entry (snapshot(), run_snap's points, copy_snap, drop_snap): equal counts, the
+    // same content (exact repeats keep the snapshot their kept rows start from).
+    uint32_t snap_gen(int slot, int k) const noexcept { return snap_gen_[static_cast<size_t>(slot * o_.snapshots + k)]; }
     // Bytes of one snapshot (GDP state of every layer, plus the MTP head's h with mtp).
     static size_t snapshot_bytes(const ForwardOptions& o);
     int mtp_hot() const noexcept { return static_cast<int>(hot_ids_.size()); }   // hot ids of the drafts (0: whole head)
@@ -287,6 +346,19 @@ public:
     const GraphStats& graph_stats() const noexcept { return gstats_; }
     std::span<const int32_t> hot_ids() const noexcept { return hot_ids_; }   // draft logits column j is token hot_ids()[j]
     int max_context() const noexcept { return o_.max_context; }
+    // kv_pool (else every slot holds max_context rows and these change nothing). kv_room: the rows of `slot` with cache
+    // memory under them; a pass may write and read only below it. kv_grow: memory under rows up to `positions` (at most
+    // max_context); false when the pool has too few free chunks (then nothing changed). kv_grow_chunks: the chunks that
+    // would take. kv_shrink: the memory past `positions` back to the pool, after the streams finished what they had
+    // queued (a sync); the rows there are gone, the slot's position must not lie past `positions`.
+    bool pooled() const noexcept { return pool_ != nullptr; }
+    int kv_room(int slot) const noexcept { return pool_ ? pool_->extent(slot) : o_.max_context; }
+    Result<bool> kv_grow(int slot, int positions);
+    size_t kv_grow_chunks(int slot, int positions) const noexcept { return pool_ ? pool_->grow_chunks(slot, positions) : 0; }
+    size_t kv_held_chunks(int slot) const noexcept { return pool_ ? pool_->held_chunks(slot) : 0; }
+    Result<void> kv_shrink(int slot, int positions);
+    size_t kv_chunks() const noexcept { return pool_ ? pool_->chunks() : 0; }
+    size_t kv_free_chunks() const noexcept { return pool_ ? pool_->free_chunks() : 0; }
     // f32 [rows][262144], device; rows = the logit_rows of the last run().
     const float* logits() const noexcept { return logits_; }
     int logit_rows() const noexcept { return logit_rows_; }
@@ -329,6 +401,10 @@ public:
     // with qfuse under prompt_a8 2: the GDP core and the attention write the int8 group rows of GDP wo and DSA wo (lever
     // 47's int8 twin; the same codes and scales); false: lin()'s passes for those two (tests time it in one process)
     bool qcore8 = true;
+    // with qfuse under prompt_t4x2 (lever 47): the attention writes DSA wo's A4 rows when every piece of its launch runs
+    // one CTA per row (the same codes, units and scales as lin()'s pass); false: lin()'s pass for DSA wo (also
+    // NIBBLER_NANO_QCORE4=0 at create, for A B runs)
+    bool qcore4 = true;
     // Lever 66 (README "Dead ends of prompt reads"): what no reader needs is not computed, the same bits for everything
     // read. A prompt chunk of a model with the head, without MTP and without probes: the last block runs its mixer's
     // state part for every row (GDP input product and core; DSA's K, V and indexer key caches), the rest (wo, the
@@ -392,7 +468,8 @@ public:
     // kernel twice instead (the same values): 6 the f16 rounding, 7 route, 8 grouping, 9 latent rounding, 10 w2 parts,
     // 11 combine, 12 sqrelu, 13 the reads after each write, 14 the routed branch, 15 the shared expert, 16 the GDP input
     // product, 17 the experts' w1, 18 the sparse w2. Bit 19: a window's GDP layers store the state of its last banked
-    // row only (what a lazy commit would save at most, lever 28; with gdp_lazy off). A graph per value.
+    // row only (what a lazy commit would save at most, lever 28; with gdp_lazy off). Bit 20: the experts' w1 without the
+    // dead-unit mask (MoeW::alive; the same values, sparse w2 then lists the dead units again). A graph per value.
     int ablate = 0;
     // Lever 28 (README "GDP lazy commit"): a verify window (mtp or copy) of 2+ rows stores no GDP state. Its rows'
     // inputs are staged (bf16, inside kern/gdp's window kernel), the rows accept() keeps stay pending, and the slot's
@@ -419,11 +496,21 @@ private:
         uint8_t* dst = nullptr;
         int rows = 0;
     };
-    // snaps: ascending rows, at most kSnapsInChunk (run_snap)
+    // snaps: ascending rows, at most kSnapsInChunk (run_snap); keep_end: the exact repeats' rows (run_snap)
     Result<void> chunk(int slot, const int32_t* ids, int n, int logit_rows, const uint16_t* const* media = nullptr,
-                       std::span<const SnapIn> snaps = {});
+                       std::span<const SnapIn> snaps = {}, bool keep_end = false);
     // run() and run_snap() (at empty: no snapshot)
-    Result<void> run_rows(int slot, std::span<const int32_t> ids, int logit_rows, std::span<const SnapAt> at, bool prompt_form);
+    Result<void> run_rows(int slot, std::span<const int32_t> ids, int logit_rows, std::span<const SnapAt> at, bool prompt_form,
+                          bool keep_end = false);
+    // keep_end: pass() of a prompt chunk with end_slot_ >= 0 keeps that slot's rows (the GDP inputs of its last 2 rows,
+    // the head's input of its last row); per slot the position after them and where the 2 rows start (-1: none)
+    int end_slot_ = -1;
+    uint16_t* endx_ = nullptr;   // [slots][32][kEndRows][kGdpIn] bf16
+    uint16_t* endh_ = nullptr;   // [slots][3072] bf16
+    std::vector<int> end_at_, end_rows_;
+    uint16_t* end_x(int slot, int gdp) const noexcept {
+        return endx_ + (static_cast<size_t>(slot) * kGdpLayers + static_cast<size_t>(gdp)) * kEndRows * kGdpIn;
+    }
     uint8_t* snap_entry(int slot, int k) const noexcept {
         return snap_ + (static_cast<size_t>(slot) * static_cast<size_t>(o_.snapshots) + static_cast<size_t>(k)) * snapshot_bytes(o_);
     }
@@ -431,13 +518,28 @@ private:
     // snap_in_[x].dst (the layer's kStateBytes at dst + gdp index x kStateBytes, the snapshot's layout)
     std::array<SnapIn, kSnapsInChunk> snap_in_{};
     int snap_n_ = 0;
+    // run_packed: the pieces of the packed chunk pass() runs (empty otherwise): rows row0 .. row0 + n - 1 of the chunk
+    // are `slot`'s, its last lr rows kept for the head, its in-chunk snapshots (rows counted from row0), keep_end's
+    // rows; the GDP cores run in pk_cuts_ + 1 launches (seq_ holds [launch][piece] gdp::Seq); pk_end_: the largest
+    // position + 1 of a row (whether the DSA queries are needed); pk_ids_: the chunk's ids (pictures keys as [IMG])
+    struct PackPart {
+        int slot = 0, row0 = 0, n = 0, lr = 0;
+        std::array<SnapIn, kSnapsInChunk> snaps{};
+        int nsnap = 0;
+        bool keep = false;
+    };
+    std::vector<PackPart> pk_;
+    int pk_cuts_ = 0, pk_end_ = 0;
+    std::vector<int32_t> pk_ids_;
+    // mtp_chunk for every piece of the packed chunk: all their head rows in passes of up to rows_ rows
+    Result<void> mtp_packed();
     uint64_t* mrows_ = nullptr;        // device [max_chunk]: this chunk's picture rows (media_rows), allocated on first use
     bool media_chunk_ = false;         // pass(): the chunk has picture rows
     std::vector<int32_t> clean_ids_;   // the chunk's ids with picture keys read as [IMG]
     std::vector<uint64_t> mrows_host_;
-    // The GPU work of n rows: a prompt chunk of `slot` (decode false), or a decode step whose rows' slots and positions
-    // are in drow_ / dpos_ (no host sync unless a probe is set); window > 1: nseq slots of `window` rows each,
-    // their GDP tables in wseq_ / wout_.
+    // The GPU work of n rows: a prompt chunk of `slot` (decode false; slot < 0: run_packed's pieces in pk_, their row
+    // tables written by it), or a decode step whose rows' slots and positions are in drow_ / dpos_ (no host sync unless
+    // a probe is set); window > 1: nseq slots of `window` rows each, their GDP tables in wseq_ / wout_.
     Result<void> pass(int n, int logit_rows, bool decode, int slot, int window = 1, int nseq = 0);
     // moe < 0: the MTP head's (no router probe).
     Result<void> routed(int moe, const MoeW& m, int n, int p0, const uint16_t* xs, float* out);
@@ -466,9 +568,11 @@ private:
     // and indexer products, LayerNorm into xn and wq_b when need_q, append + decode / prompt in pieces; out bmid_.
     // t0 > 0 (prompt rows, dead_end): rows 0 .. t0 - 1 only write their caches (one append, no queries), rows t0 .. n - 1
     // attend, their outputs in bmid_ rows 0 .. n - t0 - 1; t0 >= n: caches only, from the k | v rows of the input product.
-    // q8: also the int8 group rows of wo's input there, in the outputs' rows (qcore8)
+    // q8: also the int8 group rows of wo's input there, in the outputs' rows (qcore8). a4: the A4 rows instead (qcore4),
+    // only if every prompt launch of the call runs one CTA per row; *a4_done says whether they were written (else the
+    // bf16 rows were, whatever a4->keep16 says).
     Result<void> attend(const DsaW& d, int layer, int n, bool decode, const uint16_t* x, uint16_t* xn, const dsa::Row* rows, bool need_q,
-                        int t0 = 0, const k::Q8To* q8 = nullptr);
+                        int t0 = 0, const k::Q8To* q8 = nullptr, const k::A4To* a4 = nullptr, bool* a4_done = nullptr);
     void mrow(int r, int slot, int pos) noexcept { mrow_[r] = dsa::Row{slot * o_.max_context, pos}; }
     // After a prompt chunk of n rows (ids): the head over `slot`'s pending rows and the chunk's rows but the last (in
     // prompt form, pieces of at most rows_), whose next tokens are all known now; the last row stays pending.
@@ -566,7 +670,9 @@ private:
     k::MoeGroup grp_{};             // prompt chunks and decode steps: the pairs grouped by expert
     uint16_t* rn_ = nullptr;
     float* logits_ = nullptr;
-    // kern/dsa caches [layers][slots][max_context] rows: KV (BF16 K | V), indexer key codes, their scales
+    // kern/dsa caches [layers][slots][max_context] rows: KV (BF16 K | V), indexer key codes, their scales (kv_pool: in
+    // the pool's reserved addresses)
+    std::unique_ptr<KvPool> pool_;
     uint8_t* kv_ = nullptr;
     uint8_t* ikc_ = nullptr;
     float* iks_ = nullptr;
@@ -626,6 +732,7 @@ private:
     // conversation cache: [slots][snapshots] snapshots (GDP state [32][kStateBytes], then the MTP h), their positions
     uint8_t* snap_ = nullptr;
     std::vector<int> snap_pos_;
+    std::vector<uint32_t> snap_gen_;
     // head_screen (head_screen.h): per slot its margin (< 0: full head); the step's rows screened (all of its rows have
     // a margin); device work memory: f16 rows, X per row, seeds, their gathered K8 rows and exact values, survivors'
     // lists and counts, the gathered rows of the rescoring and their values; mapped: margins and counts per row

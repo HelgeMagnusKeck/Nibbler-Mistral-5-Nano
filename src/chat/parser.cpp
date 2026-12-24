@@ -414,6 +414,22 @@ bool tool_name_like(std::string_view name) noexcept {
     return true;
 }
 
+bool call_is_text(const text::Tokenizer& tok, std::span<const ToolSpec> tools, Unknown unknown, std::span<const TokenId> name) {
+    if (unknown == Unknown::call) return false;
+    Parser p(tok);
+    p.reset(false, tools, unknown, true);
+    std::vector<Event> events;
+    bool started = false;
+    const auto feed = [&](TokenId id) {
+        p.push(id, events);
+        for (const Event& e : events) started = started || e.kind == EventKind::tool_start;
+    };
+    feed(tk::kToolCalls);
+    for (const TokenId id : name) feed(id);
+    feed(tk::kArgs);
+    return !started;
+}
+
 Parser::Parser(const text::Tokenizer& tok) : impl_(std::make_unique<Impl>(tok)) { impl_->reset({}, Unknown::call, true); }
 Parser::~Parser() = default;
 

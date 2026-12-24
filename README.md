@@ -12,12 +12,13 @@ and Anthropic APIs, the conversation cache, copy and MTP drafts, several request
 [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App). It adds the core for Mistral 5 Nano 95B-A7B
 (`src/nano`): 95.2B weights, 6.7B active per token, routed experts in MXFP4, text and pictures in (the Pixtral encoder, `src/vision/pixtral.h`), text out.
 
-<p align="center"><img src="docs/readme/stats.svg" width="100%" alt="Nibbler for Mistral 5 Nano, work in progress, the best of server 0.4.8 with start-nano.ps1 -Best and servers 0.4.11 and 0.4.13 with the Nibbler App's options, on an RTX Spark laptop with a 64 GB GPU share: rewriting a C++ file 391 tok/s, editing a file 208, new code with one request 107, 32 requests at once 531 in total (332 with 8), prefill 5,832 tok/s at 8K tokens (4,992 at 128K), mean of 15 writing tests 143 (prose 119). KL against the BF16 reference 0.0098 nats, same top token 96.5 %. Context 200,704 tokens for each of 8 slots."><br><sub>All figures with Ultra mode off (quality gate on).</sub></p>
+<p align="center"><img src="docs/readme/stats.svg" width="100%" alt="Nibbler for Mistral 5 Nano, work in progress, the best of server 0.4.8 with start-nano.ps1 -Best, server 0.4.11, server 0.4.13 with the Nibbler App's options and its fastest options, and 0.4.14 with the App's fastest options, on an RTX Spark laptop with a 64 GB GPU share: rewriting a C++ file 452 tok/s, editing a file 245, new code with one request 134, 32 requests at once 531 in total (332 with 8), prefill 6,281 tok/s at 8K tokens (5,102 at 128K), mean of 15 writing tests 186 (prose 145). KL against the BF16 reference 0.0098 nats, same top token 96.5 %. Context 221,184 tokens for each of 8 slots."><br><sub>All figures with Ultra mode off (quality gate on).</sub></p>
 
 ## Status
 
-- The model is a **preview**, and so is this server. It is tested on Windows only (an RTX Spark laptop with a 64 GB
-  GPU share). The Linux build compiles, but it has not been run on a DGX Spark.
+- The model is a **preview**, and so is this server. We test it on Windows (an RTX Spark laptop with a 64 GB GPU
+  share). The Linux build runs on a DGX Spark in a user's tests
+  ([issue #8](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano/issues/8)); we have not run it on one.
 - **Releases** are on the [releases page](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano/releases):
   `Nibbler-Mistral-<version>-win-arm64.zip` (and an untested Linux build for the DGX Spark). The
   [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) (0.3.8 or newer) installs the server and the model:
@@ -41,11 +42,19 @@ and Anthropic APIs, the conversation cache, copy and MTP drafts, several request
   certificate URLs (AIA): a site that leaves out its intermediate certificate fails unless Windows has it, as on
   Linux.
 - The numbers above are the best of the Nibbler App's speed test of server 0.4.8 with every option that measured
-  faster (`tools/nano/start-nano.ps1 -Best`) and of the 0.4.11 (8 requests at once 332) and 0.4.13 release packages
-  with the App's options. With the App's options, which need no side file (0.4.13): new code 87-90 tok/s, rewriting a
-  file 212-391, editing 116-208, mean of the 15 writing tests 143, prefill 5,285-5,832 tok/s up to 64K tokens and
-  4,992 at 128K, 8 requests at once 327; on a server with 32 slots 1 / 2 / 4 / 8 / 16 / 32 at once 89 / 144 / 224 /
-  323 / 426 / 531 in total.
+  faster (`tools/nano/start-nano.ps1 -Best`), of the 0.4.11 release package (8 requests at once 332) and of server
+  0.4.13 with the App's options and with its fastest ones. With the App's fastest options (0.4.13, 8 slots: the 4-bit
+  trunk with its published side file, 3 MTP drafts as they pay, wide copy rounds): new code 117-122 tok/s, rewriting a
+  file 233-407, editing 149-224, mean of the 15 writing tests 167, prose 145, prefill 5,749-6,281 tok/s up to 64K
+  tokens, 5,038 at 128K and 4,481 at 192K, 1 / 2 / 4 / 8 requests at once 118 / 139 / 251 / 330. With the App's
+  default options, which need no side file (0.4.13): new code 87-90 tok/s, rewriting a file 212-391, editing 116-208,
+  mean of the 15 writing tests 143, prose 107, prefill 5,285-5,832 tok/s up to 64K tokens and 4,992 at 128K, 8
+  requests at once 327; on a server with 32 slots 1 / 2 / 4 / 8 / 16 / 32 at once 89 / 144 / 224 / 323 / 426 / 531
+  in total. 0.4.14 (new since 0.4.13: the head screen above 32 rows and in int4, packed
+  and read-ahead prompt reads, faster DSA rows and more), with the App's fastest options and the shared KV pool, 7
+  slots: new code 129-134 tok/s, rewriting a file 282-452, editing 172-245, mean of the 15 writing tests 186, prose
+  145, prefill 5,005-6,168 tok/s up to 64K tokens, 5,102 at 128K, 4,485 at 192K and 4,470 at 256K, 1 / 2 / 4 / 7
+  requests at once 117 / 149 / 261 / 316.
 
 ## Running it from source
 
@@ -60,14 +69,18 @@ pwsh -File tools\nano\start-nano.ps1 -Models <checkpoint folder> -Slots 8 -Ctx 2
 ```
 
 The server then answers on `http://127.0.0.1:8085`, the same as Nibbler's. The engine fits the context to the free
-GPU memory (143,360 per slot at 8 slots with `-Best`, less with the 8-bit trunk). On Linux with unified memory (the
+GPU memory (about 200K tokens per slot at 8 slots with these options, 221,184 with the 4-bit trunk; fewer slots
+leave more). On Linux with unified memory (the
 DGX Spark) the free memory is MemAvailable (the page cache counts as free, as in Nibbler for Qwen) less the pinned
 host memory, and 4 GiB more is kept free. `--ctx-strict` (`-CtxStrict`) stops the start with an error instead of a
 smaller context. The header
 of `start-nano.ps1` lists every option.
 
 This is `-Best` without its 4-bit trunk. `-Best` also stores most of the block linears in NVFP4 with calibrated values
-from a side file, which is made by `tools/w4cal/nano_w4cal.py` and not published. Without the side file the trunk
+from a side file, made by `tools/w4cal/nano_w4cal.py` and published on Hugging Face:
+[HelgeKeck/Mistral-5-Nano-95B-A7B-Nibbler](https://huggingface.co/HelgeKeck/Mistral-5-Nano-95B-A7B-Nibbler)
+(`trunk-nvfp4.safetensors`, 1.87 GB; give it with `-Trunk4File`, or let the Nibbler App download it where the 4-bit
+trunk is chosen). Without the side file the trunk
 stays 8-bit: closer to the BF16 model, slower at writing. (`-Trunk4` without the file rounds the weights at load:
 KL 0.030 instead of 0.014 with every group in 4 bits.)
 

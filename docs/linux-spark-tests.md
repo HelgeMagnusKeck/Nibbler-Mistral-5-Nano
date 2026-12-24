@@ -144,6 +144,10 @@ python3 -I spark-check.py --quick
 journalctl --user -u nibbler.service --no-pager | tail -20
 ```
 
+`stop-nibbler.sh` waits until the memory the server held is free again and says how long that took (`... GB came
+back, N s after the end`, or nothing of the kind when it was free at once). Its last lines go into the report:
+another engine's DGX Spark setup saw 30-60 s, and a start in that time would plan with less memory.
+
 With `"listen": "0.0.0.0"` in `settings.json`, `--service` prints, after `Dashboard: http://127.0.0.1:8085/`, the
 address other machines use (`From other machines: http://<address>:8085/`, the first IPv4 address of
 `hostname -I`) and, while `apiKey` is empty, a reminder to set one. With one specific address in `listen` it waits
@@ -181,6 +185,24 @@ program `lab_pin` times the pinning alone and how fast the GPU reads the memory 
 ./build.sh pin lab/pin
 for a in "alloc 20" "reg 20 16 0" "reg 20 16 1" "reg 20 16 0" "alloc 20"; do tools/gpu.sh build/pin/bin/lab_pin $a; done
 ```
+
+## 7c. Optional: kernel page compaction
+
+`spark-check.py` prints the kernel setting `vm.compaction_proactiveness` (line `note compaction`). In another
+engine's setup on DGX Sparks (vLLM) the kernel's background compaction stalled the server for 4-5 s about every 37 s,
+and 0 turned it off; nobody knows yet whether it touches Nibbler. If the value is not 0, two runs of the check with
+the server running compare (the setting goes back to its value at the end):
+
+```bash
+old=$(cat /proc/sys/vm/compaction_proactiveness)
+python3 -I spark-check.py --out compaction-default.json
+sudo sysctl -w vm.compaction_proactiveness=0
+python3 -I spark-check.py --out compaction-off.json
+sudo sysctl -w vm.compaction_proactiveness=$old
+```
+
+Both runs' lines go into the report. The speed drifts by a few percent from run to run, so only a clear difference
+counts.
 
 ## 8. Optional: build from source and run the test programs
 
@@ -238,8 +260,9 @@ the title "DGX Spark test report" and paste:
 3. The lines of [section 4](#4-start-the-server)'s table from `~/nibbler-start.log`, or its last 30 lines if the
    server did not start.
 4. The output of `spark-check.py` (its lines are enough; `spark-check.json` if you like).
-5. The exit code after Ctrl+C, and whether the service started and stopped.
-6. If you did them: section 7's result, section 7b's lines, and section 8's exit codes and `probe.log`.
+5. The exit code after Ctrl+C, whether the service started and stopped, and the last lines of `stop-nibbler.sh`.
+6. If you did them: section 7's result, section 7b's lines, section 7c's lines, and section 8's exit codes and
+   `probe.log`.
 
 Before you post, look for your user name, host name and network addresses in what you paste, and remove them.
 

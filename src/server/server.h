@@ -20,7 +20,7 @@ namespace fp4::server {
 
 // The product version, as released: /props (build_info and nibbler.version) and the first line of nibbler --help.
 // tools/release/package.ps1 -Version writes the same number into package.json; keep the two equal.
-inline constexpr const char* kVersion = "0.4.13";
+inline constexpr const char* kVersion = "0.4.14";
 
 struct ServerConfig {
     std::string address = "127.0.0.1";              // "0.0.0.0" for the LAN
@@ -30,6 +30,8 @@ struct ServerConfig {
     // llmtop reads /metrics only when build_info starts with "basalt" (S14 question 3).
     std::string build_info = std::string("basalt-compatible nibbler ") + kVersion;
     std::string model_path;                          // shown in /props
+    std::string checkpoint;                          // the checkpoint folder's own name, never its path: /v1/status
+                                                     // "checkpoint" (null when empty), what --alias would hide
     uint32_t keepalive_ms = 10'000;                  // ": keep-alive" after this much silence in a stream
     uint32_t max_connections = 128;
     // The answer room of a thinking request (S14 2.8): -1 Basalt's auto rule (max(512, cap/4), at most cap/2, for a

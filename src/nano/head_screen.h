@@ -1,5 +1,5 @@
-// head_screen.h - option head_screen (README "Head screen"): decode rows score every id with an NVFP4 screen of the
-// K8 head, prove with a per-id bound which ids can still matter, and rescore exactly those from the K8 head, which lives
+// head_screen.h - option head_screen (README "Head screen"): decode rows score every id with a 4-bit screen of the
+// K8 head (int4 levels since lever 92, NVFP4 before), prove with a per-id bound which ids can still matter, and rescore exactly those from the K8 head, which lives
 // in pinned mapped host memory (one copy on the GPU: the screen). The rescored values are the K8 product's own bits
 // (gathered rows, the head's K-plan), every other id provably lies below the row's threshold, so argmax and the
 // sampler's candidates are those of the full head; a row whose survivors exceed the cap reads the full head instead.
@@ -27,23 +27,35 @@
 
 namespace fp4::nano {
 
-// The screen: NVFP4 [262144][3072] in kern/prod's fragment order (prod_rows reads it), quantized at load from the K8
-// head's values (convert.h nvfp4_block, searched scales, scale2 from their amax), and the bound E_v per id.
+// The screen: [262144][3072] 4-bit codes and E4M3 scales in kern/prod's fragment order (kern::prod reads it), quantized
+// at load from the K8 head's values, and the bound E_v per id. int4 (kern/prod WFmt::int4, lever 92, README "Int4 head
+// screen"): per 16 values the scale of least squared error among e4m3(f amax / 7.5 / scale2), f = 0.7 .. 1, the codes
+// the nearest mid-rise levels; NVFP4 (NIBBLER_NANO_SCREEN_I4=0): convert.h nvfp4_block, searched scales. The proof
+// below holds for either: E_v is computed from the screen's own values.
 struct HeadScreen {
     kern::ProdMatrix m{};
     const float* bound = nullptr;   // [262144]
 };
 
-// Device bytes of the screen region (codes, scales, bounds, two words).
+// Device bytes of the screen region (codes, scales, bounds, two words), the same for both forms.
 size_t head_screen_bytes();
+// The engine's form: int4 unless NIBBLER_NANO_SCREEN_I4=0.
+bool head_screen_int4();
 // Builds the screen from the K8 head (`head` may live in mapped host memory) into `region` (256-byte aligned,
 // head_screen_bytes()); synchronises the stream.
-cudaError_t head_screen_build(const kern::K8Matrix& head, void* region, HeadScreen& out, cudaStream_t s);
+cudaError_t head_screen_build(const kern::K8Matrix& head, void* region, HeadScreen& out, cudaStream_t s,
+                              bool int4 = head_screen_int4());
 
 inline constexpr int kScreenSeeds = 4;   // best screened ids per row rescored first (their best exact value is L)
 inline constexpr int kScreenSeedRows = 16;   // seed rows per logits row in the gathered matrix (K8 tiles of 16)
 
 namespace k {
+
+// The screen's product y[r] = scale2 sum_j c_vj x16[r][j] for rows r < n (y row stride ldy), PDL-ready. Its launch form
+// depends on n (lever 93, README "Head screen above 32 rows"); every form has prod()'s bits for each row alone (one
+// K-chain, the same mma sequence: kern/prod design A1), so y, the survivors and the logits are those of
+// kern::prod_rows at every n. NIBBLER_NANO_SCREEN_ROWS=0: prod_rows' own forms, as before.
+cudaError_t screen_product(const HeadScreen& hs, const uint16_t* x16, int n, float* y, int ldy, cudaStream_t s);
 
 // Per row r < n of x (bf16 [n][3072]): x16 = f16 of the values, xn[r] = X = max(1, ||x||) rounded up (+inf when a
 // value lies above f16's range or is not finite: every id then survives and the row reads the full head); count[r] = 0.
@@ -70,6 +82,17 @@ cudaError_t screen_gather(const kern::K8Matrix& head, const int32_t* list, int c
 // logits[row[i]][id] = z[off[i] + j] for the j-th id of segment i.
 cudaError_t screen_scatter(const float* z, const int32_t* list, int cap, const ScreenSegs& g, float* logits, int ld,
                            cudaStream_t s);
+// The rescoring of rows r < n, count[r] ids each (host values, 1 .. cap; list[r] padded by screen_finish): the lists
+// cut into batches of at most C gathered rows (C a multiple of 16; a row split over batches as needed), each batch
+// screen_gather into dst_w / dst_scale (C rows), the K8 product of each segment's rows with its row of x (bf16, ldx
+// apart; the head's K-plan) into z (C values), screen_scatter into the logits rows. Stream order, no sync.
+// The products run without PDL: a K8 product streams its first weights before its PDL wait (kStaticWeights), and here
+// its weights are the rows the gather before it is still writing, so with PDL it could read an earlier batch's rows
+// and give a survivor another id's value (wrong tokens on a DGX Spark, 0.4.11-0.4.13). pdl_products: with PDL as
+// before the fix (nano_screen_test, to show the race where the GPU runs it).
+cudaError_t screen_rescore(const kern::K8Matrix& head, const int32_t* list, int cap, const int32_t* count, int n, int C,
+                           const uint16_t* x, int ldx, uint8_t* dst_w, float* dst_scale, float* z, float* logits, int ld,
+                           cudaStream_t s, bool pdl_products = false);
 
 }  // namespace k
 

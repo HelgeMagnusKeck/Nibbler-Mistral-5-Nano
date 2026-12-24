@@ -11,7 +11,7 @@
 // Run: pwsh -File tools\gpu.ps1 -TimeoutSec 180 build\nanoeng\bin\nano_golden.exe [--golden dir] [--blocks a:b] [--gen N] [--step 1] [--timed N]
 //      [--trunk8 1] [--head8 1] [--trunk4 1|groups] [--t4-rtn 1] [--mtp N] [--mtp-hot K] [--head 1] [--prompt-a8 1|2]
 //      [--head-screen C]
-// --head-screen C (with --head8; head_screen.h): greedy decode rows through the NVFP4 head screen, at most C ids
+// --head-screen C (with --head8; head_screen.h): greedy decode rows through the 4-bit head screen, at most C ids
 // rescored per row; the timed steps then print the screen's counts (the digest covers the screen's values too).
 //      [--prompt-moe4 1] [--prompt-t4x2 1] [--moe-sparse 1]
 // --moe-sparse 1 (forward.h moe_sparse; the App's form): the routed experts' w2 over the hidden units in use only.
@@ -199,6 +199,8 @@ int run(int argc, char** argv) {
     fo.moe_sparse = po.moe_sparse;
     nano::ForwardOptions fo_full = fo;   // --mtp-hot: a second Forward with the whole head's drafts, to compare
     fo_full.mtp_hot = 0;
+    // and without the head screen: its MTP drafts would take the screen's 4-bit values, not the whole K8 head's
+    fo_full.head_screen = 0;
     auto arena = gpu::Arena::create(plan->device_bytes() + nano::Forward::device_bytes(fo) +
                                     (mtp_hot > 0 ? nano::Forward::device_bytes(fo_full) : 0));
     if (!arena) return std::printf("FAIL %s\n", arena.error().message.c_str()), 1;

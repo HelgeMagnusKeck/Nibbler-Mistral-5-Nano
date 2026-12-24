@@ -19,6 +19,7 @@
 #include "src/nano/weights.h"
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -27,12 +28,19 @@
 #include <deque>
 #include <format>
 
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
+
+#include "src/gpu/gpu.h"
 #include "src/json/json.h"
+#include "src/kern/prod/mx8.h"
 #include "src/load/reader.h"
 #include "src/nano/convert.h"
 #include "src/nano/dims.h"
 #include "src/nano/expert.h"
 #include "src/nano/moe_sparse.h"
+#include "src/nano/mx8ref.h"
 
 namespace fp4::nano {
 
@@ -98,6 +106,13 @@ uint32_t piece_table_bytes(uint32_t max_pieces) {
 }
 constexpr uint32_t kExpertCounterBytes = 4096;
 
+// experts_host: the trunk's routed experts as MoE layer x 512 + expert, the least chosen first (tools/nano/expert_rank.py
+// from nano_expert_use's record of the App's writing and prose tests, more code and other languages).
+constexpr uint16_t kExpertRank[] = {
+#include "src/nano/expert_rank.inc"
+};
+static_assert(std::size(kExpertRank) == static_cast<size_t>(kMoeLayers) * kExperts);
+
 // The region of a quantized matrix: K8 or NVFP4; with head_screen the K8 head's own (pinned mapped host memory).
 uint32_t qregion(const Plan& p, const QMat& q) {
     if (q.fmt != QFmt::k8) return p.r_q4;
@@ -144,6 +159,17 @@ int k8_loop_rows() {
 
 cudaError_t linear(const Linear& m, const uint16_t* x16, int ldx, float* y, int ldy, int n, cudaStream_t s, bool h16) {
     if (m.is8()) return kern::prod8_rows(m.k8, x16, ldx, y, ldy, n, nullptr, s, true, nullptr, kern::Prod8RowsLaunch{k8_loop_rows()});
+    if (m.mx8) {   // ref_mx8: the rows as MXFP8 values into the scratch first, in pieces of what it holds
+        const int K = m.bf.K, piece = static_cast<int>(std::min<size_t>(m.h16_elems / static_cast<size_t>(K), static_cast<size_t>(n)));
+        if (piece < 1) return cudaErrorInvalidValue;
+        for (int r0 = 0; r0 < n; r0 += piece) {
+            const int rows = std::min(piece, n - r0);
+            cudaError_t e = mx8_rows(false, x16 + static_cast<size_t>(r0) * ldx, ldx, m.h16, K, K, rows, s);
+            if (e == cudaSuccess) e = kern::prod_rows(m.bf, kern::XFmt::x16, m.h16, K, y + static_cast<size_t>(r0) * ldy, ldy, rows, nullptr, s);
+            if (e != cudaSuccess) return e;
+        }
+        return cudaSuccess;
+    }
     if (!m.is4()) return kern::prod_rows(m.bf, kern::XFmt::x16, x16, ldx, y, ldy, n, nullptr, s);
     if (h16) return kern::prod_rows(m.bf, kern::XFmt::x16, x16, ldx, y, ldy, n, nullptr, s);
     // f16 rows of the BF16 values into the scratch, in pieces of what it holds (each row its own bits whatever the
@@ -408,9 +434,37 @@ Result<Plan> make_plan(const std::filesystem::path& dir, const PlanOptions& o) {
     p.moe_sparse = o.moe_sparse;
     if (o.expert_s2 && !o.moe_sparse) return fail("expert_s2 needs moe_sparse (its w2 form is the unit-major one)");
     p.expert_s2 = o.expert_s2;
+    if (o.ref_mx8 && (o.trunk8 || (o.trunk4 & kT4All)))
+        return fail("ref_mx8 rounds the BF16 linears the release serves as MXFP8: not with trunk8 or trunk4");
+    p.ref_mx8 = o.ref_mx8;
+    p.kplan_alt = o.kplan_alt;
     const uint64_t nmoe = static_cast<uint64_t>(p.expert_layers());
+    // experts_host: the coldest trunk experts' codes to the host region, the rest packed in slot order in r_codes
+    uint64_t device_experts = nmoe * kExperts;
+    if (o.experts_host >= kExpertCodes && p.moe_layers) {
+        if (!p.expert_s2) return fail("experts_host needs expert_s2 (and moe_sparse)");
+        const uint64_t want = std::min<uint64_t>(o.experts_host / kExpertCodes, static_cast<uint64_t>(p.moe_layers) * kExperts);
+        std::vector<char> seen(std::size(kExpertRank), 0), cold(static_cast<size_t>(nmoe) * kExperts, 0);
+        uint64_t n = 0;
+        for (const uint16_t x : kExpertRank) {
+            if (x >= seen.size() || seen[x]++) return fail("expert_rank.inc is not a ranking of the {} trunk experts", seen.size());
+            const int layer = x / kExperts;
+            if (n == want || layer < p.moe_first || layer >= p.moe_first + p.moe_layers) continue;
+            cold[static_cast<size_t>(layer - p.moe_first) * kExperts + x % kExperts] = 1, ++n;
+        }
+        p.code_at.resize(cold.size());
+        uint32_t d = 0, h = 0;
+        for (size_t s = 0; s < cold.size(); ++s) p.code_at[s] = cold[s] ? (h++ | Plan::kHostCodes) : d++;
+        p.host_experts = static_cast<int>(h);
+        device_experts = d;
+    }
     p.r_dense = add_region(p, "weights: BF16 trunk as stored", load::Where::device, 0);
-    p.r_codes = add_region(p, "weights: expert codes (fragment order)", load::Where::device, nmoe * kExperts * kExpertCodes);
+    p.r_codes = add_region(p, "weights: expert codes (fragment order)", load::Where::device, device_experts * kExpertCodes);
+    if (p.host_experts) {
+        p.r_hcodes = add_region(p, "host: cold routed experts' codes (lever 58)", load::Where::mapped,
+                                static_cast<uint64_t>(p.host_experts) * kExpertCodes);
+        p.r_ctab = add_region(p, "weights: routed experts' codes table (lever 58)", load::Where::device, nmoe * kExperts * sizeof(void*));
+    }
     if (p.expert_s2) {
         p.r_scales = add_region(p, "weights: expert scales (2-bit steps, lever 61)", load::Where::device, nmoe * kExperts * kExpertS2);
         p.r_esc = add_region(p, "weights: expert scale escapes (lever 61)", load::Where::device, kS2EscMax * kS2EscBytes);
@@ -418,6 +472,9 @@ Result<Plan> make_plan(const std::filesystem::path& dir, const PlanOptions& o) {
         p.r_scales = add_region(p, "weights: expert scales (NVFP4, fragment order)", load::Where::device, nmoe * kExperts * kExpertScales);
     }
     p.r_scale2 = add_region(p, "weights: expert scale2", load::Where::device, nmoe * kExperts * 2 * 4);
+    if (p.moe_sparse && nmoe)
+        p.r_alive = add_region(p, "weights: experts' dead-unit mask (a bit per hidden unit)", load::Where::device,
+                               nmoe * kExperts * kExpertAliveWords * 4);
     p.r_embed = add_region(p, "host: token embedding", load::Where::mapped, 0);
     const unsigned t4 = o.trunk4 & kT4All;
     if (o.trunk8 || o.head8 || t4) p.r_stage = add_region(p, "loader: BF16 staging of the quantized linears (freed after the load)", load::Where::device, 0);
@@ -432,6 +489,9 @@ Result<Plan> make_plan(const std::filesystem::path& dir, const PlanOptions& o) {
         p.r_q4 = add_region(p, "weights: NVFP4 linears (codes, E4M3 scales; fragment order)", load::Where::device, 0);
         p.r_q4s = add_region(p, "weights: NVFP4 linears' amax and scale2", load::Where::device, 0);
         p.r_h16 = add_region(p, "work: f16 rows for the NVFP4 linears", load::Where::device, 0);
+    } else if (o.ref_mx8) {   // the same scratch for the MXFP8 rows (linear() runs longer inputs in pieces)
+        p.r_h16 = add_region(p, "work: MXFP8 rows of the ref_mx8 linears", load::Where::device,
+                             static_cast<uint64_t>(std::max(o.h16_rows, 1)) * 4096 * 2 + kDenseHidden * 2);
     }
     p.t4_search = o.t4_search;
     p.t4_skip = o.trunk4_skip;
@@ -556,8 +616,10 @@ Result<Plan> make_plan(const std::filesystem::path& dir, const PlanOptions& o) {
             bool ok;
             if (!scale) {
                 ok = is_shape(t, model::DType::u8, {R, K / 2});
-                p.placed[i] = {p.r_codes, slot * kExpertCodes + (w ? kExpertMatCodes : 0), load::Where::device,
-                               load::Layout::fp4_codes, static_cast<uint32_t>(K)};
+                const uint32_t at = p.code_at.empty() ? static_cast<uint32_t>(slot) : p.code_at[slot];
+                const bool host = at & Plan::kHostCodes;
+                p.placed[i] = {host ? p.r_hcodes : p.r_codes, (at & ~Plan::kHostCodes) * kExpertCodes + (w ? kExpertMatCodes : 0),
+                               host ? load::Where::mapped : load::Where::device, load::Layout::fp4_codes, static_cast<uint32_t>(K)};
                 if (p.expert_s2) s2_codes[slot * 2 + static_cast<uint64_t>(w)] = i;
             } else {
                 ok = is_shape(t, model::DType::u8, {R, K / 32});
@@ -715,6 +777,16 @@ const void* Weights::ptr(std::string_view name) const {
 
 // ------------------------------------------------------------------------------------------------ load
 
+std::string experts_host_short(const SystemMemory& m, uint64_t pinned, uint64_t host_codes) {
+    if (m.unified) return {};
+    uint64_t avail = m.ram_free;
+    if (m.shared_segment) avail = std::min(avail, m.shared_segment > m.shared_used ? m.shared_segment - m.shared_used : 0);
+    if (avail >= pinned + kExpertsHostKeep) return {};
+    return std::format("--experts-host-gib: {:.1f} GiB of pinned host memory ({:.1f} GiB of it the cold experts) and {:.0f} GiB "
+                       "kept free need more than the {:.1f} GiB the system can pin now: ask for fewer GiB or free some RAM",
+                       pinned / 1073741824.0, host_codes / 1073741824.0, kExpertsHostKeep / 1073741824.0, avail / 1073741824.0);
+}
+
 Result<std::unique_ptr<Weights>> load(Plan&& plan, gpu::Arena& arena, cudaStream_t stream) {
     const auto t0 = Clock::now();
     std::unique_ptr<Weights> w(new Weights());
@@ -744,6 +816,12 @@ Result<std::unique_ptr<Weights>> load(Plan&& plan, gpu::Arena& arena, cudaStream
     }
     if (p.r_k8 != Plan::kNone) st.k8_bytes = p.regions[p.r_k8].bytes;
     if (p.r_q4 != Plan::kNone) st.q4_bytes = p.regions[p.r_q4].bytes;
+    // experts_host: the RAM checked before a byte is pinned
+    if (p.host_experts) {
+        auto m = gpu::system_memory();
+        if (!m) return std::unexpected(m.error());
+        if (std::string why = experts_host_short(*m, p.pinned_bytes(), p.regions[p.r_hcodes].bytes); !why.empty()) return fail("{}", why);
+    }
     for (load::Region& r : p.regions) {
         if (r.where != load::Where::mapped || r.bytes == 0) continue;
         auto span = arena.mapped(r.bytes, r.tag);
@@ -776,6 +854,20 @@ Result<std::unique_ptr<Weights>> load(Plan&& plan, gpu::Arena& arena, cudaStream
         }
     } event_guard{events};
     for (auto& e : events) FP4_CUDA(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+    // experts_host: every expert slot's codes address, for the load's expert kernels and the forward pass
+    uint8_t* const* ctab = nullptr;
+    if (p.r_ctab != Plan::kNone) {
+        std::vector<uint8_t*> tab(p.code_at.size());
+        for (size_t s = 0; s < tab.size(); ++s) {
+            const uint32_t at = p.code_at[s];
+            tab[s] = static_cast<uint8_t*>(p.regions[(at & Plan::kHostCodes) ? p.r_hcodes : p.r_codes].ptr) +
+                     (at & ~Plan::kHostCodes) * kExpertCodes;
+        }
+        FP4_CUDA(cudaMemcpyAsync(p.regions[p.r_ctab].ptr, tab.data(), tab.size() * sizeof(void*), cudaMemcpyHostToDevice, stream));
+        FP4_CUDA(cudaStreamSynchronize(stream));
+        ctab = static_cast<uint8_t* const*>(p.regions[p.r_ctab].ptr);
+        st.host_experts = p.host_experts;
+    }
 
     auto* ring_host = static_cast<uint8_t*>(ring->host);
     auto* ring_dev = static_cast<uint8_t*>(ring->dev);
@@ -870,11 +962,21 @@ Result<std::unique_ptr<Weights>> load(Plan&& plan, gpu::Arena& arena, cudaStream
         FP4_CUDA(cudaMalloc(&scratch, static_cast<size_t>(kBatch) * (kExpertMatCodes + kExpertMatScales)));
         const cudaError_t eu = k::experts_w2_to_units(static_cast<uint8_t*>(p.regions[p.r_codes].ptr),
                                                       p.expert_s2 ? nullptr : static_cast<uint8_t*>(p.regions[p.r_scales].ptr),
-                                                      p.expert_layers() * kExperts, static_cast<uint8_t*>(scratch), kBatch, stream);
+                                                      p.expert_layers() * kExperts, static_cast<uint8_t*>(scratch), kBatch, stream, ctab);
         const cudaError_t es = cudaStreamSynchronize(stream);
         cudaFree(scratch);
         FP4_CUDA(eu);
         FP4_CUDA(es);
+        // the dead-unit mask from the codes in their final form (re-rounded blocks included)
+        const uint64_t words = static_cast<uint64_t>(p.expert_layers()) * kExperts * kExpertAliveWords;
+        auto* alive = static_cast<uint32_t*>(p.regions[p.r_alive].ptr);
+        FP4_CUDA(k::experts_alive_mask(static_cast<const uint8_t*>(p.regions[p.r_codes].ptr), p.expert_layers() * kExperts, alive, stream, ctab));
+        std::vector<uint32_t> host(words);
+        FP4_CUDA(cudaMemcpyAsync(host.data(), alive, words * 4, cudaMemcpyDeviceToHost, stream));
+        FP4_CUDA(cudaStreamSynchronize(stream));
+        st.dead_units.assign(static_cast<size_t>(p.expert_layers()), 0);
+        for (uint64_t i = 0; i < words; ++i)
+            st.dead_units[i / (kExperts * kExpertAliveWords)] += 32 - static_cast<uint32_t>(std::popcount(host[i]));
         st.units_s = seconds(tu, Clock::now());
         return {};
     };
@@ -893,12 +995,12 @@ Result<std::unique_ptr<Weights>> load(Plan&& plan, gpu::Arena& arena, cudaStream
             FP4_TRY(run_pass(ps));
             if (ps.x1 > ps.x0) {   // expert_s2: these experts' E8M0 scales are staged
                 auto* cdev = static_cast<unsigned long long*>(counters->dev);
-                FP4_CUDA(experts_to_s2(static_cast<uint8_t*>(p.regions[p.r_codes].ptr) + static_cast<uint64_t>(ps.x0) * kExpertCodes,
+                FP4_CUDA(experts_to_s2(ctab ? nullptr : static_cast<uint8_t*>(p.regions[p.r_codes].ptr) + static_cast<uint64_t>(ps.x0) * kExpertCodes,
                                        static_cast<const uint8_t*>(stage.ptr),
                                        static_cast<uint8_t*>(p.regions[p.r_scales].ptr) + static_cast<uint64_t>(ps.x0) * kExpertS2,
                                        static_cast<float*>(p.regions[p.r_scale2].ptr) + static_cast<uint64_t>(ps.x0) * 2,
                                        static_cast<uint8_t*>(p.regions[p.r_esc].ptr), reinterpret_cast<unsigned*>(cdev + 8),
-                                       static_cast<int>(ps.x1 - ps.x0), cdev, stream));
+                                       static_cast<int>(ps.x1 - ps.x0), cdev, stream, ctab ? ctab + ps.x0 : nullptr));
             }
             for (uint32_t ji = ps.job0; ji < ps.job1; ++ji) {
                 const QJob& j = p.qjobs[ji];
@@ -945,7 +1047,14 @@ Result<std::unique_ptr<Weights>> load(Plan&& plan, gpu::Arena& arena, cudaStream
         if (!f) return fail("cannot open the trunk4 file {}", p.t4_file.string());
         struct Closer {
             std::FILE* f;
-            ~Closer() { std::fclose(f); }
+            ~Closer() {
+#ifndef _WIN32
+                // Read once, here, through the page cache: out of it with the file (1.9 GB that on a DGX Spark the
+                // GPU's own allocations would first have to win back), as the Qwen engine does with its side file
+                ::posix_fadvise(::fileno(f), 0, 0, POSIX_FADV_DONTNEED);
+#endif
+                std::fclose(f);
+            }
         } closer{f};
         auto read_at = [&](uint64_t at, void* dst, size_t bytes) {
 #ifdef _MSC_VER
@@ -1023,7 +1132,18 @@ Result<std::unique_ptr<Weights>> load(Plan&& plan, gpu::Arena& arena, cudaStream
             }
         auto q = dev(name);
         if (!q) return std::unexpected(q.error());
-        l.bf = kern::ProdMatrix{kern::WFmt::bf16, M, K, kern::prod_chains(kern::WFmt::bf16, M, K), *q, nullptr, 1.f};
+        int chains = kern::prod_chains(kern::WFmt::bf16, M, K);
+        if (p.kplan_alt) chains = chains > 1 ? chains / 2 : (K / 64) % 2 == 0 && K / 128 >= 2 ? 2 : 1;   // the noise floor's other order
+        l.bf = kern::ProdMatrix{kern::WFmt::bf16, M, K, chains, *q, nullptr, 1.f};
+        // ref_mx8: a linear the release serves as MXFP8 (its first tensor has a qscale_weight; the fused DSA input's three
+        // all have one) gets its E4M3 values in place, by the qscales' own rule (the scale computed, not read)
+        if (p.ref_mx8 && name.ends_with(".weight") && p.index.find(name.substr(0, name.size() - 6) + "qscale_weight")) {
+            FP4_CUDA(kern::mx8_fake_weights(const_cast<uint16_t*>(*q), M, K, stream));
+            FP4_CUDA(cudaStreamSynchronize(stream));   // before any engine stream reads them (README "Start-up writes")
+            l.mx8 = true;
+            l.h16 = static_cast<uint16_t*>(p.regions[p.r_h16].ptr);
+            l.h16_elems = p.regions[p.r_h16].bytes / 2;
+        }
         return l;
     };
     auto host3 = [&](const std::string& name, float out[3]) -> Result<void> {
@@ -1084,7 +1204,8 @@ Result<std::unique_ptr<Weights>> load(Plan&& plan, gpu::Arena& arena, cudaStream
         FP4_TRY(set(m.sh_w1, bf16_mat(F + "shared_experts.w1.weight", kExpertHidden, kDim)));
         FP4_TRY(set(m.sh_w2, bf16_mat(F + "shared_experts.w2.weight", kDim, kExpertHidden)));
         const uint64_t first = static_cast<uint64_t>(el) * kExperts;
-        m.codes = static_cast<uint8_t*>(p.regions[p.r_codes].ptr) + first * kExpertCodes;
+        m.codes = ctab ? nullptr : static_cast<uint8_t*>(p.regions[p.r_codes].ptr) + first * kExpertCodes;
+        if (ctab) m.ctab = ctab + first;
         m.scales = static_cast<uint8_t*>(p.regions[p.r_scales].ptr) + first * kExpertScales;
         m.scale2 = static_cast<float*>(p.regions[p.r_scale2].ptr) + first * 2;
         m.scale2_host.assign(scale2_all.begin() + static_cast<ptrdiff_t>(first * 2),
@@ -1094,6 +1215,7 @@ Result<std::unique_ptr<Weights>> load(Plan&& plan, gpu::Arena& arena, cudaStream
             m.scales = static_cast<uint8_t*>(p.regions[p.r_scales].ptr) + first * kExpertS2;
             m.esc = static_cast<const uint8_t*>(p.regions[p.r_esc].ptr);
         }
+        if (p.r_alive != Plan::kNone) m.alive = static_cast<const uint32_t*>(p.regions[p.r_alive].ptr) + first * kExpertAliveWords;
         // K-plans: chosen once per shape (prod.h); 10 experts per call in decode.
         m.w1_chains = kern::prod_chains(kern::WFmt::nvfp4, kExpertHidden, kLatent, kExpertsPerToken);
         m.w2_chains = kern::prod_chains(kern::WFmt::nvfp4, kLatent, kExpertHidden, kExpertsPerToken);

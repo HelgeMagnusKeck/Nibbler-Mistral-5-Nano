@@ -11,6 +11,8 @@
 #       the policies' tokens per ms per prompt group against fixed mtp 1, the copy drafts (engine.cpp CopyIndex and
 #       choose_widths) simulated where the text repeats (copy 0 and the given copy); with --costs-s also S requests at
 #       once (no copy)
+#   python -I tools\nano\mtp_replay.py tree --costs <nano_rows --costs output> <record of --top2 1>[::<labels>] ...
+#       [--over 0,0.3,0.6]   lever 16: the policy with and without the head's second choice for draft 1 as one more row
 import argparse, bisect, collections, json, math, os, re, sys
 
 sys.stdout.reconfigure(encoding="utf-8")
@@ -101,6 +103,7 @@ class Record:
 
     def __init__(self, label, prompt):
         self.label, self.prompt, self.x, self.d, self.p = label, prompt, [], [], []
+        self.a2, self.pa2 = [], []   # nano_rows --top2: the head's second choice for draft 1, its probability
 
     def chain(self, g):
         """How many leading drafts of position g equal the tokens."""
@@ -126,9 +129,14 @@ def read_records(path, labels=None):
             cur.prompt = [int(v) for v in f[1:]]
         elif f[0] == "T":
             cur.x.append(int(f[1]))
-            k = (len(f) - 2) // 2
+            # the drafts' ids, then their probabilities (the first field with a point); nano_rows --top2 adds the
+            # head's second choice for draft 1 and its probability (lever 16)
+            k = next((i - 2 for i in range(2, len(f)) if "." in f[i]), (len(f) - 2) // 2)
             cur.d.append([int(v) for v in f[2:2 + k]])
             cur.p.append([float(v) for v in f[2 + k:2 + 2 * k]])
+            if len(f) >= 4 + 2 * k:
+                cur.a2.append(int(f[2 + 2 * k]))
+                cur.pa2.append(float(f[3 + 2 * k]))
     return recs
 
 
@@ -772,6 +780,94 @@ def main():
             print("  %-22s " % setname + "  ".join("%s %d: %.1f (%+.1f%%)" % (m[0], m[1], v, (v / base - 1) * 100) for m, v in res))
 
 
+TREE_BINS = [0, .02, .05, .1, .15, .2, .3, .4, .5]
+
+
+def tree_bin(p):
+    return max(b for b in range(len(TREE_BINS)) if p >= TREE_BINS[b])
+
+
+def tree_replay(argv):
+    """Lever 16: the depth policy (Model d3, one slot, no copy) with and without the head's second choice for draft 1 as
+    one more row of the window [x, d1 .. dk, a1] (records of nano_rows --record --top2 1). a1 is offered when k >= 1 and
+    its chance of being the token (learned by the bin of its probability, as the engine's tables learn) beats the rate
+    times its row (the step's next row plus `over` ms for the tree's own launches); a round that takes it keeps 2
+    tokens. The oracle offers it only where it is taken (a bound)."""
+    ap = argparse.ArgumentParser(description="lever 16: a second draft beside draft 1, replayed")
+    ap.add_argument("records", nargs="+", help="record files of nano_rows --top2 1, each optionally ::labels-file")
+    ap.add_argument("--costs", required=True)
+    ap.add_argument("--over", default="0,0.3,0.6", help="the tree row's own cost beside its row's step time, ms")
+    a = ap.parse_args(argv)
+    C = Costs(a.costs)
+    print("costs:", C.describe())
+    recs = []
+    for spec in a.records:
+        path, _, lab = spec.partition("::")
+        recs += read_records(path, json.load(open(lab, encoding="utf-8")) if lab else None)
+    cal, n, t1, t2 = collections.defaultdict(lambda: [0, 0]), 0, 0, 0
+    for r in recs:
+        if len(r.a2) < len(r.x) - 1:
+            sys.exit("tree: %s has no second choices (nano_rows --top2 1)" % r.label)
+        for g in range(len(r.x) - 1):
+            n += 1
+            b = tree_bin(r.pa2[g])
+            cal[b][1] += 1
+            cal[b][0] += r.x[g + 1] == r.a2[g]
+            t1 += r.x[g + 1] == r.d[g][0]
+            t2 += r.x[g + 1] == r.a2[g]
+    print("positions %d: the token is draft 1 in %.1f %%, the second choice in %.1f %%" % (n, 100 * t1 / n, 100 * t2 / n))
+    print("the second choice by its probability (bin: positions, share that is the token): " +
+          ", ".join("%.2f: %d %.3f" % (TREE_BINS[b], cal[b][1], cal[b][0] / cal[b][1]) for b in sorted(cal)))
+
+    def run(rec, mode, over, st):
+        pol, rate, tab = st["pol"], st["rate"], st["tab"]
+        n_, g, pending, ms, offered, taken = len(rec.x), 0, 1, 0.0, 0, 0
+        while g < n_ - 1:
+            R = rate[0] / rate[1]
+            L = rec.chain(g)
+            passes, k = pol.plan(rec, g, pending, R, C, 3)
+            keep, rows, offer = 1 + min(k, L), 1 + k, False
+            hit = rec.x[g + 1] == rec.a2[g]
+            b = tree_bin(rec.pa2[g])
+            if mode != "chain" and k >= 1:
+                offer = hit if mode == "oracle" else tab[b][0] / tab[b][1] > R * (C.step(rows + 1) - C.step(rows) + over)
+            if offer:
+                rows += 1
+                offered += 1
+                if hit:
+                    keep, taken = 2, taken + 1
+            tab[b][0] += hit
+            tab[b][1] += 1
+            rms = C.draft(pending, passes) + C.step(rows) + C.emit + (over if offer else 0)
+            pol.learn(rec, g, passes, k, L)
+            keep = min(keep, n_ - 1 - g)
+            rate[0], rate[1] = rate[0] * 0.98 + keep, rate[1] * 0.98 + rms
+            ms, g, pending = ms + rms, g + keep, keep
+        return n_ - 1, ms, offered, taken
+
+    groups = collections.OrderedDict()
+    for r in recs:
+        w = r.label.split(" ")[0]
+        groups.setdefault(w if w in ("new", "tests", "edit", "rewrite") and not r.label.startswith("rewrite prose") else "prose", []).append(r)
+    for over in (float(v) for v in a.over.split(",")):
+        print("tree row's own cost %.2f ms:" % over)
+        for gname, rs in list(groups.items()) + [("all", recs)]:
+            res = {}
+            for mode in ("chain", "tree", "oracle"):
+                # fresh state per mode; the second choice's table starts as 8 positions at its bin's middle
+                st = {"pol": Model(3), "rate": [1.7, 18.0],
+                      "tab": {b: [8 * m, 8.0] for b, m in enumerate([.01, .035, .075, .125, .175, .25, .35, .45, .6])}}
+                T, M, X, A = 0, 0.0, 0, 0
+                for r in rs:
+                    t, m, x, y = run(r, mode, over, st)
+                    T, M, X, A = T + t, M + m, X + x, A + y
+                res[mode] = (T / M, X, A)
+            c = res["chain"][0]
+            print("  %-8s chain %.1f tok/s | tree %+.2f %% (%d offered, %d taken) | oracle %+.2f %% (%d)" % (
+                gname, 1000 * c, 100 * (res["tree"][0] / c - 1), res["tree"][1], res["tree"][2],
+                100 * (res["oracle"][0] / c - 1), res["oracle"][2]))
+
+
 def print_tables(paths):
     """The engine's prior tables (engine.cpp DepthTables kPrior / kAhead) from records: acceptance by bin."""
     recs = [r for p in paths for r in read_records(p)]
@@ -804,5 +900,8 @@ if __name__ == "__main__":
         sys.exit(0)
     if len(sys.argv) > 1 and sys.argv[1] == "tables":
         print_tables(sys.argv[2:])
+        sys.exit(0)
+    if len(sys.argv) > 1 and sys.argv[1] == "tree":
+        tree_replay(sys.argv[2:])
         sys.exit(0)
     main()

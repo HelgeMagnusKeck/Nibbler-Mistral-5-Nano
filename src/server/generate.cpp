@@ -529,6 +529,16 @@ public:
         think_calls_ = !forced && !tools.empty();
         parser_.reset(false, tools, unknown, think_calls_);
         opening_.assign(opening.begin(), opening.end());
+        // Lever 70: the parser's verdict on a call, for the engine (RequestSpec::text_call): after a call that went out
+        // as text its one_call stop and ThinkControl stand where the parser stands. Copies of the names: the engine
+        // keeps the function until it is done with the request.
+        auto names = std::make_shared<std::vector<std::string>>();
+        for (const chat::ToolSpec& t : tools) names->emplace_back(t.name);
+        text_call_ = [tok = &s_.tok, names, unknown](std::span<const int32_t> name) {
+            std::vector<chat::ToolSpec> specs(names->size());
+            for (size_t k = 0; k < specs.size(); ++k) specs[k].name = (*names)[k];
+            return chat::call_is_text(*tok, specs, unknown, name);
+        };
     }
 
     // tool_choice "required" among several tools: the model may think first (it opens nearly every reply with [THINK],
@@ -553,6 +563,7 @@ public:
         spec.media = base_.media;
         spec.one_call = one_call_;
         spec.think_calls = think_calls_;
+        spec.text_call = text_call_;
         if (engine_ctl_ && think_.active) {
             spec.think.thinking = true;
             spec.think.budget = static_cast<int32_t>(think_.budget);
@@ -625,6 +636,7 @@ public:
             spec.media = base_.media;   // the spans lie in the old prompt: their cells stay
             spec.one_call = one_call_;
             spec.think_calls = think_calls_;
+            spec.text_call = text_call_;
             ++passes_;
             job_ = std::make_unique<Job>();   // the last pass's Job is done (run_pass returned after b.done)
             Result<SlotId> next = s_.engine.submit(spec, job_.get());
@@ -720,7 +732,7 @@ private:
                         continue;
                     }
                     const TokenInfo* info = i < b.info.size() ? &b.info[i] : nullptr;
-                    if (held_) {   // the engine went on after it (one that ignores one_call): the model's, as written
+                    if (held_) {   // the model went on after it: the model's, as written
                         held_ = false;
                         take(kToolCalls, held_info_ ? &*held_info_ : nullptr, events);
                         if (ended_ || cut_) break;
@@ -734,9 +746,9 @@ private:
                             end_first_call(events);
                             break;
                         }
-                        // Where the engine stops (RequestSpec::one_call; it never feeds this id) after calls that
-                        // went out as text: it opens the first call the client gets. Held until the pass ends (the
-                        // next pass goes on from it), so it never reaches the parser as a call without a name.
+                        // After calls that went out as text it opens the first call the client gets, and the engine
+                        // writes on (lever 70: RequestSpec::text_call). Held until the next id, so a pass that ends
+                        // right after it (the cap) does not give the parser a call without a name.
                         if (second_call(place_, id)) {
                             held_ = true;
                             held_info_ = info ? std::optional<TokenInfo>(*info) : std::nullopt;
@@ -760,24 +772,10 @@ private:
                 log_divergence(s_.tok, writer_ ? writer_->id() : std::string_view(id_), sid, passes_, b.finish);
                 accumulate(b.finish);
                 if (held_) {
-                    // The engine stopped at the held [TOOL_CALLS]: the model goes on from it in one more pass (its
-                    // prompt is a cache hit up to that id), if the cap leaves a token after it (a call the cap cuts
-                    // in that pass is cut as any other). With none the reply ends before it, a [TOOL_CALLS] alone
-                    // would read as a call without a name, but it counts as written: a reply that reached the cap
-                    // shows max_tokens.
+                    // The pass ended right after the held [TOOL_CALLS] (the cap): the reply ends before it, a
+                    // [TOOL_CALLS] alone would read as a call without a name, but it counts as written.
                     held_ = false;
-                    if (b.finish.reason == FinishReason::stop && generated_ + 1 < cap_ && !gone_ && !stops_.hit()) {
-                        take(kToolCalls, held_info_ ? &*held_info_ : nullptr, events);
-                        flush_out();
-                        return true;
-                    }
                     ++generated_;
-                    if (b.finish.reason == FinishReason::stop && generated_ >= cap_) {
-                        Finish f = total_;
-                        f.reason = FinishReason::length;
-                        finish(f);
-                        return false;
-                    }
                 }
                 if (!inject_.empty() && !gone_ && !stops_.hit() && b.finish.reason != FinishReason::error) {
                     write_own();
@@ -1435,12 +1433,13 @@ private:
     Finish total_;
     std::vector<int32_t> kept_, inject_, opening_;
     bool cut_ = false, calls_done_ = false, budget_spent_ = false;
-    // one_call: where the reply stands in a call, as the engine reads it (engine_api.h call_place), and a [TOOL_CALLS]
-    // the engine stopped at after calls that went out as text, held until the pass ends (with its logprobs entry)
+    // one_call: where the reply stands in a call as the ids alone say (engine_api.h call_place: after a call that went
+    // out as text it stays in the arguments), and the [TOOL_CALLS] after such calls, held until the next id
     CallPlace place_ = CallPlace::outside;
     bool held_ = false;
     std::optional<TokenInfo> held_info_;
     bool think_calls_ = true;           // RequestSpec::think_calls (start_parser)
+    TextCall text_call_;                // RequestSpec::text_call (start_parser; lever 70)
     std::unique_ptr<Job> job_;          // the pass's Sink; the engine writes into it until done
     SlotId sid_ = 0;
     bool job_live_ = false, listed_ = false;   // the engine may still write into job_; sid_ is in s_.active

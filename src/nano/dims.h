@@ -56,6 +56,9 @@ inline constexpr unsigned long long kExpertMatScales = 1ull * kExpertHidden * kL
 inline constexpr unsigned long long kExpertMatMx = 1ull * kExpertHidden * kLatent / 32;      // 98,304 (E8M0 as shipped)
 inline constexpr unsigned long long kExpertCodes = 2 * kExpertMatCodes;
 inline constexpr unsigned long long kExpertScales = 2 * kExpertMatScales;
+// The dead-unit mask (moe_sparse; weights.h MoeW::alive): per expert 128 words, bit u of word w = hidden unit 32 w + u
+// has a non-zero w2 code.
+inline constexpr int kExpertAliveWords = kExpertHidden / 32;
 
 // Option expert_s2 (lever 61, expert.h experts_to_s2; with moe_sparse only): the experts' scales as 2-bit steps over a
 // base per row instead of E4M3 bytes. Every block's scale is today's E4M3 power of two (2^rel under scale2, rel in

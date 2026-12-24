@@ -23,7 +23,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -34,9 +36,12 @@
 #include "src/server/vision.h"
 #ifdef FP4_WITH_VISION
 #include "src/server/gpu_tower.h"
+#include "src/vision/pixtral.h"
+#include "src/vision/pixtral_kernels.h"
 #endif
 #include "src/text/tokenizer.h"
 #ifdef FP4_WITH_NANO
+#include "src/engine/memplan.h"
 #include "src/gpu/gpu.h"
 #include "src/nano/engine.h"
 #include "src/nano/weights.h"
@@ -109,7 +114,7 @@ std::filesystem::path exe_dir() { return fp4::sys::exe_path().parent_path(); }
 #define FP4_SEP "/"
 #endif
 
-// --plan's answer: the Qwen server's JSON shape with ok false (there is no memory plan for Nano).
+// --plan's answer when no plan can be made (no checkpoint, an option out of range): the JSON shape with ok false.
 std::string plan_error(const std::string& message) {
     std::string out(message.size() * 6 + 64, '\0');
     fp4::json::Writer w(out.data(), out.size());
@@ -117,6 +122,172 @@ std::string plan_error(const std::string& message) {
     out.resize(w.size());
     return out;
 }
+
+#ifdef FP4_WITH_NANO
+// What the process holds of the GPU's memory when the engine fits its context, besides the image encoder: the CUDA
+// context and its first kernel code (adapter_dedicated_used counts it; --plan opens no context, so it adds this).
+// Measured on this laptop, Windows, the App's settings (2026-12-23): 152-162 MiB at the fit (the start's free figure
+// against the plan's without it), 154 MiB after the load (Dedicated Usage of the process less /health's device).
+constexpr uint64_t kStartDevice = 160ull << 20;
+
+// The image encoder's memory for --plan, which does not load it: Pixtral::load's layout (src/vision/pixtral.cpp) from
+// params.json, the server's form (host_weights): the weights in pinned host memory; on the GPU two layer buffers, the
+// zero biases and the workspace for max_patch_rows; pinned besides the weights the patch staging and the embedding
+// cache. Kept in step with pixtral.cpp by hand: a start's /health "memory" checks it (src/server/README "--plan").
+struct VisionBytes {
+    uint64_t device = 0, pinned = 0;
+};
+[[maybe_unused]] fp4::Result<VisionBytes> vision_plan_bytes(const std::string& model_dir, int64_t max_patch_rows, int64_t cache_rows) {
+#ifdef FP4_WITH_VISION
+    auto c = fp4::vision::read_pixtral_config(model_dir);
+    if (!c) return std::unexpected(c.error());
+    const auto a = [](uint64_t x) { return (x + 255) / 256 * 256; };
+    const uint64_t W = static_cast<uint64_t>(c->hidden), F = static_cast<uint64_t>(c->inter), E = static_cast<uint64_t>(c->lm_width);
+    const uint64_t L = static_cast<uint64_t>(c->layers), K = fp4::vision::pix::kPatchK;
+    const uint64_t layer = a(3 * W * W * 2) + a(W * W * 2) + a(2 * F * W * 2) + a(F * W * 2) + 2 * a(W * 4);   // one copy piece
+    const uint64_t tail = a(W * 4) + a(W * 4 * W * 2) + a(E * W * 2) + a(E * E * 2);   // norm, merge, adapter: the last piece
+    const uint64_t zero = a(std::max({3 * W, 2 * F, E, 4 * W}) * 4);
+    const uint64_t weights = a(W * K * 2) + a(W * 4) + L * layer + tail + zero;
+    const int64_t side = 2 * ((c->image_size + 2 * c->patch - 1) / (2 * c->patch));
+    const uint64_t n = static_cast<uint64_t>(std::max<int64_t>(4, std::min(max_patch_rows, side * side)));
+    const uint64_t work = a(n * W * 4) + 2 * a(n * W * 2) + a(n * 3 * W * 2) + a(std::max({n * 2 * F * 2, n * K * 2, n / 4 * E * 2})) +
+                          a(n * 588 * 4) + zero;
+    return VisionBytes{work + 2 * std::max(layer, tail),
+                       weights + n * 588 * 4 + static_cast<uint64_t>(cache_rows) * fp4::server::kVisionWidth * 2};
+#else   // built without src/vision: a start loads no encoder
+    (void)model_dir, (void)max_patch_rows, (void)cache_rows;
+    return VisionBytes{};
+#endif
+}
+
+// --plan (src/server/README "--plan"): what a start with these options would take on this machine, as the Qwen
+// server's --plan answers it (the Nibbler app reads it with the same parser), from the engine's own fit
+// (nano::plan_start) and the machine as a start would find it: a nibbler server on `port` counted as stopped (the
+// start would replace it), the image encoder and the CUDA context counted as held. No CUDA context, no weight read.
+std::string plan_json(const fp4::nano::EngineOptions& es, bool vision, int64_t max_patch_rows, int64_t cache_rows, int port) {
+    std::string err;
+    const auto driver = fp4::gpu::check_driver();
+    auto machine = fp4::gpu::system_memory();
+    const std::optional<fp4::gpu::ServerProcess> running = fp4::gpu::server_on_port(port);
+    if (machine && running && running->counted)
+        *machine = fp4::engine::without_server(*machine, running->memory.dedicated, running->memory.shared, running->ram);
+    VisionBytes vb;
+    std::optional<fp4::nano::StartPlan> sp;
+    if (!driver) err = driver.error().message;
+    else if (!machine) err = machine.error().message;
+    else if (auto v = vision ? vision_plan_bytes(es.model_dir, max_patch_rows, cache_rows) : fp4::Result<VisionBytes>(VisionBytes{}); !v)
+        err = "the image encoder: " + v.error().message + " (start with --no-vision to serve text only)";
+    else {
+        vb = *v;
+        // The memory as the start's fit finds it (engine.cpp run): the share and every process's use of it, this one's
+        // encoder and context included; unified memory (the DGX Spark) takes the encoder's pinned memory from the
+        // same RAM. What CUDA would say is free is not known without a context: the share's free part stands in (on
+        // this laptop CUDA's figure is the larger, it counts what Windows lends beyond the share).
+        fp4::nano::FitMemory fm;
+        fm.unified = machine->unified;
+        fm.share = machine->share;
+        const uint64_t used = machine->share_used + kStartDevice + vb.device + (machine->unified ? vb.pinned : 0);
+        fm.used = used;
+        fm.cuda_free = machine->share > used ? machine->share - used : 0;
+        auto p = fp4::nano::plan_start(es, fm);
+        if (!p) err = p.error().message;
+        else sp = *p;
+    }
+    std::string out(16384, '\0');
+    fp4::json::Writer w(out.data(), out.size());
+    auto sys = [&](const fp4::SystemMemory& m) {
+        w.key("system").begin_object();
+        w.key("gpuShare").unsigned_integer(m.share).key("gpuShareUsed").unsigned_integer(m.share_used);
+        w.key("sharedGpuMemory").unsigned_integer(m.shared_segment).key("sharedGpuMemoryUsed").unsigned_integer(m.shared_used);
+        w.key("ramTotal").unsigned_integer(m.ram_total).key("ramFree").unsigned_integer(m.ram_free);
+        w.key("ramInstalled").unsigned_integer(m.ram_installed).key("unified").boolean(m.unified);
+        // only when a server listens on the port: the figures above are as if it had stopped (counted)
+        if (running) {
+            w.key("runningServer").begin_object();
+            w.key("pid").unsigned_integer(running->pid).key("port").integer(port).key("counted").boolean(running->counted);
+            if (running->counted) {
+                w.key("device").unsigned_integer(running->memory.dedicated);
+                w.key("pinned").unsigned_integer(running->memory.shared).key("ram").unsigned_integer(running->ram);
+            }
+            w.end_object();
+        }
+        w.end_object();
+    };
+    w.begin_object().key("format").integer(1);
+    if (!sp) {
+        w.key("ok").boolean(false).key("error").string(err);
+        if (machine) sys(*machine);
+    } else {
+        const fp4::nano::StartPlan& p = *sp;
+        // --experts-host-gib: the start's own RAM check (nano::load), the encoder's pinned memory counted too
+        bool ok = p.ok;
+        std::string error = p.error;
+        if (ok && p.pinned_experts)
+            if (std::string why = fp4::nano::experts_host_short(*machine, p.pinned + vb.pinned, p.pinned_experts); !why.empty())
+                ok = false, error = std::move(why);
+        w.key("ok").boolean(ok).key("error").string(error);
+        sys(*machine);
+        // The GPU: the weights with the load's staging (freed after the load, counted by the fit), the engine's buffers
+        // and the CUDA context, the encoder. Pinned: the mapped tables (the embedding, the K8 head with the head
+        // screen), the rest (the load's read ring, the encoder's weights, staging and embedding cache)
+        const uint64_t weights = p.weights + p.stage, engine = p.engine + kStartDevice;
+        const uint64_t pinned = p.pinned + vb.pinned;
+        w.key("need").begin_object();
+        w.key("device").unsigned_integer(weights + engine + vb.device);
+        w.key("deviceWeights").unsigned_integer(weights).key("deviceStaging").unsigned_integer(p.stage).key("deviceTables").integer(0);
+        w.key("deviceEngine").unsigned_integer(engine).key("deviceVision").unsigned_integer(vb.device);
+        w.key("deviceHeadroom").unsigned_integer(p.kept);   // not in "device": the fit keeps it free above it
+        w.key("engineKvPool").unsigned_integer(p.kv).key("engineSlots").unsigned_integer(p.slot_state);
+        w.key("enginePrompt").unsigned_integer(p.prompt);
+        w.key("engineOther").unsigned_integer(engine - p.kv - p.slot_state - p.prompt);
+        w.key("pinned").unsigned_integer(pinned).key("pinnedTables").unsigned_integer(p.pinned_tables);
+        w.key("pinnedExperts").unsigned_integer(p.pinned_experts);   // of the tables: --experts-host-gib
+        w.key("pinnedSnapshots").integer(0).key("pinnedHostTier").integer(0);
+        w.key("pinnedBuffers").unsigned_integer(pinned - p.pinned_tables).key("hostNgramCache").integer(0);
+        w.key("freeShare").unsigned_integer(p.free);
+        w.end_object();
+        w.key("plan").begin_object();
+        w.key("context").integer(p.context).key("contextAsked").integer(p.asked).key("slots").integer(p.slots);
+        w.key("snapshots").integer(p.snapshots).key("snapshotsAuto").boolean(false);
+        // kv_pool: the pool's tokens for all slots together, one request up to "context"
+        w.key("kvTokens").integer(p.kv_pool ? static_cast<int64_t>(p.kv_tokens) : static_cast<int64_t>(p.context) * p.slots);
+        w.key("kvGib").number(p.kv / 1073741824.0).key("kvPool").boolean(p.kv_pool);
+        w.key("kvAuto").boolean(false).key("promptChunk").integer(p.prompt_chunk).key("bytesPerToken").unsigned_integer(p.per_token);
+        w.key("why").string(p.note);
+        w.end_object();
+        // The share: at least what the smallest start that goes on needs, at most what leaves Windows the RAM for the
+        // pinned memory (src/engine/memplan.h share_advice, the Qwen plan's rule). Linux has no share to set: unified
+        // memory gets a sentence only when the machine is too small; under WSL the Windows share is out of sight
+        const uint64_t before = kStartDevice + vb.device;
+        const auto advice_for = [&](uint64_t need) {
+            return fp4::engine::share_advice(*machine, static_cast<double>(need + before), static_cast<double>(pinned));
+        };
+        fp4::engine::ShareAdvice adv{};
+        std::string text;
+#ifndef _WIN32
+        if (machine->unified)
+#endif
+        {
+            adv = advice_for(p.least_need);
+            text = fp4::engine::share_advice_text(*machine, adv);
+        }
+        if (text.empty() && p.ok && p.context < p.asked) {
+            text = std::format("The context asked for ({}) does not fit the free GPU memory: the server takes {}", p.asked, p.context);
+#ifdef _WIN32
+            text += std::format(". A GPU share of at least {} GB would hold it", advice_for(p.asked_need).min_gb);
+#endif
+        }
+        w.key("advice").begin_object();
+        w.key("minShareGb").integer(adv.min_gb).key("maxShareGb").integer(adv.max_gb);
+        w.key("installedGib").number(adv.installed_gib).key("text").string(text);
+        w.end_object();
+    }
+    w.end_object();
+    if (!w.ok()) return plan_error("the plan did not fit its buffer");
+    out.resize(w.size());
+    return out;
+}
+#endif
 
 // The checkpoint's own name and the name an installation gives it, as subfolders of a models folder.
 constexpr const char* kCheckpointNames[] = {"mistral-5-nano", "Mistral-5-Nano-95B-A7B-Preview"};
@@ -133,6 +304,19 @@ bool is_checkpoint(const std::filesystem::path& dir, bool weights) {
     std::error_code ec;
     return std::filesystem::is_regular_file(dir / "tekken.json", ec) &&
            (!weights || std::filesystem::is_regular_file(dir / "params.json", ec));
+}
+
+// The last component of a folder's path (/v1/status "checkpoint": the name only, the path stays on this machine); a
+// trailing separator is not a component.
+std::string folder_name(std::string_view dir) {
+#ifdef _WIN32
+    constexpr std::string_view seps = "/\\";
+#else
+    constexpr std::string_view seps = "/";
+#endif
+    while (dir.size() > 1 && seps.find(dir.back()) != std::string_view::npos) dir.remove_suffix(1);
+    const size_t cut = dir.find_last_of(seps);
+    return std::string(cut == std::string_view::npos ? dir : dir.substr(cut + 1));
 }
 
 // DIR itself when it is a checkpoint, else DIR/<one of kCheckpointNames>; empty when neither is.
@@ -176,8 +360,10 @@ void usage() {
         "                         DIR" FP4_SEP "Mistral-5-Nano-95B-A7B-Preview\n"
         "                         (default: NIBBLER_MODEL_DIR, else the program's .." FP4_SEP "models, else this machine's copy)\n"
         "  --model-dir DIR        the same as --models\n"
-        "  --plan                 answers {\"ok\":false,...}: there is no memory plan for Mistral 5 Nano (the Qwen\n"
-        "                         server's --plan); the engine fits its context to the free GPU memory at start\n"
+        "  --plan                 print what a start with these options would take on this PC as one line of JSON\n"
+        "                         (GPU and pinned memory, the context the engine would fit to the free GPU memory, and\n"
+        "                         if it would not start, why) and end with 0 (it would start) or 1: the checkpoint's\n"
+        "                         headers only, no GPU work, the model is not loaded\n"
         "  --api-key KEY          require this key on every route but /health\n"
         "  --ctx N                context in tokens per request (131072; 2 to 2097152: anything else stops the start with\n"
         "                         exit code 2). The Nano engine's caches take ctx x slots x 9,248 bytes (10,404 with\n"
@@ -208,9 +394,6 @@ void usage() {
         "  --prompt-a8 [N]        Nano engine, with --trunk8: prompt chunks run the 8-bit block linears on 8-bit rows\n"
         "                         (int8 x int8 tensor cores: faster reading, prompt numbers change slightly; decode steps\n"
         "                         stay as they are): 1 (alone) a scale per row, 2 a scale per 32 values (closer, slower)\n"
-        "  --no-k8-tma            Nano engine, with --prompt-a8 2: its 8-bit products on the tiles before the TMA-fed ones\n"
-        "                         (the same numbers, reads 2-3 %% slower; NIBBLER_K8_TMA=0 does the same; --k8-tma on, the\n"
-        "                         default)\n"
         "  --prompt-moe4          Nano engine: prompt chunks run the routed experts on 4-bit rows (two FP4 terms per value,\n"
         "                         FP4 tensor cores: faster reading, prompt numbers change slightly; decode steps stay)\n"
         "  --prompt-t4x2          Nano engine, with --trunk4 (nothing without it): prompt chunks run the NVFP4 block\n"
@@ -218,11 +401,18 @@ void usage() {
         "                         faster reading, prompt numbers change slightly; decode steps stay)\n"
         "  --kv8                  Nano engine: the attention caches' K and V in the model's trained FP8 form (528 instead\n"
         "                         of 1,024 bytes per layer and token: more context per slot fits)\n"
+        "  --kv-pool              Nano engine: the attention caches as one pool shared by all slots (the same tokens): a\n"
+        "                         long request takes what short ones leave, one request up to all of it; idle conversations\n"
+        "                         give theirs back when it runs full (option, default off)\n"
         "  --moe-sparse           Nano engine: the routed experts' w2 read only the hidden units in use (about 12 %%;\n"
         "                         w2 re-laid at load; faster decode, numbers change slightly)\n"
         "  --no-expert-s2         Nano engine, with --moe-sparse: the routed experts' block scales as E4M3 bytes instead of\n"
         "                         2-bit steps over a base per row (the default: the same numbers, 4.6 GiB less memory,\n"
         "                         faster expert products)\n"
+        "  --experts-host-gib G   Nano engine, with --moe-sparse: G GiB of the least chosen routed experts (3 MB each) read\n"
+        "                         from pinned host memory instead of the GPU share, which keeps that much more for the\n"
+        "                         context (the same numbers; slower reading, decode a little slower). The start refuses\n"
+        "                         when the RAM cannot spare it and 4 GiB more (0 off)\n"
         "  --mtp N                Nano engine: multi-token prediction, N draft tokens per round (0..3; 0 off). The tokens\n"
         "                         are those without drafts; only the speed changes\n"
         "  --mtp-hot K            Nano engine, with --mtp: drafts scored over K frequent token ids only (32768: a draft-only\n"
@@ -236,6 +426,12 @@ void usage() {
         "  --copy-wide R          Nano engine, with --copy 16 or more: a copy that kept a whole window of 16+ rows may\n"
         "                         verify 64 or 128 rows (R at most; 0 off) where its expected length pays for them.\n"
         "                         Tokens unchanged, only the speed changes\n"
+        "  --copy-corpus N        Nano engine, with --copy: keep N MiB (1..4096; 0 off, the default; --no-copy-corpus)\n"
+        "                         of what earlier requests wrote (each behind its prompt's last new tokens) and let\n"
+        "                         later requests copy drafts from it: a retried request or the same agent task sent\n"
+        "                         again copies the earlier reply (the same tokens; 64 MiB hold ~1M tokens). Requests\n"
+        "                         then run faster when their text matches another client's, a timing side channel\n"
+        "                         between users: requests with a cache_salt neither add to it nor read from it\n"
         "  --head-screen [C]      Nano engine, with --head8: decode rows scored by a 4-bit screen of the head, the ids it\n"
         "                         cannot rule out (at most C per row, 16384) rescored exactly; the 8-bit head moves to\n"
         "                         host memory. Greedy and min-p rows with top_p 1 get the tokens of the full head\n"
@@ -287,7 +483,7 @@ int main(int argc, char** argv) {
     fp4::server::ServerConfig cfg;
     fp4::server::FakeOptions fo;
     bool fake = false;
-    bool plan = false;      // --plan: no memory plan for Nano (answered with ok false)
+    bool plan = false;      // --plan: the start's memory and context as JSON, without starting
     std::string models;     // --models / --model-dir
     int prompt_chunk = 0;   // --prompt-chunk: 0 = the engine's default
     int prompt_budget = 0;  // --prompt-budget: 0 = off
@@ -299,13 +495,16 @@ int main(int argc, char** argv) {
     bool prompt_moe4 = false;             // the Nano engine's two-term FP4 prompt expert rows (option, default off)
     bool prompt_t4x2 = false;             // the Nano engine's two-term FP4 prompt rows of its NVFP4 trunk (option, default off)
     bool kv8 = false;                     // the Nano engine's FP8 K|V caches (option, default off)
+    bool kv_pool = false;                 // the Nano engine's caches as one pool for all slots (option, default off)
     bool moe_sparse = false;              // the Nano engine's sparse expert w2 (option, default off)
     bool expert_s2 = true;                // with moe_sparse: its experts' 2-bit scales (--no-expert-s2: E4M3; the same bits)
-    int k8_tma = -1;                      // --k8-tma / --no-k8-tma: prompt_a8 2's TMA tiles (-1: NIBBLER_K8_TMA, else on)
+    double experts_host_gib = 0;          // with moe_sparse: its cold experts in pinned host memory (lever 58; option, 0 off)
+    std::string k8_tma;                   // --k8-tma / --no-k8-tma as given: accepted and ignored (the TMA tiles are always on)
     int mtp = 0, mtp_hot = 0;             // the Nano engine's MTP drafts (option, default off)
     bool mtp_auto = false;                // the Nano engine's draft depth by the drafts' probability (option, default off)
     int copy = 0;                         // the Nano engine's copy drafts per round (option, default off)
     int copy_wide = 0;                    // its wide copy windows' rows (0, 64, 128; lever 15, option, default off)
+    int copy_corpus_mib = 0;              // its copy corpus shared across requests (MiB; lever 75, option, default off)
     int head_screen = 0;                  // the Nano engine's head screen: ids rescored per row (option, default off)
     bool cache = true;                    // the conversation cache
     int snapshots = 2, snap_stride = 0;
@@ -346,17 +545,29 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-moe4") prompt_moe4 = true;
         else if (a == "--prompt-t4x2") prompt_t4x2 = true;
         else if (a == "--kv8") kv8 = true;
+        else if (a == "--kv-pool") kv_pool = true;
+        else if (a == "--no-kv-pool") kv_pool = false;
         else if (a == "--no-kv8") kv8 = false;   // the Qwen server's form (its default is on); Nano's default stays off
         else if (a == "--moe-sparse") moe_sparse = true;
         else if (a == "--expert-s2") expert_s2 = true;
         else if (a == "--no-expert-s2") expert_s2 = false;
-        else if (a == "--k8-tma") k8_tma = 1;
-        else if (a == "--no-k8-tma") k8_tma = 0;
+        else if (a == "--experts-host-gib" && has) experts_host_gib = std::atof(next().c_str());
+        else if (a == "--k8-tma" || a == "--no-k8-tma") k8_tma = a;   // the installed App 0.3.11 sends --no-k8-tma
         else if (a == "--mtp" && has) mtp = std::atoi(next().c_str());
         else if (a == "--mtp-hot" && has) mtp_hot = std::atoi(next().c_str());
         else if (a == "--mtp-auto") mtp_auto = true;
         else if (a == "--copy" && has) copy = std::atoi(next().c_str());
         else if (a == "--copy-wide" && has) copy_wide = std::atoi(next().c_str());
+        else if (a == "--copy-corpus" && has) {   // the Qwen server's option and range
+            const std::string v = next();
+            const bool digits = !v.empty() && v.size() <= 4 && v.find_first_not_of("0123456789") == std::string::npos;
+            copy_corpus_mib = digits ? std::atoi(v.c_str()) : -1;
+            if (copy_corpus_mib < 0 || copy_corpus_mib > 4096) {
+                std::fprintf(stderr, "nibbler: --copy-corpus takes MiB 0..4096 (0 off), not %s\n", v.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--no-copy-corpus") copy_corpus_mib = 0;
         else if (a == "--head-screen") head_screen = has && argv[i + 1][0] != '-' ? std::atoi(next().c_str()) : 16384;
         else if (a == "--no-cache") cache = false;
         else if (a == "--snapshots" && has) {   // the Qwen server's "auto" (the app may send it): Nano's default
@@ -394,6 +605,8 @@ int main(int argc, char** argv) {
         }
     }
     if (!ignored.empty() && !plan) std::printf("nibbler: ignored (options of the Qwen server, no meaning for Mistral 5 Nano):%s\n", ignored.c_str());
+    if (!k8_tma.empty() && !plan)
+        std::printf("nibbler: %s ignored: the 8-bit prompt products always run on the TMA-fed tiles (the off switch is gone)\n", k8_tma.c_str());
     if (cfg.vision.image_size < 28 || cfg.vision.image_size > fp4::media::kPixtralImageSize || cfg.vision.cache_mib < 16 ||
         cfg.vision.cache_mib > 65536) {
         std::fprintf(stderr, "nibbler: --image-size must be 28..%d and --image-cache-mib 16..65536\n", fp4::media::kPixtralImageSize);
@@ -406,23 +619,15 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    if (plan) {   // stdout holds the JSON alone, as the Qwen server's --plan
-        std::printf("%s\n", plan_error("no memory plan for Mistral 5 Nano: the engine fits its context to the free GPU "
-                                       "memory at start").c_str());
-        return 1;
-    }
-
     // The checkpoint folder: --models, else NIBBLER_MODEL_DIR, else <exe dir>/../models, else this machine's copy.
     const bool weights = !fake;
-    std::string model_dir;
+    std::string model_dir, missing;
     if (!models.empty()) {
         model_dir = checkpoint_in(models, weights);
-        if (model_dir.empty()) {
-            std::fprintf(stderr, "nibbler: no Mistral 5 Nano checkpoint in %s: it needs tekken.json%s there or in a subfolder "
-                                 "mistral-5-nano or Mistral-5-Nano-95B-A7B-Preview\n",
-                         models.c_str(), weights ? " and params.json" : "");
-            return 1;
-        }
+        if (model_dir.empty())
+            missing = std::format("no Mistral 5 Nano checkpoint in {}: it needs tekken.json{} there or in a subfolder "
+                                  "mistral-5-nano or Mistral-5-Nano-95B-A7B-Preview",
+                                  models, weights ? " and params.json" : "");
     } else {
         std::vector<std::filesystem::path> tried;
         if (const char* env = std::getenv("NIBBLER_MODEL_DIR"); env && *env) tried.emplace_back(env);
@@ -432,18 +637,87 @@ int main(int argc, char** argv) {
 #endif
         for (const std::filesystem::path& p : tried)
             if (model_dir.empty()) model_dir = checkpoint_in(p, weights);
-        if (model_dir.empty()) {
-            std::fprintf(stderr, "nibbler: no Mistral 5 Nano checkpoint found (NIBBLER_MODEL_DIR, the program's .." FP4_SEP "models%s); "
-                                 "give its folder with --models\n",
+        if (model_dir.empty())
+            missing = "no Mistral 5 Nano checkpoint found (NIBBLER_MODEL_DIR, the program's .." FP4_SEP "models"
 #ifndef NIBBLER_RELEASE
-                         ", " FP4_DEV_CHECKPOINT
-#else
-                         ""
+                      ", " FP4_DEV_CHECKPOINT
 #endif
-            );
+                      "); give its folder with --models";
+    }
+    if (!plan && !missing.empty()) {
+        std::fprintf(stderr, "nibbler: %s\n", missing.c_str());
+        return 1;
+    }
+
+    // The image encoder's sizes (the start's and --plan's)
+    const int64_t max_patch_rows = std::max<int64_t>(fp4::media::pixtral_max_patch_rows(cfg.vision.image_size), 4);
+    const int64_t cache_rows = cfg.vision.cache_mib * (1 << 20) / (fp4::server::kVisionWidth * 2);
+#ifdef FP4_WITH_NANO
+    // The Nano engine's options (the start's and --plan's): EngineOptions rather than fp4::Settings, it carries the
+    // engine's own switches (it clamps chunk and slots, and fits the context to the free GPU memory)
+    fp4::nano::EngineOptions es;
+    es.model_dir = model_dir;
+    es.max_context = fo.n_ctx;
+    es.ctx_strict = ctx_strict;
+    es.slots = fo.slots;
+    if (prompt_chunk > 0) es.prompt_chunk = prompt_chunk;
+    es.prompt_budget = prompt_budget > 0 ? prompt_budget : 0;
+    es.trunk8 = trunk8;
+    es.head8 = head8;
+    std::string bad;   // an option out of range: exit code 2
+    if (const int g = fp4::nano::parse_trunk4(trunk4); g >= 0)
+        es.trunk4 = static_cast<unsigned>(g);
+    else
+        bad = std::format("--trunk4 {}: the groups are gdp, dsa, dense, shared, latent, mtp (or all)", trunk4);
+    if (const long long b = fp4::nano::parse_blocks(trunk4_skip); b >= 0)
+        es.trunk4_skip = static_cast<uint64_t>(b);
+    else
+        bad = std::format("--trunk4-skip {}: block numbers 0..39 and ranges, joined by commas", trunk4_skip);
+    es.trunk4_file = trunk4_file;
+    es.prompt_a8 = prompt_a8;
+    es.prompt_moe4 = prompt_moe4;
+    es.prompt_t4x2 = prompt_t4x2;
+    es.kv8 = kv8;
+    es.kv_pool = kv_pool;
+    es.moe_sparse = moe_sparse;
+    es.expert_s2 = expert_s2;
+    if (experts_host_gib >= 0 && experts_host_gib <= 1024)
+        es.experts_host = static_cast<uint64_t>(experts_host_gib * 1073741824.0);
+    else
+        bad = std::format("--experts-host-gib {}: GiB from 0 to 1024", experts_host_gib);
+    es.mtp = mtp;
+    es.mtp_hot = mtp_hot;
+    es.mtp_auto = mtp_auto;
+    es.copy = copy;
+    es.copy_wide = copy_wide;
+    es.copy_corpus_mib = copy_corpus_mib;
+    es.head_screen = head_screen;
+    es.cache = cache;
+    es.snapshots = snapshots;
+    es.snap_stride = snap_stride;
+    if (!fake && !bad.empty()) {
+        if (plan) std::printf("%s\n", plan_error(bad).c_str());
+        else std::fprintf(stderr, "nibbler: %s\n", bad.c_str());
+        return 2;
+    }
+#endif
+
+    if (plan) {   // stdout holds the JSON alone, as the Qwen server's --plan
+        if (fake) {
+            std::printf("%s\n", plan_error("no memory plan for the fake engine").c_str());
             return 1;
         }
+#ifdef FP4_WITH_NANO
+        const std::string json = !missing.empty() ? plan_error(missing)
+                                                  : plan_json(es, cfg.vision.enabled, max_patch_rows, cache_rows, cfg.port);
+        std::printf("%s\n", json.c_str());
+        return json.find("\"ok\":true") != std::string::npos ? 0 : 1;
+#else
+        std::printf("%s\n", plan_error("built without the Nano engine: --fake only").c_str());
+        return 1;
+#endif
     }
+
     std::printf("nibbler: checkpoint %s\n", model_dir.c_str());
     std::fflush(stdout);
     const double t_files = since(t_main);
@@ -466,8 +740,6 @@ int main(int argc, char** argv) {
 #endif
     // The encoder first: it must outlive the engine (a running request holds rows of its cache), and it is allocated
     // before the engine fits its context to the free GPU memory.
-    const int64_t max_patch_rows = std::max<int64_t>(fp4::media::pixtral_max_patch_rows(cfg.vision.image_size), 4);
-    const int64_t cache_rows = cfg.vision.cache_mib * (1 << 20) / (fp4::server::kVisionWidth * 2);
     std::unique_ptr<fp4::server::TowerBackend> tower;
     if (cfg.vision.enabled) {
         if (fake) {
@@ -497,60 +769,21 @@ int main(int argc, char** argv) {
     const double t_tower = since(t_main);
     (void)t_tower;
     std::unique_ptr<fp4::Engine> engine;
-    bool k8_tma_off = false;   // the start line: the TMA tiles off in effect (--no-k8-tma or NIBBLER_K8_TMA=0)
     if (fake) {
         cfg.model_path = model_dir + " (fake engine)";
         engine = std::make_unique<fp4::server::FakeEngine>(tok, fo);
     } else {
 #ifdef FP4_WITH_NANO
-        // EngineOptions rather than fp4::Settings: it carries the Nano engine's own switches (it clamps chunk and
-        // slots, and fits the context to the free GPU memory: status().n_ctx is the one in effect)
-        fp4::nano::EngineOptions es;
-        es.model_dir = model_dir;
-        es.max_context = fo.n_ctx;
-        es.ctx_strict = ctx_strict;
-        es.slots = fo.slots;
-        if (prompt_chunk > 0) es.prompt_chunk = prompt_chunk;
-        es.prompt_budget = prompt_budget > 0 ? prompt_budget : 0;
-        es.trunk8 = trunk8;
-        es.head8 = head8;
-        if (const int g = fp4::nano::parse_trunk4(trunk4); g >= 0) {
-            es.trunk4 = static_cast<unsigned>(g);
-        } else {
-            std::fprintf(stderr, "nibbler: --trunk4 %s: the groups are gdp, dsa, dense, shared, latent, mtp (or all)\n", trunk4.c_str());
-            return 2;
-        }
-        if (const long long b = fp4::nano::parse_blocks(trunk4_skip); b >= 0) {
-            es.trunk4_skip = static_cast<uint64_t>(b);
-        } else {
-            std::fprintf(stderr, "nibbler: --trunk4-skip %s: block numbers 0..39 and ranges, joined by commas\n", trunk4_skip.c_str());
-            return 2;
-        }
-        es.trunk4_file = trunk4_file;
-        es.prompt_a8 = prompt_a8;
-        es.prompt_moe4 = prompt_moe4;
-        es.prompt_t4x2 = prompt_t4x2;
-        es.kv8 = kv8;
-        es.moe_sparse = moe_sparse;
-        es.expert_s2 = expert_s2;
-        es.k8_tma = k8_tma;
-        es.mtp = mtp;
-        es.mtp_hot = mtp_hot;
-        es.mtp_auto = mtp_auto;
-        es.copy = copy;
-        es.copy_wide = copy_wide;
-        es.head_screen = head_screen;
-        es.cache = cache;
-        es.snapshots = snapshots;
-        es.snap_stride = snap_stride;
+        // the engine fits the context to the free GPU memory: status().n_ctx is the one in effect
+        es.tokenizer = &tok;   // the copy views (levers 83-85); tok outlives the engine
         auto e = fp4::nano::open_engine(es);
         if (!e) {
             std::fprintf(stderr, "nibbler: the engine did not start: %s\n", e.error().message.c_str());
             return 1;
         }
         engine = std::move(*e);
-        k8_tma_off = !fp4::nano::k8_tma_enabled();
         cfg.model_path = model_dir;
+        cfg.checkpoint = folder_name(model_dir);
         cfg.held_memory = [] { return fp4::gpu::held(); };
 #endif
     }
@@ -567,14 +800,16 @@ int main(int argc, char** argv) {
     (void)prompt_moe4;
     (void)prompt_t4x2;
     (void)kv8;
+    (void)kv_pool;
     (void)moe_sparse;
     (void)expert_s2;
-    (void)k8_tma;
+    (void)experts_host_gib;
     (void)mtp;
     (void)mtp_hot;
     (void)mtp_auto;
     (void)copy;
     (void)copy_wide;
+    (void)copy_corpus_mib;
     (void)head_screen;
     (void)cache;
     (void)snapshots;
@@ -593,9 +828,10 @@ int main(int argc, char** argv) {
     else
         std::printf("nibbler: Mistral 5 Nano engine, %s on http://%s:%u, context %d, %d slot(s)%s%s%s%s%s%s%s%s%s%s%s\n", cfg.model_id.c_str(),
                     cfg.address.c_str(), server.port(), engine->status().n_ctx, engine->status().total_slots,
-                    trunk8 ? ", trunk8" : "", trunk8 && prompt_a8 > 0 ? ", prompt_a8" : "", k8_tma_off ? ", no k8 tma" : "", prompt_moe4 ? ", prompt_moe4" : "", head8 ? ", head8" : "",
+                    trunk8 ? ", trunk8" : "", trunk8 && prompt_a8 > 0 ? ", prompt_a8" : "", prompt_moe4 ? ", prompt_moe4" : "", head8 ? ", head8" : "",
                     head8 && head_screen > 0 ? ", head screen" : "", trunk4.empty() ? "" : ", trunk4 ", trunk4.c_str(),
-                    !trunk4.empty() && prompt_t4x2 ? ", prompt_t4x2" : "", kv8 ? ", kv8" : "", mtp > 0 && mtp_auto ? ", mtp auto" : "");
+                    !trunk4.empty() && prompt_t4x2 ? ", prompt_t4x2" : "", kv8 ? ", kv8" : "", kv_pool ? ", kv pool" : "",
+                    mtp > 0 && mtp_auto ? ", mtp auto" : "");
     std::fflush(stdout);
 #ifdef _WIN32
     g_quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);

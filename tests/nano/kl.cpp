@@ -2,25 +2,35 @@
 // set (prose, code, a thinking reply). Two runs of the program, one model in memory at a time:
 //   nano_kl --dump ref.bin [config]     writes the log-probabilities (f32, every id) of every position
 //   nano_kl --ref ref.bin [config]      reads them back and prints mean KL(ref || this) and top-1 agreement
+// --ref may be given several times (each compared) and together with --dump (one load for both).
 // config: [--models dir] [--trunk8] [--head8] [--trunk4 G] [--trunk4-file F] [--trunk4-skip B] [--kv8] [--mtp N] [--mtp-hot K] [--moe-sparse]
 //         [--prompt-moe4] (the prompt rows' routed experts on two-term FP4 rows: not decode's bits) [--w2a4 0] (with
 //         --moe-sparse --prompt-moe4: h f16 and w2 on f16 tiles instead of A4 rows, Forward::w2a4)
+//         [--ref-mx8] the release as Mistral serves it (PlanOptions::ref_mx8: the qscale'd linears and the experts' inputs
+//         as MXFP8; give --kv8 too for its FP8 K|V) [--kplan-alt] every BF16 product summed in another order (the noise
+//         floor: the same configuration against its own dump). Both are reference stages, never served (lever 59);
+//         --ref-mx8 first checks its rounding against a host model of the rule (FAIL if a value differs).
 // --timed N: afterwards N decode steps through the graph (one row), median wall time per step (the trunk's bytes show here)
 // The positions are prompt rows (run() with every row's logits), which have decode steps' bits unless a prompt_* option
-// is given (--prompt-moe4). --mtp loads the MTP head and its cache (the trunk's logits do not change). Run it through
-// tools\gpu.ps1 -TimeoutSec 600 (the load takes minutes).
+// (--prompt-moe4) or --moe-sparse is given (its prompt w2 sums in tensor-core tiles, decode's in f32 chains: src/nano
+// README "Prompt and decode rows with moe_sparse"). --mtp loads the MTP head and its cache (the trunk's logits do not
+// change). Run it through tools\gpu.ps1 -TimeoutSec 600 (the load takes minutes).
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <random>
 #include <string>
 #include <vector>
 
 #include "src/gpu/gpu.h"
 #include "src/gpu/stream.h"
+#include "src/kern/prod/mx8.h"
 #include "src/nano/dims.h"
 #include "src/nano/forward.h"
+#include "src/nano/mx8ref.h"
 #include "src/nano/weights.h"
 #include "src/text/tokenizer.h"
 
@@ -119,13 +129,106 @@ void log_softmax(std::vector<float>& v) {
 
 int argmax(const std::vector<float>& v) { return static_cast<int>(std::max_element(v.begin(), v.end()) - v.begin()); }
 
+// ---- --ref-mx8's rounding checked against a host model of the release's rule before the model loads
+float pow2_up(float v) {   // smallest 2^e >= v > 0
+    int e;
+    const float f = std::frexp(v, &e);
+    return std::ldexp(1.f, f == 0.5f ? e - 1 : e);
+}
+float e4m3_rn(float t) {   // |t| <= 448: E4M3 round to nearest even (std::nearbyint in the default rounding mode)
+    const float a = std::fabs(t);
+    float r;
+    if (a < 0x1p-6f) r = std::nearbyint(a * 512.f) / 512.f;   // subnormal steps of 2^-9
+    else {
+        int e;
+        (void)std::frexp(a, &e);                             // a in [2^(e-1), 2^e): 3 fraction bits
+        const float step = std::ldexp(1.f, e - 4);
+        r = std::nearbyint(a / step) * step;
+    }
+    return std::copysign(std::min(r, 448.f), t);
+}
+float mx8_host(float v, float amax) { return amax > 0 ? e4m3_rn(v / pow2_up(amax / 448.f)) * pow2_up(amax / 448.f) : 0.f; }
+float bf_val(uint16_t u) { return std::bit_cast<float>(static_cast<uint32_t>(u) << 16); }
+uint16_t bf_bits(float f) { return static_cast<uint16_t>(std::bit_cast<uint32_t>(f) >> 16); }   // f exact in bf16
+float h_val(uint16_t u) {
+    const int e = (u >> 10) & 31, m = u & 1023;
+    const float a = e ? std::ldexp(1.f + m / 1024.f, e - 15) : std::ldexp(static_cast<float>(m), -24);
+    return u & 0x8000 ? -a : a;
+}
+uint16_t h_bits(float f) {   // f exact in f16, normal or 0
+    if (f == 0) return std::signbit(f) ? 0x8000 : 0;
+    const uint32_t b = std::bit_cast<uint32_t>(f);
+    const int e = static_cast<int>((b >> 23) & 255) - 127 + 15;
+    return static_cast<uint16_t>(((b >> 16) & 0x8000) | (e << 10) | ((b >> 13) & 1023));
+}
+// Rows of bf16 and f16 values (K = 768 and 12,288, groups of amax 2^-6 .. 2^7 with values down to 1/300 of it, zeros,
+// an all-zero group) through mx8_rows, a bf16 matrix through kern::mx8_fake_weights; every value against the host.
+bool mx8_check() {
+    std::mt19937 rng(59);
+    std::uniform_real_distribution<float> u(-1.f, 1.f), lg(-6.f, 7.f);
+    long long checked = 0, bad = 0;
+    for (const bool f16 : {false, true})
+        for (const int K : {768, 12288}) {
+            const int n = 5;
+            std::vector<uint16_t> x(static_cast<size_t>(n) * K), y(x.size());
+            for (size_t g = 0; g < x.size() / 32; ++g) {
+                const float amax = std::exp2(std::floor(lg(rng))) * (1.f + 0.5f * std::fabs(u(rng)));
+                for (int i = 0; i < 32; ++i) {
+                    float v = g == 7 ? 0.f : amax * u(rng) * (i % 5 == 0 ? 1.f / 300.f : 1.f);
+                    v = bf_val(bf_bits(v));   // a bf16 value (exact in f16 too, normal range kept below)
+                    if (f16 && std::fabs(v) < 0x1p-14f) v = 0.f;
+                    x[g * 32 + i] = f16 ? h_bits(v) : bf_bits(v);
+                }
+            }
+            uint16_t* d = nullptr;
+            if (cudaMalloc(&d, x.size() * 2) != cudaSuccess) return false;
+            cudaMemcpy(d, x.data(), x.size() * 2, cudaMemcpyHostToDevice);
+            const cudaError_t e = nano::mx8_rows(f16, d, K, d, K, K, n, nullptr);
+            cudaMemcpy(y.data(), d, y.size() * 2, cudaMemcpyDeviceToHost);
+            cudaFree(d);
+            if (e != cudaSuccess) return std::printf("FAIL mx8_rows: %s\n", cudaGetErrorString(e)), false;
+            for (size_t g = 0; g < x.size() / 32; ++g) {
+                float amax = 0;
+                for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(f16 ? h_val(x[g * 32 + i]) : bf_val(x[g * 32 + i])));
+                for (int i = 0; i < 32; ++i) {
+                    const float v = f16 ? h_val(x[g * 32 + i]) : bf_val(x[g * 32 + i]), want = mx8_host(v, amax);
+                    const float got = f16 ? h_val(y[g * 32 + i]) : bf_val(y[g * 32 + i]);
+                    ++checked, bad += got != want;
+                }
+            }
+        }
+    {   // weights: M x K bf16 in place
+        const int M = 48, K = 3072;
+        std::vector<uint16_t> w(static_cast<size_t>(M) * K), y(w.size());
+        for (size_t g = 0; g < w.size() / 32; ++g) {
+            const float amax = std::exp2(std::floor(lg(rng)) - 8.f);
+            for (int i = 0; i < 32; ++i) w[g * 32 + i] = bf_bits(bf_val(bf_bits(amax * u(rng))));
+        }
+        uint16_t* d = nullptr;
+        if (cudaMalloc(&d, w.size() * 2) != cudaSuccess) return false;
+        cudaMemcpy(d, w.data(), w.size() * 2, cudaMemcpyHostToDevice);
+        const cudaError_t e = kern::mx8_fake_weights(d, M, K, nullptr);
+        cudaMemcpy(y.data(), d, y.size() * 2, cudaMemcpyDeviceToHost);
+        cudaFree(d);
+        if (e != cudaSuccess) return std::printf("FAIL mx8_fake_weights: %s\n", cudaGetErrorString(e)), false;
+        for (size_t g = 0; g < w.size() / 32; ++g) {
+            float amax = 0;
+            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(bf_val(w[g * 32 + i])));
+            for (int i = 0; i < 32; ++i) ++checked, bad += bf_val(y[g * 32 + i]) != mx8_host(bf_val(w[g * 32 + i]), amax);
+        }
+    }
+    std::printf("mx8 check: %lld values (bf16 and f16 rows, K 768 / 12288; bf16 weights) against the host rule, %lld differ\n", checked, bad);
+    return bad == 0;
+}
+
 int run(int argc, char** argv) {
 #ifdef _WIN32
     std::string models = "D:\\Models\\Mistral-5-Nano-95B-A7B-Preview";
 #else
     std::string models = "/mnt/d/Models/Mistral-5-Nano-95B-A7B-Preview";
 #endif
-    std::string dump, ref;
+    std::string dump;
+    std::vector<std::string> refs;
     nano::PlanOptions po;
     bool kv8 = false, prompt_moe4 = false;
     int mtp = 0, mtp_hot = 0, timed = 0, w2a4 = 1;
@@ -134,7 +237,9 @@ int run(int argc, char** argv) {
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
         if (a == "--models") models = next();
         else if (a == "--dump") dump = next();
-        else if (a == "--ref") ref = next();
+        else if (a == "--ref") refs.push_back(next());
+        else if (a == "--ref-mx8") po.ref_mx8 = true;
+        else if (a == "--kplan-alt") po.kplan_alt = true;
         else if (a == "--trunk8") po.trunk8 = true;
         else if (a == "--head8") po.head8 = true;
         else if (a == "--trunk4") po.trunk4 = static_cast<unsigned>(std::max(0, nano::parse_trunk4(next())));
@@ -149,7 +254,7 @@ int run(int argc, char** argv) {
         else if (a == "--mtp-hot") mtp_hot = std::atoi(next().c_str());
         else return std::printf("FAIL unknown argument %s\n", a.c_str()), 1;
     }
-    if (dump.empty() == ref.empty()) return std::printf("FAIL give --dump FILE (reference) or --ref FILE (compare)\n"), 1;
+    if (dump.empty() && refs.empty()) return std::printf("FAIL give --dump FILE (reference) and / or --ref FILE (compare)\n"), 1;
 
     text::Tokenizer tok;
     std::string terr;
@@ -164,6 +269,7 @@ int run(int argc, char** argv) {
 
     auto dev = gpu::start();
     if (!dev) return std::printf("FAIL %s\n", dev.error().message.c_str()), 1;
+    if (po.ref_mx8 && !mx8_check()) return std::printf("FAIL the MXFP8 rounding of --ref-mx8\n"), 1;
     po.mtp = mtp > 0;
     auto plan = nano::make_plan(models, po);
     if (!plan) return std::printf("FAIL %s\n", plan.error().message.c_str()), 1;
@@ -186,64 +292,81 @@ int run(int argc, char** argv) {
     auto f = nano::Forward::create(**w, **arena, fo, stream->get());
     if (!f) return std::printf("FAIL %s\n", f.error().message.c_str()), 1;
     (*f)->w2a4 = w2a4 != 0;
-    std::printf("config: trunk8 %d, head8 %d, trunk4 %s%s, skip %s, kv8 %d, mtp %d, moe_sparse %d, prompt_moe4 %d, w2a4 %d; GPU arena %.2f GiB\n", po.trunk8, po.head8,
-                po.trunk4 ? nano::trunk4_text(po.trunk4).c_str() : "-", po.trunk4_file.empty() ? "" : " (calibrated file)",
-                nano::blocks_text(po.trunk4_skip).c_str(), kv8, mtp, po.moe_sparse, prompt_moe4, w2a4,
-                (*arena)->device_used() / 1073741824.0);
+    std::printf("config: trunk8 %d, head8 %d, trunk4 %s%s, skip %s, kv8 %d, mtp %d, moe_sparse %d, prompt_moe4 %d, w2a4 %d%s%s; GPU arena %.2f GiB\n",
+                po.trunk8, po.head8, po.trunk4 ? nano::trunk4_text(po.trunk4).c_str() : "-", po.trunk4_file.empty() ? "" : " (calibrated file)",
+                nano::blocks_text(po.trunk4_skip).c_str(), kv8, mtp, po.moe_sparse, prompt_moe4, w2a4, po.ref_mx8 ? ", ref_mx8" : "",
+                po.kplan_alt ? ", kplan_alt" : "", (*arena)->device_used() / 1073741824.0);
 
-    std::FILE* io = std::fopen(dump.empty() ? ref.c_str() : dump.c_str(), dump.empty() ? "rb" : "wb");
-    if (!io) return std::printf("FAIL cannot open %s\n", dump.empty() ? ref.c_str() : dump.c_str()), 1;
-    const size_t V = nano::kVocab;
+    std::FILE* out = nullptr;
+    if (!dump.empty() && !(out = std::fopen(dump.c_str(), "wb"))) return std::printf("FAIL cannot open %s\n", dump.c_str()), 1;
+    std::vector<std::FILE*> ins;
+    for (const std::string& r : refs) {
+        ins.push_back(std::fopen(r.c_str(), "rb"));
+        if (!ins.back()) return std::printf("FAIL cannot open %s\n", r.c_str()), 1;
+    }
+    const size_t V = nano::kVocab, R = refs.size();
     std::vector<float> rows(kChunk * V), row(V), rrow(V);
-    double kl_all = 0;
-    long long n_all = 0, top_all = 0;
+    // per reference: KL(ref || this), its largest, KL(this || ref), top-1 agreement; per text and over all texts
+    struct Acc {
+        double kl = 0, klmax = 0, rev = 0;
+        long long n = 0, top = 0;
+    };
+    std::vector<Acc> all(R);
     bool ok = true;
     for (size_t t = 0; t < ids.size() && ok; ++t) {
         const auto& seq = ids[t];
         if (auto r = (*f)->reset(0); !r) return std::printf("FAIL reset: %s\n", r.error().message.c_str()), 1;
-        double kl = 0, klmax = 0;
-        long long n = 0, top = 0;
+        std::vector<Acc> acc(R);
+        long long n = 0;
         // every position but the last predicts the next id
-        for (size_t p0 = 0; p0 < seq.size(); p0 += kChunk) {
+        for (size_t p0 = 0; p0 < seq.size() && ok; p0 += kChunk) {
             const int m = static_cast<int>(std::min<size_t>(kChunk, seq.size() - p0));
             if (auto r = (*f)->run(0, std::span<const int32_t>(seq.data() + p0, static_cast<size_t>(m)), m); !r)
                 return std::printf("FAIL run: %s\n", r.error().message.c_str()), 1;
             if (cudaMemcpy(rows.data(), (*f)->logits(), static_cast<size_t>(m) * V * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
                 return std::printf("FAIL logits copy\n"), 1;
-            for (int i = 0; i < m && p0 + static_cast<size_t>(i) + 1 < seq.size(); ++i) {
+            for (int i = 0; i < m && p0 + static_cast<size_t>(i) + 1 < seq.size() && ok; ++i) {
                 std::copy_n(rows.data() + static_cast<size_t>(i) * V, V, row.data());
                 log_softmax(row);
-                if (!dump.empty()) {
-                    std::fwrite(row.data(), 4, V, io);
-                    ++n;
-                    continue;
-                }
-                if (std::fread(rrow.data(), 4, V, io) != V) {
-                    std::printf("FAIL %s ends early (another text set?)\n", ref.c_str());
-                    ok = false;
-                    break;
-                }
-                double d = 0;
-                for (size_t v = 0; v < V; ++v) {
-                    const double lp = rrow[v];
-                    if (lp > -40) d += std::exp(lp) * (lp - row[v]);
-                }
-                kl += d, klmax = std::max(klmax, d);
-                top += argmax(rrow) == argmax(row);
                 ++n;
+                if (out) std::fwrite(row.data(), 4, V, out);
+                const int top = argmax(row);
+                for (size_t j = 0; j < R; ++j) {
+                    if (std::fread(rrow.data(), 4, V, ins[j]) != V) {
+                        std::printf("FAIL %s ends early (another text set?)\n", refs[j].c_str());
+                        ok = false;
+                        break;
+                    }
+                    double d = 0, e = 0;
+                    for (size_t v = 0; v < V; ++v) {
+                        const double lp = rrow[v], lq = row[v];
+                        if (lp > -40) d += std::exp(lp) * (lp - lq);
+                        if (lq > -40) e += std::exp(lq) * (lq - lp);
+                    }
+                    Acc& a = acc[j];
+                    a.kl += d, a.klmax = std::max(a.klmax, d), a.rev += e, a.top += argmax(rrow) == top, ++a.n;
+                }
             }
-            if (!ok) break;
         }
-        if (!dump.empty()) std::printf("%-9s %5zu tokens, %lld positions written\n", kTexts[t].name, seq.size(), n);
-        else std::printf("%-9s %5zu tokens: mean KL %.5f (largest %.4f), top-1 agreement %.2f %%\n", kTexts[t].name, seq.size(),
-                         kl / std::max(1LL, n), klmax, 100.0 * top / std::max(1LL, n));
-        kl_all += kl, n_all += n, top_all += top;
+        if (!ok) break;
+        if (out) std::printf("%-9s %5zu tokens, %lld positions written to %s\n", kTexts[t].name, seq.size(), n, dump.c_str());
+        for (size_t j = 0; j < R; ++j) {
+            const Acc& a = acc[j];
+            const double k = static_cast<double>(std::max(1LL, a.n));
+            std::printf("%-9s %5zu tokens: mean KL %.5f (largest %.4f), reverse %.5f, top-1 agreement %.2f %%%s%s\n", kTexts[t].name, seq.size(),
+                        a.kl / k, a.klmax, a.rev / k, 100.0 * a.top / k, R > 1 ? "  ref " : "", R > 1 ? refs[j].c_str() : "");
+            all[j].kl += a.kl, all[j].klmax = std::max(all[j].klmax, a.klmax), all[j].rev += a.rev, all[j].n += a.n, all[j].top += a.top;
+        }
         std::fflush(stdout);
     }
-    std::fclose(io);
+    if (out) std::fclose(out);
+    for (std::FILE* x : ins) std::fclose(x);
     if (!ok) return 1;
-    if (dump.empty()) std::printf("all       %lld positions: mean KL %.5f, top-1 agreement %.2f %%\n", n_all, kl_all / std::max(1LL, n_all),
-                                  100.0 * top_all / std::max(1LL, n_all));
+    for (size_t j = 0; j < R; ++j) {
+        const double k = static_cast<double>(std::max(1LL, all[j].n));
+        std::printf("all       %lld positions: mean KL %.5f (largest %.4f), reverse %.5f, top-1 agreement %.2f %%  ref %s\n", all[j].n,
+                    all[j].kl / k, all[j].klmax, all[j].rev / k, 100.0 * all[j].top / k, refs[j].c_str());
+    }
     if (timed > 0) {   // decode steps after the code text's first 64 ids, fed the text's next ids
         using clk = std::chrono::steady_clock;
         const auto& seq = ids[1];

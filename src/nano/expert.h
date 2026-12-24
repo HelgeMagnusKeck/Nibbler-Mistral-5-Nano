@@ -26,9 +26,10 @@ cudaError_t experts_to_nvfp4(uint8_t* codes, uint8_t* scales, float* scale2, int
 // For `experts` experts: E8M0 scales as shipped at mx + e 2 kExpertMatMx (w1, then w2 at + kExpertMatMx), codes at
 // codes + e kExpertCodes, the 2-bit form to s2 + e kExpertS2, escape entries to esc (esc_count: one device unsigned,
 // zero before). counters[0], [1] as experts_to_nvfp4; [2] w1 rows with a span over 3 (no escape form: the load fails),
-// [3] escape entries past kS2EscMax (the load fails).
+// [3] escape entries past kS2EscMax (the load fails). ctab (experts_host, lever 58): device [experts], expert e's codes
+// at ctab[e] instead (codes unused).
 cudaError_t experts_to_s2(uint8_t* codes, const uint8_t* mx, uint8_t* s2, float* scale2, uint8_t* esc, unsigned* esc_count,
-                          int experts, unsigned long long* counters, cudaStream_t stream);
+                          int experts, unsigned long long* counters, cudaStream_t stream, uint8_t* const* ctab = nullptr);
 
 // Host decoders of the 2-bit form (tests, nano_load_check): the scale of block b (32 values) of a row as rel (2^rel
 // under scale2), from one expert's w1 or w2 area (s2 + e kExpertS2 [+ kS2W1]) and the escape table, copied to the host.

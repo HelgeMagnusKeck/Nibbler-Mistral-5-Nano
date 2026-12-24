@@ -20,15 +20,15 @@ using kern::prodcore::TileRef;
 
 // kS2 (expert_s2): w1's 2-bit form (kNVFP4S2); w2 never comes here then (moe_sparse's own kernels read it).
 template <bool kW1, bool kS2 = false>
-__device__ __forceinline__ TileRef expert_tile(const uint8_t* codes, const uint8_t* scales, int e, int t) {
+__device__ __forceinline__ TileRef expert_tile(const uint8_t* codes, const uint8_t* const* ctab, const uint8_t* scales, int e, int t) {
     constexpr int K = kW1 ? kLatent : kExpertHidden;
     const size_t x = static_cast<size_t>(e);
+    const uint8_t* c = expert_codes(codes, ctab, e);
     if constexpr (kS2) {
         static_assert(kW1);
-        return kern::prodcore::tile_nvfp4s2(codes + x * kExpertCodes, scales + x * kExpertS2, K, t);
+        return kern::prodcore::tile_nvfp4s2(c, scales + x * kExpertS2, K, t);
     } else {
-        return kern::prodcore::tile_nvfp4(codes + x * kExpertCodes + (kW1 ? 0 : kExpertMatCodes),
-                                          scales + x * kExpertScales + (kW1 ? 0 : kExpertMatScales), K, t);
+        return kern::prodcore::tile_nvfp4(c + (kW1 ? 0 : kExpertMatCodes), scales + x * kExpertScales + (kW1 ? 0 : kExpertMatScales), K, t);
     }
 }
 
@@ -48,6 +48,8 @@ struct GroupPol {
     const int32_t* spair;
     const uint16_t* x;   // w1: latent rows [rows][768] (pair p reads row p / 10); w2: h [slots][4096]
     void* y;             // w1: f16 h [slots][4096]; w2: f32 [pairs][768]
+    const uint32_t* alive;   // w1: the dead-unit mask (ExpertSet::alive) or nullptr
+    const uint8_t* const* ctab;   // ExpertSet::ctab
     int Q = 0;
 
     __device__ void ready() { Q = *nq; }
@@ -58,7 +60,7 @@ struct GroupPol {
     }
     __device__ TileRef tile(int i) const {
         const int q = i / kTiles;
-        return expert_tile<kW1, kS2>(codes, scales, qt[q].e, i - q * kTiles);
+        return expert_tile<kW1, kS2>(codes, ctab, scales, qt[q].e, i - q * kTiles);
     }
     __device__ const uint16_t* xrow(int i, int col) const {
         const ExpertTile t = qt[i / kTiles];
@@ -75,8 +77,14 @@ struct GroupPol {
         a *= s2, b *= s2;
         if constexpr (kW1) {
             uint16_t* o = static_cast<uint16_t*>(y) + static_cast<size_t>(t.base + c) * M;
-            o[row] = act::to_h(act::sqrelu(a));
-            o[row + 8] = act::to_h(act::sqrelu(b));
+            float va = act::sqrelu(a), vb = act::sqrelu(b);
+            if (alive) {   // rows r and r + 8 of a 16-row tile lie in one 32-unit word
+                const uint32_t w = __ldg(alive + static_cast<size_t>(t.e) * kExpertAliveWords + (row >> 5));
+                if (!((w >> (row & 31)) & 1u)) va = 0.f;
+                if (!((w >> ((row + 8) & 31)) & 1u)) vb = 0.f;
+            }
+            o[row] = act::to_h(va);
+            o[row + 8] = act::to_h(vb);
         } else {
             float* o = static_cast<float*>(y) + static_cast<size_t>(spair[t.base + c]) * M;
             o[row] = a;
@@ -97,13 +105,14 @@ struct PairPol {
     int npairs;
     const uint16_t* x;   // w1: [npairs / 10][768] (pair p reads row p / 10); w2: [npairs][4096]
     void* y;             // w1: f16 [npairs][4096]; w2: f32 [npairs][768]
+    const uint8_t* const* ctab;   // ExpertSet::ctab
 
     __device__ void ready() {}
     __device__ int items() const { return npairs * kTiles; }
     __device__ int ncols(int) const { return 1; }
     __device__ TileRef tile(int i) const {
         const int p = i / kTiles;
-        return expert_tile<kW1>(codes, scales, ids[p], i - p * kTiles);
+        return expert_tile<kW1>(codes, ctab, scales, ids[p], i - p * kTiles);
     }
     __device__ const uint16_t* xrow(int i, int col) const {
         if (col) return nullptr;
@@ -175,7 +184,7 @@ cudaError_t launch_items(const P& pol, int C, int max_items, int waves, cudaStre
 template <bool kW1, int NT, bool kS2>
 cudaError_t go_grouped_s2(const ExpertSet& e, const MoeGroup& g, int npairs, const uint16_t* x, void* y, cudaStream_t s) {
     using P = GroupPol<kW1, NT, kS2>;
-    const P pol{e.codes, e.scales, e.scale2, g.qt, g.nq, g.spair, x, y};
+    const P pol{e.codes, e.scales, e.scale2, g.qt, g.nq, g.spair, x, y, kW1 ? e.alive : nullptr, e.ctab};
     // every column tile has a pair: at most npairs of them
     return launch_items<P, NT>(pol, kW1 ? e.w1_chains : e.w2_chains, npairs * P::kTiles, kGridWaves, s);
 }
@@ -205,7 +214,7 @@ cudaError_t go_pairs(const ExpertSet& e, const int32_t* ids, int npairs, const u
     if (npairs <= 0) return cudaSuccess;
     if (e.s2) return cudaErrorInvalidValue;   // expert_s2 runs with moe_sparse: grouped only
     using P = PairPol<kW1>;
-    const P pol{e.codes, e.scales, e.scale2, ids, npairs, x, y};
+    const P pol{e.codes, e.scales, e.scale2, ids, npairs, x, y, e.ctab};
     return launch_items<P, 1>(pol, kW1 ? e.w1_chains : e.w2_chains, npairs * P::kTiles, 0, s);
 }
 

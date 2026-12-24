@@ -39,6 +39,12 @@ enum class Unknown : uint8_t { call, name_like, text };
 // one name up to [ARGS]) fails this.
 bool tool_name_like(std::string_view name) noexcept;
 
+// Lever 70: whether a call is text under these rules (reset's `tools` and `unknown`), given the ids written between its
+// [TOOL_CALLS] and its [ARGS]: a parser of its own reads [TOOL_CALLS], the ids and [ARGS] as the reply's parser reads
+// them, and the call is text when no tool_start comes. Thread-safe (no shared state); for the engine's call tracking
+// (src/server/engine_api.h RequestSpec::text_call).
+bool call_is_text(const text::Tokenizer& tok, std::span<const ToolSpec> tools, Unknown unknown, std::span<const TokenId> name);
+
 struct Event {
     EventKind kind = EventKind::content;
     EndReason reason = EndReason::stop;   // end

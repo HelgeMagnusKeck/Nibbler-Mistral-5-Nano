@@ -14,7 +14,10 @@ x, indexer `wq_b` on LayerNorm(x)) and `wo` belong to the engine.
   e4m3 | 4 f32 scales per 128 values], spec 4.6), `ikc` [slot][128] e4m3 + `iks` [slot] f32 (spec 4.2); output `out16`
   (bf16) or `out` (f32) [rows][4096] = the input of wo; optional `q8` + `xs8` (prompt only: also the W8A8 group codes
   and scales of bf16(o) that kern/prod's `prod8g_quantize` would write, so src/nano's DSA wo needs no pass; with
-  `out16` null only those); `sc` = scratch; optional `marks`.
+  `out16` null only those); optional `a4` + `ld_a4` + `a4u` (prompt only, the one-CTA form, not with `q8`: the A4
+  rows, two NVFP4 terms and one unit per row, that kern/prod's `prod_a4_quantize` would write; the CTA holds the whole
+  row, so the unit's amax is a CTA reduction; src/nano lever 47; `prompt_split()` says which form a launch takes, and
+  a split launch refuses `a4`); `sc` = scratch; optional `marks`.
 - `Row {base, pos}` per row (device or mapped memory, read on the device, so one graph serves every round): slot =
   base + position; `pos < 0` skips the row. A row attends to 0..pos of its sequence, itself included.
 - `append(L, rows, n)`: K, V, indexer key of every live row into the caches, plus the FP8 indexer query and head weights
@@ -134,7 +137,8 @@ indexer queries and weights exact, index_norm 0 of 12,288 off. Every attention e
 out; the decode scores also serve as the reference for the prompt rows, which store none); decode rows (2047, 2048,
 4000, 4999, ties, all-equal, near-equal, fp8) == their prompt rows; a 10-row prompt (split) == the 1,024-row chunk;
 bf16 input == f32 input; out16 == bf16(out); `q8` codes and scales == kern/prod's `prod8g_quantize` of out16 (1,024
-rows one CTA each, 10 rows split + merge, with and without out16); skipped rows untouched; mma e4m3 with swapped operands, 0 of 1,048,576
+rows one CTA each, 10 rows split + merge, with and without out16); `a4` rows and units == kern/prod's
+`prod_a4_quantize` of out16 (1,024 rows, with and without out16), a 10-row split launch refuses `a4`; skipped rows untouched; mma e4m3 with swapped operands, 0 of 1,048,576
 entries differ. Selection is checked exactly against the top-2048 of the GPU's own scores and against the FP64 scores
 up to swaps within the score error at the cut.
 

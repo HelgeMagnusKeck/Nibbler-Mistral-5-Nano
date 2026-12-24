@@ -10,7 +10,7 @@
 //   each compared token for token with the first (--mtp is then the largest entry); --blocks N: a truncated model
 //   (blocks 0..N-1, then the head; meaningless tokens). Options, default off. The context is the prompt plus --n (at
 //   least 2,048).
-//   --head-screen C (with --head8; head_screen.h): decode rows through the NVFP4 head screen, at most C ids rescored per
+//   --head-screen C (with --head8; head_screen.h): decode rows through the 4-bit head screen, at most C ids rescored per
 //   row (the margin from the sampling flags, Forward::screen_margin); prints the screen's counts per run.
 //   --screen-runs 0,1,1,0: one load, one run per entry with the screen off (0: the full head, from host memory then)
 //   or on (1), +2: with --mtp's drafts (else none), each compared token for token with the first. --dump-h FILE: the

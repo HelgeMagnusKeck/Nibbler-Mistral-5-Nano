@@ -6,7 +6,7 @@
 #   start-nano.ps1 -Best               every measured speed option (the user's test of 2026-12-20): 8 slots, trunk8,
 #                                      head8 + screen, trunk4 gdp,dsa,dense,shared (calibrated) and mtp (the MTP
 #                                      block, rounded at load), the prompt options, mtp 1 over 32,768 ids, copy 32, kv8,
-#                                      prompt budget 1,024, moe_sparse, 3 snapshots per slot with snap stride 8,192, and
+#                                      moe_sparse, 3 snapshots per slot with snap stride 8,192, and
 #                                      context 262,144 asked for (the engine fits it to the free GPU memory: about 143-147K
 #                                      at 8 slots); any option given as well wins over the preset
 #   start-nano.ps1 -Build nanosrvx     the build in build\nanosrvx
@@ -20,12 +20,12 @@
 #                                      (tools/w4cal/nano_w4cal.py) for the matrices the file holds
 #   start-nano.ps1 -Trunk8 -PromptA8   prompt chunks on 8-bit rows (int8 tensor cores: faster reading; --prompt-a8);
 #                                      -PromptA8Form 2: a scale per 32 values instead of per row (closer, slower)
-#   start-nano.ps1 -NoK8Tma            with -PromptA8Form 2: its products on the tiles before the TMA-fed ones (the same
-#                                      numbers, reads 2-3 % slower; --no-k8-tma)
 #   start-nano.ps1 -PromptMoe4         prompt chunks' routed experts on two-term FP4 rows (FP4 tensor cores: faster
 #                                      reading; --prompt-moe4)
 #   start-nano.ps1 -Kv8                 the attention caches' K|V in the trained FP8 form (528 instead of 1,024 bytes
 #                                      per layer and token: more context per slot; --kv8)
+#   start-nano.ps1 -KvPool             the attention caches as one pool for all slots (--kv-pool; the same tokens): a long
+#                                      request takes what short ones leave, idle conversations give theirs back when full
 #   start-nano.ps1 -MoeSparse          the routed experts' w2 read only the hidden units in use (--moe-sparse)
 #   start-nano.ps1 -MoeSparse -NoExpertS2  their block scales as E4M3 bytes instead of 2-bit steps (--no-expert-s2;
 #                                      the same numbers, 4.6 GiB more memory, slower expert products)
@@ -43,6 +43,9 @@
 #                                      edits; option, default off)
 #   start-nano.ps1 -Best -CopyWide 128  with -Copy 16 or more: a confirmed copy may verify 64 or 128 rows in one round
 #                                      (--copy-wide, lever 15; option, default off)
+#   start-nano.ps1 -Best -CopyCorpus 64  with -Copy: 64 MiB of what earlier requests wrote as copy drafts for later
+#                                      ones (a retry, the same task again; --copy-corpus, lever 75; option, default
+#                                      off: a timing side channel between users, requests with a cache_salt stay out)
 #   start-nano.ps1 -SnapStride 8192    conversation cache: also a snapshot every 8,192 tokens of a long read and one
 #                                      where a prompt leaves the cached one (a new question on the same document)
 #   start-nano.ps1 -Snapshots 4        conversation cache: state snapshots per slot (0: the server's 2; 28.4 MB each)
@@ -66,11 +69,11 @@ param(
     [string]$Trunk4File = '',   # with -Trunk4: the calibrated side file (empty: rounded at load)
     [switch]$PromptA8,          # with -Trunk8: prompt chunks' 8-bit linears on 8-bit rows (option, default off)
     [int]$PromptA8Form = 1,     # with -PromptA8: 1 a scale per row, 2 a scale per 32 values
-    [switch]$NoK8Tma,           # with -PromptA8Form 2: the TMA-fed tiles off (default on; same bits)
     [switch]$HeadScreen,        # with -Head8: decode rows through the head screen (option, default off)
     [int]$HeadScreenIds = 0,    # with -HeadScreen: ids rescored per row at most (0: the server's default, 16,384)
     [switch]$PromptMoe4,        # prompt chunks' routed experts on two-term FP4 rows (option, default off)
     [switch]$Kv8,               # attention K|V caches in FP8 (option, default off)
+    [switch]$KvPool,            # attention caches as one pool shared by all slots (option, default off)
     [switch]$MoeSparse,         # routed experts' w2 over the hidden units in use (option, default off)
     [switch]$NoExpertS2,        # with -MoeSparse: the experts' scales as E4M3 bytes, not 2-bit steps (default: 2-bit)
     [switch]$PromptT4x2,        # with -Trunk4: prompt chunks' NVFP4 block linears on two-term FP4 rows (option, default off)
@@ -79,10 +82,11 @@ param(
     [switch]$MtpAuto,           # with -Mtp: drafts per round 0..Mtp from their probability (option, default off)
     [int]$Copy = 0,             # copy drafts per round at most (2..32; 0 off)
     [int]$CopyWide = 0,         # with -Copy 16+: wide copy windows of up to 64 or 128 rows (0 off)
+    [int]$CopyCorpus = 0,       # with -Copy: MiB of earlier requests' text as copy drafts (1..4096; 0 off)
     [int]$SnapStride = 0,       # conversation cache: a snapshot every this many tokens of a read (0 off)
     [int]$Snapshots = 0,        # conversation cache: snapshots per slot (0: the server's default, 2)
     [int]$PromptChunk = 0,      # prompt rows per pass (0: the engine's default; at most 16384)
-    [int]$PromptBudget = 0,     # prompt rows per round while other requests write (0: a whole chunk)
+    [int]$PromptBudget = 0,     # prompt rows per round while other requests write (0: a whole chunk; measured slower, README "A prompt budget while others write")
     [switch]$NoCache,           # no conversation cache
     [switch]$CtxStrict,         # a -Ctx that does not fit stops the server instead of a smaller context
     [switch]$Best,              # every measured speed option; options given as well win
@@ -97,7 +101,7 @@ if ($Best) {
         Slots = 8; Trunk8 = $true; Head8 = $true; HeadScreen = $true; Trunk4 = $true
         Trunk4Groups = 'gdp,dsa,dense,shared,mtp'; Trunk4File = 'D:\Models\nano-w4cal\trunk-nvfp4.safetensors'
         PromptA8 = $true; PromptA8Form = 2; PromptMoe4 = $true; PromptT4x2 = $true; Mtp = 1; MtpHot = 32768
-        Copy = 32; Kv8 = $true; PromptBudget = 1024; MoeSparse = $true; Ctx = 262144; SnapStride = 8192; Snapshots = 3
+        Copy = 32; Kv8 = $true; MoeSparse = $true; Ctx = 262144; SnapStride = 8192; Snapshots = 3
     }
     foreach ($k in $preset.Keys) {
         if ($PSBoundParameters.ContainsKey($k)) { continue }
@@ -179,15 +183,16 @@ if ($Mtp -gt 0 -and $MtpHot -gt 0) { $serverArgs += " --mtp-hot $MtpHot" }
 if ($Mtp -gt 0 -and $MtpAuto) { $serverArgs += " --mtp-auto" }
 if ($Copy -gt 0) { $serverArgs += " --copy $Copy" }
 if ($Copy -gt 0 -and $CopyWide -gt 0) { $serverArgs += " --copy-wide $CopyWide" }
+if ($Copy -gt 0 -and $CopyCorpus -gt 0) { $serverArgs += " --copy-corpus $CopyCorpus" }
 if ($SnapStride -gt 0) { $serverArgs += " --snap-stride $SnapStride" }
 if ($Snapshots -gt 0) { $serverArgs += " --snapshots $Snapshots" }
 if ($PromptChunk -gt 0) { $serverArgs += " --prompt-chunk $PromptChunk" }
 if ($PromptBudget -gt 0) { $serverArgs += " --prompt-budget $PromptBudget" }
 if ($PromptA8) { $serverArgs += " --prompt-a8 $PromptA8Form" }
-if ($NoK8Tma) { $serverArgs += " --no-k8-tma" }
 if ($PromptMoe4) { $serverArgs += " --prompt-moe4" }
 if ($PromptT4x2) { $serverArgs += " --prompt-t4x2" }
 if ($Kv8) { $serverArgs += " --kv8" }
+if ($KvPool) { $serverArgs += " --kv-pool" }
 if ($MoeSparse) { $serverArgs += " --moe-sparse" }
 if ($NoExpertS2) { $serverArgs += " --no-expert-s2" }
 if ($NoCache) { $serverArgs += ' --no-cache' }
@@ -209,10 +214,10 @@ if ($Trunk8 -or $Head8) { Write-Host "  8-bit: $(if ($Trunk8) { 'trunk8 ' })$(if
 if ($HeadScreen -and -not $Head8) { Write-Host '  -HeadScreen needs -Head8: off' -ForegroundColor Yellow }
 if ($Trunk4) { Write-Host "  NVFP4: trunk4 $(if ($Trunk4Groups) { $Trunk4Groups } else { 'all' })$(if ($Trunk4Skip) { ", blocks $Trunk4Skip left out" })$(if ($Trunk4File) { ", calibrated values from $Trunk4File" })" }
 if ($PromptA8) { Write-Host "  prompt_a8: 8-bit prompt rows ($(if ($PromptA8Form -eq 2) { 'a scale per 32 values' } else { 'a scale per row' }))$(if (-not $Trunk8) { ' - needs -Trunk8, off without it' })" }
-if ($NoK8Tma) { Write-Host "  no k8 tma: prompt_a8 2's products on the tiles before the TMA-fed ones" }
 if ($PromptMoe4) { Write-Host "  prompt_moe4: the prompt's routed experts on two-term FP4 rows" }
 if ($PromptT4x2) { Write-Host "  prompt_t4x2: the prompt's NVFP4 block linears on two-term FP4 rows$(if (-not $Trunk4) { ' - needs -Trunk4, off without it' })" }
 if ($Kv8) { Write-Host "  kv8: FP8 K|V caches" }
+if ($KvPool) { Write-Host "  kv pool: one cache pool shared by all slots" }
 if ($MoeSparse) { Write-Host "  moe_sparse: expert w2 over the hidden units in use$(if ($NoExpertS2) { ', E4M3 expert scales' } else { ', 2-bit expert scales' })" }
 if ($Mtp -gt 0) { Write-Host "  MTP: $(if ($MtpAuto) { "0..$Mtp drafts per round by their probability" } else { "$Mtp drafts per round" })$(if ($MtpHot -gt 0) { ", over $MtpHot hot ids" })" }
 if ($Copy -gt 0) { Write-Host "  copy drafts: up to $Copy per round$(if ($CopyWide -gt 0) { ", wide windows up to $CopyWide rows" })" }

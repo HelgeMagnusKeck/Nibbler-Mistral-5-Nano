@@ -5,7 +5,8 @@
 // tokens, then with copy and --ref them: the tokens must be the same. Prints the speed and the drafts kept. Exit 0/1.
 // Run: pwsh -File tools\gpu.ps1 -TimeoutSec 240 build\copy\bin\nano_copy_test.exe [--models dir] [--copy 16] [--n 800]
 //      [--file src/nano/head_screen.cu] [--from seeds --to probes] [--plain] [--mtp 1] [--sampled 1] [--greedy 1]
-//      [--save FILE] [--ref FILE] [--no-rounds] [--app 1] [--prompts FILE;FILE..] [--copy-wide 0]
+//      [--save FILE] [--ref FILE] [--no-rounds] [--app 1] [--prompts FILE;FILE..] [--copy-wide 0] [--corpus MIB]
+//      [--retry 0|1|2]
 // --plain: trunk8 and head8 only; default: the best settings of the README (trunk8, head8, head screen, trunk4 gdp,dsa
 // with the calibrated side file, prompt_a8 2, prompt_moe4, prompt_t4x2, mtp 1 over 32,768 hot ids). --app 1: the App's
 // settings (trunk8, head8, head screen, prompt_a8 2, prompt_moe4, kv8, moe_sparse, mtp 1 over 32,768 hot ids; no trunk4).
@@ -13,8 +14,14 @@
 // one after the other in the same engine, instead of the rename of --file. --copy-wide: engine.h copy_wide (lever 15).
 // NIBBLER_NANO_ROUNDS=<file>: the engine writes a line per round (tools/nano/copy_model.py reads it).
 // NIBBLER_NANO_COPY_TRACE=1: the engine prints its copy rounds per request.
+// --corpus: engine.h copy_corpus_mib (lever 75, the copy corpus shared across requests). --retry 1: each request is sent
+// a second time right after it (a client's retry: the same prompt and seed), 2: and a third time with a cache_salt (it
+// neither reads nor adds to the corpus). A retry must write its first's tokens; with the corpus it keeps most of them
+// as drafts (checked: at least half of its tokens, and more than its first kept), the salted one as few as its first.
+// The engine gets the tokenizer, so the copy run has the copy views (levers 83-85; NIBBLER_NANO_COPY_VIEWS=0: none).
 #include <algorithm>
 #include <chrono>
+#include <format>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -71,7 +78,7 @@ struct Run {
 int run(int argc, char** argv) {
     nano::EngineOptions o;
     std::string file = "src/nano/head_screen.cu", from = "seeds", to = "probes";
-    int copy = 16, n = 800, mtp = 1, sampled = 1, greedy = 1, copy_wide = 0;
+    int copy = 16, n = 800, mtp = 1, sampled = 1, greedy = 1, copy_wide = 0, corpus = 0, retry = 0;
     bool plain = false, no_rounds = false, app = false;
     std::string save_file, ref_file, prompt_files;
     for (int i = 1; i < argc; ++i) {
@@ -93,6 +100,8 @@ int run(int argc, char** argv) {
         else if (a == "--app" && has) app = std::atoi(argv[++i]) != 0;
         else if (a == "--prompts" && has) prompt_files = argv[++i];
         else if (a == "--copy-wide" && has) copy_wide = std::atoi(argv[++i]);
+        else if (a == "--corpus" && has) corpus = std::atoi(argv[++i]);
+        else if (a == "--retry" && has) retry = std::clamp(std::atoi(argv[++i]), 0, 2);
         else return std::printf("FAIL unknown argument %s\n", a.c_str()), 1;
     }
     auto read_file = [](const std::string& path, std::string& out) {
@@ -141,6 +150,7 @@ int run(int argc, char** argv) {
     }
 
     o.max_context = 16384;
+    o.tokenizer = &tok;   // the copy views (levers 83-85) as the server has them; NIBBLER_NANO_COPY_VIEWS=0: none
     o.slots = 1;
     o.trunk8 = o.head8 = true;
     o.mtp = mtp;
@@ -171,21 +181,26 @@ int run(int argc, char** argv) {
     std::vector<const char*> names;
     if (greedy) kinds.push_back(g), names.push_back("greedy");
     if (sampled) kinds.push_back(sp), names.push_back("sampled");
+    // per request kind: the request, then its retries (--retry)
+    const char* const sends[] = {"", "retry", "salted retry"};
 
     auto session = [&](int c, std::vector<Run>& runs) -> bool {
         nano::EngineOptions e = o;
         e.copy = c;
         e.copy_wide = copy_wide;
+        e.copy_corpus_mib = c > 0 ? corpus : 0;
         if (no_rounds && c > 0) e.test_copy = [](SlotId, int32_t, std::span<int32_t>) { return 0; };
         auto eng = nano::open_engine(e);
         if (!eng) return std::printf("FAIL open (copy %d): %s\n", c, eng.error().message.c_str()), false;
         for (size_t pi = 0; pi < prompts.size(); ++pi)
-        for (const Sampling& s : kinds) {
+        for (const Sampling& s : kinds)
+        for (int send = 0; send <= retry; ++send) {
             Collect sink;
             RequestSpec r;
             r.ids = prompts[pi];
             r.sampling = s;
             r.max_tokens = n;
+            if (send == 2) r.cache_salt = "salted";
             auto id = (*eng)->submit(r, &sink);
             if (!id || !sink.wait(200)) return std::printf("FAIL request (copy %d) did not finish\n", c), false;
             if (prompts.size() > 1) std::printf("request %zu: %s\n", runs.size() + 1, pnames[pi].c_str());
@@ -213,10 +228,25 @@ int run(int argc, char** argv) {
         std::fclose(f);
         if (ref.size() != runs.size()) return std::printf("FAIL %s holds other requests\n", ref_file.c_str()), 1;
     }
+    const size_t per_kind = static_cast<size_t>(retry) + 1;
     for (size_t k = 0; k < runs.size(); ++k) {
         const Run& x = runs[k];
-        std::printf("%-8s copy %d: %zu tokens, digest %016llx, %.1f tok/s, drafts %d, kept %d", names[k % kinds.size()], copy, x.out.size(),
-                    static_cast<unsigned long long>(digest(x.out)), x.tok_s, x.drafted, x.accepted);
+        const size_t send = k % per_kind;
+        std::printf("%-8s%s%s copy %d%s: %zu tokens, digest %016llx, %.1f tok/s, drafts %d, kept %d", names[(k / per_kind) % kinds.size()],
+                    send ? " " : "", sends[send], copy, copy > 0 && corpus > 0 ? std::format(", corpus {} MiB", corpus).c_str() : "",
+                    x.out.size(), static_cast<unsigned long long>(digest(x.out)), x.tok_s, x.drafted, x.accepted);
+        if (send > 0) {   // a retry writes its first's tokens
+            const Run& first = runs[k - send];
+            const bool same = first.out == x.out;
+            ok = ok && same;
+            std::printf("; %s its first", same ? "same as" : "DIFFERS from");
+            // the corpus: the retry copies its first (most of its tokens kept as drafts), the salted one does not read it
+            if (copy > 0 && corpus > 0 && send == 1) {
+                const bool kept = x.accepted * 2 >= static_cast<int>(x.out.size()) && x.accepted > first.accepted;
+                ok = ok && kept;
+                std::printf(" (%s from the corpus)", kept ? "copied" : "NOT COPIED");
+            }
+        }
         if (!ref.empty()) {
             const bool same = ref[k] == x.out;
             ok = ok && same;

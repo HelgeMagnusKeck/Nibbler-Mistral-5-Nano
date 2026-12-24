@@ -15,6 +15,9 @@
 // the experts' scales in the 2-bit form: every block scale of the checked experts' w1 and w2 against the file's E8M0
 // (clamped as the conversion to E4M3 does), scale2 bit for bit, and the w1 products through kern::prod on the loaded
 // codes with the decoded scales as E4M3 in a scratch (the test's, not the server's).
+// With --moe-sparse also the dead-unit mask (MoeW::alive): the dead units per expert layer, and for 80 experts every w2
+// value decoded from the loaded unit-major codes and scales: a unit is dead in the mask exactly when all its 768 values
+// are 0, and every unit whose codes are all +-0 in the file is dead (the mask may hold more: re-rounded blocks).
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -169,6 +172,14 @@ int run(int argc, char** argv) {
                     W.plan().regions[W.plan().r_scales].bytes / 1073741824.0,
                     static_cast<double>(W.plan().expert_layers()) * nano::kExperts * nano::kExpertScales / 1073741824.0,
                     static_cast<unsigned long long>(st.s2_escapes), nano::kS2EscMax);
+    if (!st.dead_units.empty()) {
+        uint64_t all = 0;
+        std::string per;
+        for (size_t l = 0; l < st.dead_units.size(); ++l) all += st.dead_units[l], per += std::format(" {}", st.dead_units[l]);
+        std::printf("dead units (w2 codes all +-0): %llu of %llu (%.3f %%); per expert layer:%s\n", static_cast<unsigned long long>(all),
+                    static_cast<unsigned long long>(st.dead_units.size()) * nano::kExperts * nano::kExpertHidden,
+                    100.0 * all / (static_cast<double>(st.dead_units.size()) * nano::kExperts * nano::kExpertHidden), per.c_str());
+    }
     if (auto pl = (*arena)->verify(); pl) std::printf("%s", pl->report.c_str());
     std::printf("%s", (*arena)->budget().c_str());
 
@@ -285,6 +296,55 @@ int run(int argc, char** argv) {
         ok = ok && pass;
         std::printf("%s expert product %s (scale2 %.3g): relative L2 error %.2e, max abs %.2e\n", pass ? "ok  " : "FAIL", base.c_str(),
                     pm.scale2, rel, mx);
+    }
+
+    // 1b. The dead-unit mask against the loaded w2 values and the file's codes (moe_sparse: w2 unit-major).
+    if (W.w2_units()) {
+        struct Set { int moe, e0, n; };
+        const Set sets[] = {{0, 0, 64}, {13, 77, 1}, {27, 0, 15}};
+        static const float kMag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+        auto e4m3 = [](uint8_t b) {   // a non-negative E4M3 scale byte
+            const int ex = (b >> 3) & 15, mt = b & 7;
+            return ex ? std::ldexp(1.f + mt / 8.f, ex - 7) : std::ldexp(static_cast<float>(mt), -9);
+        };
+        uint64_t units = 0, dead = 0, rerounded = 0, wrong = 0, missed = 0;
+        std::vector<uint8_t> uc(nano::kExpertMatCodes), us(W.expert_s2() ? nano::kS2W2 : nano::kExpertMatScales);
+        std::vector<uint32_t> mask(nano::kExpertAliveWords);
+        for (const Set& set : sets) {
+            if (set.moe >= W.plan().moe_layers) continue;
+            const nano::MoeW& m = W.moe[static_cast<size_t>(set.moe)];
+            int mixer = -1;
+            for (const nano::Block& b : W.config.blocks)
+                if (b.moe == set.moe) mixer = b.mixer;
+            for (int e = set.e0; e < set.e0 + set.n; ++e) {
+                const auto fc = read_tensor(W, std::format("layers.{}.experts.{}.w2.weight", mixer, e));   // [768][2048]
+                if (fc.size() != nano::kExpertMatCodes || !m.alive) return std::printf("FAIL dead-unit mask: layer %d expert %d\n", set.moe, e), 1;
+                cudaMemcpy(uc.data(), m.codes + static_cast<size_t>(e) * nano::kExpertCodes + nano::kExpertMatCodes, uc.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(us.data(), m.scales + (W.expert_s2() ? static_cast<size_t>(e) * nano::kExpertS2 + nano::kS2W1
+                                                                : static_cast<size_t>(e) * nano::kExpertScales + nano::kExpertMatScales),
+                           us.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(mask.data(), m.alive + static_cast<size_t>(e) * nano::kExpertAliveWords, mask.size() * 4, cudaMemcpyDeviceToHost);
+                for (int j = 0; j < nano::kExpertHidden; ++j) {
+                    bool zero = true, file_zero = true;
+                    for (int r = 0; r < nano::kLatent; ++r) {
+                        const int code = (uc[static_cast<size_t>(j) * (nano::kLatent / 2) + r / 2] >> (4 * (r & 1))) & 15;
+                        const float sc = W.expert_s2() ? std::ldexp(1.f, nano::s2_w2_rel(us.data(), esc_host.data(), r, j / 32))
+                                                       : e4m3(us[static_cast<size_t>(j / 32) * nano::kLatent + r]);
+                        zero = zero && kMag[code & 7] * sc == 0.f;
+                        file_zero = file_zero && ((fc[static_cast<size_t>(r) * (nano::kExpertHidden / 2) + j / 2] >> (4 * (j & 1))) & 7) == 0;
+                    }
+                    const bool is_dead = !((mask[static_cast<size_t>(j / 32)] >> (j & 31)) & 1u);
+                    ++units, dead += is_dead, rerounded += is_dead && !file_zero;
+                    wrong += is_dead != zero, missed += file_zero && !is_dead;
+                }
+            }
+        }
+        const bool pass = units > 0 && wrong == 0 && missed == 0;
+        ok = ok && pass;
+        std::printf("%s dead-unit mask: %llu units of 80 experts decoded, %llu dead (%llu of them only after re-rounding), %llu where the mask "
+                    "and the decoded values disagree, %llu all-zero in the file but alive in the mask\n", pass ? "ok  " : "FAIL",
+                    static_cast<unsigned long long>(units), static_cast<unsigned long long>(dead), static_cast<unsigned long long>(rerounded),
+                    static_cast<unsigned long long>(wrong), static_cast<unsigned long long>(missed));
     }
 
     // 2. The fused GDP / DSA input products: rows of each part against the BF16 tensor in the file.

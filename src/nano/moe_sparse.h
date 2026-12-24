@@ -21,8 +21,15 @@ struct MoeGroup;   // moe_prompt.h
 // Value of (r, j): e2m1 x e4m3 x scale2 (scale2 as before), exactly the fragment-order value.
 // In place for experts [0, n): w2 codes at codes + e kExpertCodes + kExpertMatCodes, scales likewise. `scratch` holds
 // `batch` w2 matrices (codes, then scales: batch x (kExpertMatCodes + kExpertMatScales) bytes). scales nullptr
-// (expert_s2, whose loader writes the 2-bit form straight from the E8M0 bytes): the codes only.
-cudaError_t experts_w2_to_units(uint8_t* codes, uint8_t* scales, int n, uint8_t* scratch, int batch, cudaStream_t s);
+// (expert_s2, whose loader writes the 2-bit form straight from the E8M0 bytes): the codes only. ctab (experts_host,
+// lever 58; scales nullptr): device [n], expert e's codes at ctab[e] instead (codes unused).
+cudaError_t experts_w2_to_units(uint8_t* codes, uint8_t* scales, int n, uint8_t* scratch, int batch, cudaStream_t s,
+                                uint8_t* const* ctab = nullptr);
+// The dead-unit mask of experts [0, n) after experts_w2_to_units: alive[e][kExpertAliveWords] (dims.h), bit u of word w
+// set when unit 32 w + u has a w2 code with a non-zero E2M1 magnitude. Every w2 value is code x scale x scale2 with
+// powers of two for the scales, so a unit without one adds exactly 0 to every output (2.17 % of this checkpoint's
+// units, 18 % in MoE layer 0; none has an all-zero w1 row).
+cudaError_t experts_alive_mask(const uint8_t* codes, int n, uint32_t* alive, cudaStream_t s, const uint8_t* const* ctab = nullptr);
 
 // w2 products of every pair of the grouping (after moe_group_build on the same stream; h f16 [slots][4096] by the
 // grouping's slot), reading only the hidden units with a non-zero h in one of an item's pairs. The sum per output:

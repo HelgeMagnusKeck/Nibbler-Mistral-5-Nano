@@ -26,6 +26,7 @@
 #include "src/nano/moe_decode.h"
 #include "src/nano/moe_mk.h"
 #include "src/nano/moe_sparse.h"
+#include "src/nano/mx8ref.h"
 #include "src/text/tokenizer.h"
 
 namespace fp4::nano {
@@ -54,6 +55,7 @@ struct Sizes {
     size_t parts = 0;                                // moe_sparse: decode w2 chain parts
     size_t shd = 0;                                  // decode's shared expert on its own graph branch: its rows
     size_t da16 = 0;                                 // decode's expert rows when the work region has no room (create())
+    size_t endx = 0, endh = 0;                       // keep_end: the kept GDP input rows, the kept head input rows
     int piece = 64;                                  // rows per kern/dsa prompt launch
     size_t total() const {
         return align_up(R) + 3 * align_up(x) + align_up(work) + 2 * align_up(f3072) + align_up(fz) + align_up(wts) +
@@ -61,7 +63,7 @@ struct Sizes {
                align_up(gdp) + align_up(tab) + align_up(kv) + align_up(ikc) + align_up(iks) + align_up(fidx) + align_up(dsc) + align_up(mh) +
                3 * align_up(m3072) + align_up(hot) + align_up(hot_ids) + align_up(snap) + align_up(pids) + align_up(grp) +
                align_up(q8) + align_up(xs8) + align_up(a4q) + align_up(a4u) + hs + align_up(gsave) + align_up(parts) +
-               3 * align_up(shd) + align_up(da16);
+               3 * align_up(shd) + align_up(da16) + align_up(endx) + align_up(endh);
     }
 };
 
@@ -150,7 +152,8 @@ Sizes sizes(const ForwardOptions& o) {
     z.grp = k::moe_group_bytes(static_cast<int>(P));
     z.rn = C * kLatent * 2;
     z.logits = std::max(static_cast<size_t>(o.max_logit_rows), D) * kVocab * 4;
-    const size_t rows_kv = static_cast<size_t>(attn_layers(o)) * S * static_cast<size_t>(o.max_context);
+    // kv_pool: the caches lie in the pool's own memory, not in the arena
+    const size_t rows_kv = o.kv_pool ? 0 : static_cast<size_t>(attn_layers(o)) * S * static_cast<size_t>(o.max_context);
     z.kv = rows_kv * dsa::kv_row_bytes(kv_fmt_of(o));
     z.ikc = rows_kv * dsa::kIdxRow;
     z.iks = rows_kv * 4;
@@ -186,6 +189,10 @@ Sizes sizes(const ForwardOptions& o) {
     if (wmax_of(o) > 1) z.gsave = static_cast<size_t>(kGdpLayers) * D * kGdpIn * 2;
     z.shd = D * kExpertHidden * 4;   // the largest of its three buffers (f16 x rows, f32 w1 rows, f16 w2 rows)
     z.da16 = da16_in_work(o) ? 0 : da16_bytes(o);
+    if (o.keep_end) {
+        z.endx = S * kGdpLayers * Forward::kEndRows * kGdpIn * 2;
+        z.endh = S * kDim * 2;
+    }
     return z;
 }
 
@@ -262,7 +269,7 @@ dsa::Marks* prof_dsa_marks(dsa::Marks& m) {
     for (int i = 0; i < 6; ++i) m.ev[i] = p->ev[static_cast<size_t>(p->k + i)];
     return &m;
 }
-void prof_dsa_done(bool select, bool split, bool small) {
+void prof_dsa_done(bool select, bool split, bool small, bool a4) {
     Prof* p = g_prof;
     static const char* const big[6] = {"dsa append", "dsa pass 1 + threshold", "dsa pass 2", "dsa cuts + further passes",
                                        "dsa attend", "dsa merge"};
@@ -273,7 +280,7 @@ void prof_dsa_done(bool select, bool split, bool small) {
     int n = 0;
     lab[n++] = t[0];
     if (select) lab[n++] = t[1], lab[n++] = t[2], lab[n++] = t[3];
-    lab[n++] = t[4];
+    lab[n++] = !a4 ? t[4] : small ? "dsa attend (sc_, + A4 rows)" : "dsa attend (+ A4 rows)";   // lever 47's form apart
     if (split) lab[n++] = t[5];
     for (int i = 0; i < n; ++i) {
         p->lab[static_cast<size_t>(p->k)] = lab[i];
@@ -294,6 +301,15 @@ size_t Forward::cache_bytes_per_token(const ForwardOptions& o) {
     return static_cast<size_t>(attn_layers(o)) * (dsa::kv_row_bytes(kv_fmt_of(o)) + dsa::kIdxRow + 4);
 }
 
+KvPool::Layout Forward::kv_layout(const ForwardOptions& o) {
+    KvPool::Layout L;
+    L.row_bytes = {dsa::kv_row_bytes(kv_fmt_of(o)), dsa::kIdxRow, 4};
+    L.layers = attn_layers(o);
+    L.slots = o.slots;
+    L.context = o.max_context;
+    return L;
+}
+
 Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& arena, const ForwardOptions& o, cudaStream_t s) {
     if (o.max_chunk < 1 || o.max_logit_rows < 1 || o.max_context < 1 || o.max_context > (1 << 21) || o.slots < 1 || o.slots > 32 ||
         o.mtp < 0 || o.mtp > 3 || o.mtp_hot < 0 || o.mtp_hot > kVocab || o.snapshots < 0 || o.snapshots > 8 || o.prompt_a8 < 0 ||
@@ -307,6 +323,9 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
         return fail("head_screen {}: 0 .. {}, and the weights loaded with the head screen (PlanOptions::head_screen)", o.head_screen, kVocab);
     if (o.moe_sparse != w.w2_units() || (o.moe_sparse && o.moe_host))
         return fail("moe_sparse needs the weights loaded with it (PlanOptions::moe_sparse) and not moe_host");
+    // ref_mx8 rounds the experts' inputs in routed()'s plain path only
+    if (w.ref_mx8() && (o.prompt_a8 || o.prompt_moe4 || o.prompt_t4x2 || o.moe_sparse || o.moe_host))
+        return fail("ref_mx8 (a reference stage) runs without prompt_a8, prompt_moe4, prompt_t4x2, moe_sparse and moe_host");
     std::unique_ptr<Forward> f(new Forward());
     f->w_ = &w;
     f->o_ = o;
@@ -334,6 +353,7 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
     if (const char* v = std::getenv("NIBBLER_NANO_W1WIDE"); v && *v == '0') f->w1wide = false;
     if (const char* v = std::getenv("NIBBLER_NANO_W1DEFER"); v && *v == '0') f->w1defer = false;
     if (const char* v = std::getenv("NIBBLER_NANO_QFUSE"); v && *v == '0') f->qfuse = false;
+    if (const char* v = std::getenv("NIBBLER_NANO_QCORE4"); v && *v == '0') f->qcore4 = false;
     if (const char* v = std::getenv("NIBBLER_NANO_DEAD_END"); v && *v == '0') f->dead_end = false;
     if (const char* v = std::getenv("NIBBLER_NANO_GDP_LAZY"); v && *v == '0') f->gdp_lazy = false;
     const size_t S = static_cast<size_t>(o.slots), D = static_cast<size_t>(f->drows_);
@@ -455,9 +475,18 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
         FP4_DEV(a4u_, float*, z.a4u, "forward: A4 activation rows");
     }
     FP4_DEV(logits_, float*, z.logits, "forward: logits");
-    FP4_DEV(kv_, uint8_t*, z.kv, "forward: KV cache");
-    FP4_DEV(ikc_, uint8_t*, z.ikc, "forward: indexer key cache");
-    FP4_DEV(iks_, float*, z.iks, "forward: indexer key cache");
+    if (o.kv_pool) {
+        auto pool = KvPool::create(kv_layout(o), o.kv_pool_bytes / KvPool::kChunk, s);
+        if (!pool) return std::unexpected(pool.error());
+        f->pool_ = std::move(*pool);
+        f->kv_ = f->pool_->base(0);
+        f->ikc_ = f->pool_->base(1);
+        f->iks_ = reinterpret_cast<float*>(f->pool_->base(2));
+    } else {
+        FP4_DEV(kv_, uint8_t*, z.kv, "forward: KV cache");
+        FP4_DEV(ikc_, uint8_t*, z.ikc, "forward: indexer key cache");
+        FP4_DEV(iks_, float*, z.iks, "forward: indexer key cache");
+    }
     FP4_DEV(fidx_, float*, z.fidx, "forward: indexer products");
     {
         void* dsc = nullptr;
@@ -473,6 +502,13 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
     if (z.gsave > 0) FP4_DEV(gsave_, uint16_t*, z.gsave, "forward: GDP rows of windows (copy, lazy commit)");
     if (z.snap > 0) FP4_DEV(snap_, uint8_t*, z.snap, "forward: conversation cache snapshots");
     f->snap_pos_.assign(S * static_cast<size_t>(o.snapshots), -1);
+    f->snap_gen_.assign(S * static_cast<size_t>(o.snapshots), 0);
+    if (o.keep_end) {
+        FP4_DEV(endx_, uint16_t*, z.endx, "forward: kept end rows (exact repeats)");
+        FP4_DEV(endh_, uint16_t*, z.endh, "forward: kept end rows (exact repeats)");
+        f->end_at_.assign(S, -1);
+        f->end_rows_.assign(S, -1);
+    }
     FP4_DEV(drids_, int32_t*, z.tab, "forward: decode tables");
     FP4_DEV(mksync_, unsigned*, 4 * k::kMkCounters, "forward: persistent MoE block counters");
     FP4_TRY(cu(cudaMemsetAsync(f->mksync_, 0, 4 * k::kMkCounters, s), "persistent MoE block counters"));
@@ -564,7 +600,8 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
     if (const char* v = std::getenv("NIBBLER_NANO_FUSE"); v && *v) f->fuse = std::atoi(v);   // A B runs of one binary
     f->graph_fuse_ = f->fuse;
     const size_t C = static_cast<size_t>(f->rows_);
-    constexpr size_t kSeqInts = 4 * (kSnapsInChunk + 1);   // gdp::Seq per piece of a prompt chunk's GDP cores (run_snap)
+    // gdp::Seq per piece of a prompt chunk's GDP cores (run_snap), per launch and slot for a packed chunk (run_packed)
+    const size_t kSeqInts = 4 * (kSnapsInChunk + 1) * S;
     const size_t mapped = 4 * (C + C * kExpertsPerToken * 3 + kSeqInts + 2 * static_cast<size_t>(f->o_.max_logit_rows) + 4 * D + 5 * S + 6 * C + 12 * S) + 4096;
 #ifdef _WIN32
     auto m = arena.mapped(mapped, "forward: tables");
@@ -636,7 +673,8 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
                  (mw.gate.bf.K / 64 / mw.gate.bf.chains) % 2 == 0 && mw.down.is8() && mw.up.is8() && s8(mw.down.k8) && s8(mw.up.k8) &&
                  ((mw.sh_w1.is8() && mw.sh_w2.is8() && s8(mw.sh_w1.k8) && s8(mw.sh_w2.k8)) ||
                   (mw.sh_w1.is4() && mw.sh_w2.is4() && s4(mw.sh_w1.bf) && s4(mw.sh_w2.bf))) &&
-                 (kLatent / 64 / mw.w1_chains) % 4 == 0 && (kExpertHidden / 64 / mw.w2_chains) % 4 == 0;
+                 (kLatent / 64 / mw.w1_chains) % 4 == 0 && (kExpertHidden / 64 / mw.w2_chains) % 4 == 0 &&
+                 !mw.ctab;   // experts_host: moe_mk addresses experts by slot only
         }
         f->mk_ok_ = ok;
         if (const char* v = std::getenv("NIBBLER_NANO_MK"); v && *v) f->mk = *v == '1';
@@ -648,6 +686,7 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
 }
 
 Forward::~Forward() {
+    if (pool_) (void)cudaStreamSynchronize(s_);   // the pool's chunks are unmapped when it goes (after this body)
     if (mrows_) cudaFree(mrows_);
     for (auto& [key, g] : graphs_)
         if (g) cudaGraphExecDestroy(g);
@@ -718,6 +757,24 @@ void Forward::graph_form() {
     }
 }
 
+Result<bool> Forward::kv_grow(int slot, int positions) {
+    if (slot < 0 || slot >= o_.slots) return fail("slot {} of {}", slot, o_.slots);
+    if (!pool_) return positions <= o_.max_context;
+    return pool_->grow(slot, std::min(positions, o_.max_context));
+}
+
+Result<void> Forward::kv_shrink(int slot, int positions) {
+    if (slot < 0 || slot >= o_.slots) return fail("slot {} of {}", slot, o_.slots);
+    if (!pool_ || positions >= pool_->extent(slot)) return {};
+    if (positions < pos_[static_cast<size_t>(slot)]) return fail("slot {}: cache memory down to {} rows below its position {}", slot, positions, pos_[static_cast<size_t>(slot)]);
+    // a prompt chunk's work may still run (only a chunk with logit rows ends in a sync); the forks join s_ before the
+    // pass ends, but their streams are waited for too
+    FP4_TRY(cu(cudaStreamSynchronize(s_), "KV pool: waiting before an unmap"));
+    if (s2_) FP4_TRY(cu(cudaStreamSynchronize(s2_), "KV pool: waiting before an unmap"));
+    if (s3_) FP4_TRY(cu(cudaStreamSynchronize(s3_), "KV pool: waiting before an unmap"));
+    return pool_->shrink(slot, positions);
+}
+
 Result<void> Forward::reset(int slot) {
     if (slot < 0 || slot >= o_.slots) return fail("slot {} of {}", slot, o_.slots);
     // bank 0 of the slot's states in every GDP layer: rows of a [32][slots x banks][state] array
@@ -737,6 +794,7 @@ Result<void> Forward::snapshot(int slot, int k) {
     const size_t si = static_cast<size_t>(slot), base = si * static_cast<size_t>(wmax_);   // the slot's MTP rows
     if (wrow_[si] >= 0) return fail("slot {}: accept() the windowed step before a snapshot", slot);
     if (pos_[si] < 1) return fail("slot {}: nothing to keep in a snapshot", slot);
+    ++snap_gen_[si * static_cast<size_t>(o_.snapshots) + static_cast<size_t>(k)];   // the entry is rewritten from here on
     FP4_TRY(gdp_flush(slot));   // the copy reads the state: the slot's pending rows in first
     uint8_t* dst = snap_ + (si * static_cast<size_t>(o_.snapshots) + static_cast<size_t>(k)) * snapshot_bytes(o_);
     if (o_.mtp > 0) {
@@ -789,6 +847,8 @@ Result<void> Forward::restore(int slot, int k) {
 Result<void> Forward::copy_rows(int src, int dst, int n) {
     if (src < 0 || src >= o_.slots || dst < 0 || dst >= o_.slots || src == dst || n < 1 || n > o_.max_context)
         return fail("copy of {} cache rows from slot {} to slot {} ({} slots, context {})", n, src, dst, o_.slots, o_.max_context);
+    if (n > kv_room(src) || n > kv_room(dst))
+        return fail("copy of {} cache rows from slot {} ({} with memory) to slot {} ({})", n, src, kv_room(src), dst, kv_room(dst));
     // A windowed step left in dst (its request ended with an error before accept()) is dropped: the copy seeds the slot
     // anew, and the restore that follows sets its position, bank and MTP rows. Refusing it made the next request that
     // got the slot with a copy fail too.
@@ -818,9 +878,59 @@ Result<void> Forward::copy_snap(int src, int ks, int dst, int kd) {
     return {};
 }
 
+// Exact repeats: the state the keep_end run left, from the snapshot at its last 2 rows and their kept GDP inputs. The
+// replay is gdp_replay's launch on the kept rows: the GDP core's arithmetic of those rows, which gives the state the
+// bits of the run (kern/gdp: a state's bits do not depend on where its rows are cut, f32 and bf16 rows read alike);
+// the attention caches and the MTP head's cache below the end are the run's own (the caller's guarantee).
+Result<void> Forward::end_restore(int slot, int k) {
+    if (slot < 0 || slot >= o_.slots || k < 0 || k >= o_.snapshots || !endx_) return fail("kept end of slot {} from snapshot {}", slot, k);
+    const size_t si = static_cast<size_t>(slot);
+    const int q = end_rows_[si], T = end_at_[si];
+    if (q < 1 || T != q + kEndRows || snap_pos(slot, k) != q)
+        return fail("slot {}: no kept end from snapshot {} (rows at {}, end {}, snapshot at {})", slot, k, q, T, snap_pos(slot, k));
+    FP4_TRY(restore(slot, k));   // position q, bank 0, with mtp the head's pending row of q - 1; the stream is idle again
+    const Weights& W = *w_;
+    const size_t S = static_cast<size_t>(o_.slots);
+    seq_[0] = 0, seq_[1] = kEndRows, seq_[2] = gstate(slot), seq_[3] = 0;
+    for (size_t bi = static_cast<size_t>(W.first_block()); bi < static_cast<size_t>(W.end_block()); ++bi) {
+        const Block& b = W.config.blocks[bi];
+        if (b.kind != Mixer::gdp) continue;
+        const GdpW& g = W.gdp[static_cast<size_t>(b.gdp)];
+        const uint16_t* x = end_x(slot, b.gdp);
+        gdp::Layer L{};
+        L.w = {g.q_conv, g.k_conv, g.v_conv, g.a_log, g.dt_bias, g.o_norm};
+        L.in = gdp::Fmt::bf16;
+        L.q = x, L.ld_q = kGdpIn;
+        L.k = x + kGdpQ, L.ld_k = kGdpIn;
+        L.v = x + kGdpQ + kGdpK, L.ld_v = kGdpIn;
+        L.z = x + kGdpInZ, L.ld_z = kGdpIn;
+        L.a = x + kGdpInA, L.ld_a = kGdpIn;
+        L.b = x + kGdpInB, L.ld_b = kGdpIn;
+        L.state_base = gdp_state_ + static_cast<size_t>(b.gdp) * S * static_cast<size_t>(banks_) * gdp::kStateFloats;
+        L.state_stride = gdp::kStateFloats;
+        L.out16 = bmid_, L.ld_out16 = kGdpGate;   // read by nothing
+        FP4_TRY(cu(gdp::prompt(L, reinterpret_cast<const gdp::Seq*>(seq_), 1, s_), "kept end: GDP rows"));
+    }
+    if (o_.mtp > 0)   // the head's pending row: the run's last row, whose token comes with the next pass
+        FP4_TRY(cu(cudaMemcpyAsync(mh_ + si * static_cast<size_t>(wmax_) * kDim, endh_ + si * kDim, kDim * 2ull, cudaMemcpyDeviceToDevice, s_),
+                   "kept end: MTP row"));
+    FP4_TRY(cu(cudaStreamSynchronize(s_), "kept end"));   // seq_ is free again
+    pos_[si] = T, mpos_[si] = T - 1, pend_[si] = o_.mtp > 0 ? 1 : 0;
+    return {};
+}
+
+Result<void> Forward::end_head(int slot) {
+    if (slot < 0 || slot >= o_.slots || !endh_ || end_at_[static_cast<size_t>(slot)] < 1 || !w_->has_head())
+        return fail("slot {}: no kept end row for the head", slot);
+    FP4_TRY(cu(linear(w_->head, endh_ + static_cast<size_t>(slot) * kDim, kDim, logits_, kVocab, 1, s_), "head (kept end row)"));
+    FP4_TRY(cu(cudaStreamSynchronize(s_), "head (kept end row)"));   // the engine reads the row on another stream
+    logit_rows_ = 1;
+    return {};
+}
+
 Result<void> Forward::run(int slot, std::span<const int32_t> ids, int logit_rows) { return run_rows(slot, ids, logit_rows, {}, false); }
 
-Result<void> Forward::run_snap(int slot, std::span<const int32_t> ids, int logit_rows, std::span<const SnapAt> at) {
+Result<void> Forward::run_snap(int slot, std::span<const int32_t> ids, int logit_rows, std::span<const SnapAt> at, bool keep_end) {
     for (size_t x = 0; x < at.size(); ++x) {
         const SnapAt& a = at[x];
         bool bad = a.k < 0 || a.k >= o_.snapshots || a.at < 1 || a.at >= static_cast<int>(ids.size()) || (x > 0 && a.at <= at[x - 1].at);
@@ -838,10 +948,11 @@ Result<void> Forward::run_snap(int slot, std::span<const int32_t> ids, int logit
         done += c;
         for (; x < at.size() && at[x].at == done; ++x) {}   // on the boundary: a snapshot() after the chunk
     }
-    return run_rows(slot, ids, logit_rows, at, true);
+    return run_rows(slot, ids, logit_rows, at, true, keep_end);
 }
 
-Result<void> Forward::run_rows(int slot, std::span<const int32_t> ids, int logit_rows, std::span<const SnapAt> at, bool prompt_form) {
+Result<void> Forward::run_rows(int slot, std::span<const int32_t> ids, int logit_rows, std::span<const SnapAt> at, bool prompt_form,
+                               bool keep_end) {
     const int n = static_cast<int>(ids.size());
     if (n == 0) return {};
     if (slot < 0 || slot >= o_.slots) return fail("slot {} of {}", slot, o_.slots);
@@ -849,6 +960,7 @@ Result<void> Forward::run_rows(int slot, std::span<const int32_t> ids, int logit
     if (wrow_[static_cast<size_t>(slot)] >= 0) return fail("slot {}: accept() the windowed step first", slot);
     const int p = pos_[static_cast<size_t>(slot)];
     if (p + n > o_.max_context) return fail("context of {} tokens is more than the {} this Forward holds", p + n, o_.max_context);
+    if (p + n > kv_room(slot)) return fail("slot {}: rows up to {} without cache memory (it has {})", slot, p + n, kv_room(slot));
     FP4_TRY(gdp_flush(slot));   // prompt chunks read and write the GDP state in place
     logit_rows = std::clamp(logit_rows, 0, std::min(n, o_.max_logit_rows));   // 0: no head (a prompt's chunks before its last)
     // the entries' old content is overwritten from the first chunk on: empty until their chunk succeeded
@@ -864,7 +976,7 @@ Result<void> Forward::run_rows(int slot, std::span<const int32_t> ids, int logit
         for (; next < at.size() && at[next].at < done + c; ++next)   // at most kSnapsInChunk (run_snap checked)
             in[static_cast<size_t>(nin++)] = SnapIn{snap_entry(slot, at[next].k), at[next].at - done};
         FP4_TRY(chunk(slot, ids.data() + done, c, std::min(lr, c), media_rows ? media_rows + done : nullptr,
-                      std::span<const SnapIn>(in.data(), static_cast<size_t>(nin))));
+                      std::span<const SnapIn>(in.data(), static_cast<size_t>(nin)), keep_end && left == 0));
         done += c;
         for (; next < at.size() && at[next].at == done && done < n; ++next) {   // on a boundary of the run's chunks
             FP4_TRY(snapshot(slot, at[next].k));
@@ -873,6 +985,112 @@ Result<void> Forward::run_rows(int slot, std::span<const int32_t> ids, int logit
     }
     for (const SnapAt& a : at) snap_pos_[static_cast<size_t>(slot * o_.snapshots + a.k)] = p + a.at;
     logit_rows_ = logit_rows;
+    return {};
+}
+
+// Lever 78: run_snap of several slots in one chunk (forward.h run_packed). What differs from chunk() is only where a
+// slot's rows sit: its piece's row tables (ids, cache rows, GDP sequences) and, after the pass, its positions, the
+// head's rows, the snapshots' h and the MTP head's rows, each at the piece's own rows.
+Result<void> Forward::run_packed(std::span<const Piece> pieces) {
+    const int P = static_cast<int>(pieces.size());
+    if (P == 0) return {};
+    if (P > o_.slots) return fail("{} packed pieces, {} slots", P, o_.slots);
+    if (media_rows || input_streams || w_->first_block() > 0)
+        return fail("packed prompt pieces: no pictures, the whole model (pictures and slices go through run_snap)");
+    if (probe.streams || probe.output || probe.hidden || probe.router || probe.input || probe.expert_h)
+        return fail("packed prompt pieces: no probe (a probe looks at one slot's rows)");
+    int total = 0, lr_total = 0;
+    for (int x = 0; x < P; ++x) {
+        const Piece& q = pieces[static_cast<size_t>(x)];
+        const int n = static_cast<int>(q.ids.size());
+        if (q.slot < 0 || q.slot >= o_.slots || n < 1) return fail("packed piece {}: slot {} of {}, {} rows", x, q.slot, o_.slots, n);
+        for (int y = 0; y < x; ++y)
+            if (pieces[static_cast<size_t>(y)].slot == q.slot) return fail("packed pieces {} and {}: the same slot {}", y, x, q.slot);
+        const size_t si = static_cast<size_t>(q.slot);
+        if (wrow_[si] >= 0) return fail("slot {}: accept() the windowed step first", q.slot);
+        if (pos_[si] + n > o_.max_context)
+            return fail("context of {} tokens is more than the {} this Forward holds", pos_[si] + n, o_.max_context);
+        if (q.logit_rows < 0 || q.logit_rows > n) return fail("packed piece {}: {} logit rows of {}", x, q.logit_rows, n);
+        if (q.at.size() > static_cast<size_t>(kSnapsInChunk))
+            return fail("{} snapshots inside one chunk of {} rows (at most {})", q.at.size(), n, kSnapsInChunk);
+        for (size_t a = 0; a < q.at.size(); ++a) {   // run_snap's checks
+            const SnapAt& s = q.at[a];
+            bool bad = s.k < 0 || s.k >= o_.snapshots || s.at < 1 || s.at >= n || (a > 0 && s.at <= q.at[a - 1].at);
+            for (size_t b = 0; b < a; ++b) bad = bad || q.at[b].k == s.k;
+            if (bad) return fail("snapshot {} after {} of {} rows ({} snapshots per slot; ascending rows, distinct entries)", s.k, s.at, n, o_.snapshots);
+        }
+        total += n, lr_total += q.logit_rows;
+    }
+    if (total > o_.max_chunk) return fail("{} packed rows, chunks of {}", total, o_.max_chunk);
+    if (lr_total > o_.max_logit_rows) return fail("{} packed logit rows, at most {}", lr_total, o_.max_logit_rows);
+    for (const Piece& q : pieces) FP4_TRY(gdp_flush(q.slot));   // prompt chunks read and write the GDP state in place
+    // the tables (the stream is idle: every pass ends with a sync); the entries' old content and the kept ends are
+    // overwritten from here on, so they count as none until the chunk succeeded
+    pk_.assign(static_cast<size_t>(P), PackPart{});
+    pk_ids_.resize(static_cast<size_t>(total));
+    pk_cuts_ = 0, pk_end_ = 0;
+    for (int x = 0, row = 0; x < P; ++x) {
+        const Piece& q = pieces[static_cast<size_t>(x)];
+        PackPart& part = pk_[static_cast<size_t>(x)];
+        const int n = static_cast<int>(q.ids.size()), p = pos_[static_cast<size_t>(q.slot)];
+        part.slot = q.slot, part.row0 = row, part.n = n, part.lr = q.logit_rows;
+        part.keep = q.keep_end && endx_ && q.logit_rows > 0;
+        part.nsnap = static_cast<int>(q.at.size());
+        for (const SnapAt& a : q.at) drop_snap(q.slot, a.k);
+        for (int a = 0; a < part.nsnap; ++a)
+            part.snaps[static_cast<size_t>(a)] = SnapIn{snap_entry(q.slot, q.at[static_cast<size_t>(a)].k), q.at[static_cast<size_t>(a)].at};
+        if (part.keep) end_at_[static_cast<size_t>(q.slot)] = end_rows_[static_cast<size_t>(q.slot)] = -1;
+        for (int r = 0; r < n; ++r) {   // picture keys are [IMG] for every reader of ids (chunk())
+            const int32_t t = q.ids[static_cast<size_t>(r)];
+            pk_ids_[static_cast<size_t>(row + r)] = t >= kVocab || t < 0 ? text::tekken::kImg : t;
+            prow_[row + r] = dsa::Row{q.slot * o_.max_context, p + r};
+        }
+        pk_cuts_ = std::max(pk_cuts_, part.nsnap);
+        pk_end_ = std::max(pk_end_, p + n);
+        row += n;
+    }
+    std::memcpy(ids_, pk_ids_.data(), static_cast<size_t>(total) * 4);
+    // the GDP cores' sequences: launch x runs each piece's rows between its points x - 1 and x (nothing past its last)
+    for (int x = 0; x <= pk_cuts_; ++x)
+        for (int y = 0; y < P; ++y) {
+            const PackPart& q = pk_[static_cast<size_t>(y)];
+            const int a = x == 0 ? 0 : x <= q.nsnap ? q.snaps[static_cast<size_t>(x - 1)].rows : q.n;
+            const int b = x < q.nsnap ? q.snaps[static_cast<size_t>(x)].rows : q.n;
+            int32_t* sq = seq_ + 4 * (P * x + y);
+            sq[0] = q.row0 + a, sq[1] = b - a, sq[2] = gstate(q.slot), sq[3] = 0;
+        }
+    struct PackScope {
+        Forward& f;
+        ~PackScope() { f.pk_.clear(); }
+    } pack_scope{*this};
+    if (g_prof) {
+        g_prof->on = true, g_prof->k = 0, g_prof->in_mtp = false;
+        prof_mark("(chunk start)");
+    }
+    lfill_ = 0;
+    FP4_TRY(pass(total, lr_total, false, -1));
+    // each snapshot's trunk h: its row's final read (chunk())
+    if (o_.mtp > 0)
+        for (const PackPart& q : pk_)
+            for (int a = 0; a < q.nsnap; ++a) {
+                const SnapIn& in = q.snaps[static_cast<size_t>(a)];
+                FP4_TRY(cu(cudaMemcpyAsync(in.dst + static_cast<size_t>(kGdpLayers) * gdp::kStateBytes,
+                                           xa_ + static_cast<size_t>(q.row0 + in.rows - 1) * kDim, kDim * 2ull, cudaMemcpyDeviceToDevice, s_),
+                           "snapshot h inside the chunk"));
+            }
+    FP4_TRY(cu(cudaStreamSynchronize(s_), "forward chunk (packed)"));
+    for (const PackPart& q : pk_) pos_[static_cast<size_t>(q.slot)] += q.n;
+    if (g_prof) g_prof->in_mtp = true;
+    if (o_.mtp > 0) FP4_TRY(mtp_packed());
+    for (int x = 0; x < P; ++x) {   // after the head's rows, as chunk(): a failed MTP pass leaves none of it
+        const PackPart& q = pk_[static_cast<size_t>(x)];
+        const size_t si = static_cast<size_t>(q.slot);
+        if (q.keep) end_at_[si] = pos_[si], end_rows_[si] = q.n >= kEndRows ? pos_[si] - kEndRows : -1;
+        for (const SnapAt& a : pieces[static_cast<size_t>(x)].at)
+            snap_pos_[static_cast<size_t>(q.slot * o_.snapshots + a.k)] = pos_[si] - q.n + a.at;
+    }
+    if (g_prof) prof_flush(total);
+    logit_rows_ = lr_total;
     return {};
 }
 
@@ -892,11 +1110,13 @@ Result<void> Forward::screen_pass(int n) {
     cudaStream_t s = s_;
     const int SR = n * kScreenSeedRows;
     FP4_TRY(cu(k::screen_prep(xa_, n, hx16_, hxn_, hcount_, s), "head screen rows"));
-    FP4_TRY(cu(kern::prod_rows(W.screen.m, kern::XFmt::x16, hx16_, kDim, logits_, kVocab, n, nullptr, s), "head screen"));
+    FP4_TRY(cu(k::screen_product(W.screen, hx16_, n, logits_, kVocab, s), "head screen"));
     FP4_TRY(cu(k::screen_seeds(logits_, kVocab, n, hseedc_, hseeds_, s), "head screen seeds"));
     FP4_TRY(cu(k::gather_rows8(W.head.k8, hseeds_, SR, hsw_, hss_, s), "head screen seed rows"));
     const kern::K8Matrix sm{SR, kDim, W.head.k8.chains, hsw_, hss_};
-    FP4_TRY(cu(kern::prod8_rows(sm, xa_, kDim, hseedz_, SR, n, nullptr, s, true, nullptr), "head screen seeds' values"));
+    // without PDL: the product's weights are the rows just gathered, which a PDL product would start streaming before its
+    // wait (head_screen.h screen_rescore)
+    FP4_TRY(cu(kern::prod8_rows(sm, xa_, kDim, hseedz_, SR, n, nullptr, s, false, nullptr), "head screen seeds' values"));
     FP4_TRY(cu(k::screen_collect(logits_, kVocab, n, W.screen.bound, hxn_, hseedz_, SR, hmargin_, hlist_, hcap_, hcount_, s),
                "head screen survivors"));
     FP4_TRY(cu(k::screen_finish(n, hlist_, hcap_, hcount_, hcnt_, s), "head screen counts"));
@@ -926,34 +1146,9 @@ Result<void> Forward::screen_finish(int n) {
         FP4_TRY(cu(linear(W.head, xa_, kDim, logits_, kVocab, n, s_), "head (screen fallback)"));
         return cu(cudaStreamSynchronize(s_), "head (screen fallback)");
     }
-    k::ScreenSegs g;
-    int fill = 0;
-    auto flush = [&]() -> Result<void> {
-        if (g.n == 0) return {};
-        FP4_TRY(cu(k::screen_gather(W.head.k8, hlist_, hcap_, g, hgw_, hgs_, s_), "head screen rescoring rows"));
-        for (int i = 0; i < g.n; ++i) {
-            const int m16 = (g.cnt[i] + 15) / 16 * 16;
-            const kern::K8Matrix m{m16, kDim, W.head.k8.chains, hgw_ + static_cast<size_t>(g.off[i]) * kDim, hgs_ + g.off[i]};
-            FP4_TRY(cu(kern::prod8(m, kern::XFmt::x16, xa_ + static_cast<size_t>(g.row[i]) * kDim, kDim, hz_ + g.off[i], m16, 1, nullptr, s_),
-                       "head screen rescoring"));
-        }
-        FP4_TRY(cu(k::screen_scatter(hz_, hlist_, hcap_, g, logits_, kVocab, s_), "head screen scatter"));
-        g.n = 0, fill = 0;
-        return {};
-    };
-    for (int r = 0; r < n; ++r) {
-        const int c = hcnt_[r];
-        sstats_.rescored += c;
-        for (int lo = 0; lo < c;) {   // pieces of the row's list that fit the batch (lo stays a multiple of 16)
-            if (g.n == 128 || fill == C) FP4_TRY(flush());
-            const int piece = std::min(c - lo, C - fill);
-            g.row[g.n] = r, g.cnt[g.n] = piece, g.off[g.n] = fill, g.lo[g.n] = lo;
-            ++g.n;
-            fill += (piece + 15) / 16 * 16;
-            lo += piece;
-        }
-    }
-    FP4_TRY(flush());
+    sstats_.rescored += total;
+    FP4_TRY(cu(k::screen_rescore(W.head.k8, hlist_, hcap_, hcnt_, n, C, xa_, kDim, hgw_, hgs_, hz_, logits_, kVocab, s_),
+               "head screen rescoring"));
     return cu(cudaStreamSynchronize(s_), "head screen rescoring");
 }
 
@@ -996,7 +1191,8 @@ void Forward::prof_flush(int n) {
 
 // Rows of this chunk: positions pos_ .. pos_ + n - 1. Logits for its last `logit_rows` rows go to the first rows of
 // logits_ that the chunks of one run() have not filled yet (a run longer than one chunk keeps rows of the last ones).
-Result<void> Forward::chunk(int slot, const int32_t* ids, int n, int logit_rows, const uint16_t* const* media, std::span<const SnapIn> snaps) {
+Result<void> Forward::chunk(int slot, const int32_t* ids, int n, int logit_rows, const uint16_t* const* media, std::span<const SnapIn> snaps,
+                            bool keep_end) {
     // Picture keys (ids >= kVocab) are [IMG] for every reader of ids; their rows replace the embedding (pass()).
     media_chunk_ = false;
     bool keys = false;
@@ -1033,12 +1229,16 @@ Result<void> Forward::chunk(int slot, const int32_t* ids, int n, int logit_rows,
     for (size_t x = 0; x < snaps.size(); ++x)
         if (!snaps[x].dst || snaps[x].rows < 1 || snaps[x].rows >= n || (x > 0 && snaps[x].rows <= snaps[x - 1].rows))
             return fail("a snapshot after {} of the chunk's {} rows", snaps[x].rows, n);
+    // keep_end: the kept rows are overwritten from here on, so they count as none until the chunk succeeded
+    const bool keeping = keep_end && endx_ && logit_rows > 0;
+    if (keeping) end_at_[static_cast<size_t>(slot)] = end_rows_[static_cast<size_t>(slot)] = -1;
     {
         struct SnapScope {
             Forward& f;
-            ~SnapScope() { f.snap_n_ = 0; }
+            ~SnapScope() { f.snap_n_ = 0, f.end_slot_ = -1; }
         } snap_scope{*this};
         for (const SnapIn& q : snaps) snap_in_[static_cast<size_t>(snap_n_++)] = q;
+        end_slot_ = keeping ? slot : -1;
         FP4_TRY(pass(n, logit_rows, false, slot));
     }
     // each snapshot's trunk h: row rows - 1's final read (the h the head's cache entry of that position needs), before
@@ -1052,6 +1252,11 @@ Result<void> Forward::chunk(int slot, const int32_t* ids, int n, int logit_rows,
     pos_[static_cast<size_t>(slot)] += n;
     if (g_prof) g_prof->in_mtp = true;
     if (o_.mtp > 0) FP4_TRY(mtp_chunk(slot, n, ids));
+    if (keeping) {   // after the head's rows: a failed mtp_chunk leaves none kept
+        const int p = pos_[static_cast<size_t>(slot)];
+        end_at_[static_cast<size_t>(slot)] = p;
+        end_rows_[static_cast<size_t>(slot)] = n >= kEndRows ? p - kEndRows : -1;
+    }
     if (g_prof) prof_flush(n);
     return {};
 }
@@ -1100,6 +1305,7 @@ Result<void> Forward::step(std::span<const int> slots, std::span<const int32_t> 
         if (wrow_[si] >= 0) return fail("slot {}: accept() the windowed step first", sl);
         if (pos_[si] + W > o_.max_context)
             return fail("context of {} tokens is more than the {} this Forward holds", pos_[si] + W, o_.max_context);
+        if (pos_[si] + W > kv_room(sl)) return fail("slot {}: rows up to {} without cache memory (it has {})", sl, pos_[si] + W, kv_room(sl));
         // the slot's pending rows (an earlier lazy window's kept rows) are replayed first, lazy or not; a lazy window of
         // 2+ rows stages its rows over them and commits the replayed ones (its own rows may be refused)
         const int P = gsave_ ? gpend_[si] : 0;
@@ -1332,16 +1538,18 @@ Result<void> Forward::gdp_flush(int slot) {
 // (32 rows or fewer: its 1..32-row loop; int32 sums, so every form gives a row the same bits).
 // prompt_t4x2: an NVFP4 matrix's bf16 rows quantized into A4 rows, then kern/prod's kFP4x2 tiles (any row count: one
 // form for every chunk, so a row's bits never depend on where the chunk was cut).
-// qfuse: rows whose producer already wrote their A4 / int8 rows (a4_src_, q8_src_) skip the quantization pass.
+// qfuse: rows whose producer already wrote their A4 / int8 rows (a4_src_, q8_src_) skip the quantization pass (A4 rows
+// of K values: the reads' 3,072, the attention's 4,096).
 cudaError_t Forward::lin(const Linear& m, const uint16_t* x16, int ldx, float* y, int ldy, int n, cudaStream_t s) {
     if (t4_ && m.is4()) {
         const int K = m.bf.K;
         if (K > 4096) return cudaErrorInvalidValue;
-        const bool ready = x16 == a4_src_ && ldx == kDim && K == kDim;
+        const bool ready = x16 == a4_src_ && ldx == K;
         a4_src_ = nullptr;
         if (!ready) {
             const cudaError_t e = kern::prod_a4_quantize(false, x16, ldx, K, a4q_, kA4Ld, a4u_, n, nullptr, s);
-            if (g_prof) prof_mark("(A4 row quantization)");
+            // the profile tells DSA wo's pass (the only 4,096-wide one in a prompt chunk) from GDP wo's
+            if (g_prof) prof_mark(K == kHeads * kHeadDim ? "(A4 row quantization, DSA wo)" : "(A4 row quantization)");
             if (e != cudaSuccess) return e;
         }
         return kern::prod_a4_rows(m.bf, a4q_, kA4Ld, a4u_, y, ldy, n, nullptr, s);
@@ -1407,6 +1615,8 @@ void Forward::probe_moe_input(int kind, int moe, int n, const uint16_t* x, int l
 Result<void> Forward::pass(int n, int logit_rows, bool decode, int slot, int window, int nseq) {
     const Weights& W = *w_;
     const Config& c = W.config;
+    // the decode experts (routed_decode, moe_mk) take no MXFP8 rows: the reference stage reads prompt rows only
+    if (decode && W.ref_mx8()) return fail("ref_mx8 (a reference stage) runs prompt rows only, no decode steps");
     cudaStream_t s = s_;
     // prompt_a8: the block linears of a prompt chunk on int8 rows (lin, act_lin); never a decode step's or the MTP head's
     struct A8Scope {
@@ -1421,8 +1631,11 @@ Result<void> Forward::pass(int n, int logit_rows, bool decode, int slot, int win
     t4_ = !decode && o_.prompt_t4x2 && t4x2;
     a4_src_ = nullptr, q8_src_ = nullptr;
     k::rw_cluster_rows((fuse & 4) ? -1 : 0);   // read by every launch below (a graph keeps what it captured)
-    // probes and prompt kernels: positions p0 .. p0 + n - 1 of `slot` (decode: the first row's, for probes only)
-    const int p0 = decode ? dpos_[0] : pos_[static_cast<size_t>(slot)];
+    // probes and prompt kernels: positions p0 .. p0 + n - 1 of `slot` (decode: the first row's, for probes only; a packed
+    // chunk, lever 78: its rows' own positions are in prow_ and seq_, and run_packed takes no probe)
+    const bool packed = !decode && !pk_.empty();
+    const int p0 = decode ? dpos_[0] : packed ? 0 : pos_[static_cast<size_t>(slot)];
+    const int prompt_end = packed ? pk_end_ : p0 + n;   // the largest position + 1 of a prompt row
     const size_t S = static_cast<size_t>(o_.slots);
     // decode: the shared expert beside the routed branch, the indexer products beside the attention input product, on
     // a second stream (graph branches); not while a probe reads buffers or the profile marks parts in one chain
@@ -1444,7 +1657,7 @@ Result<void> Forward::pass(int n, int logit_rows, bool decode, int slot, int win
     // whose events on s_ would give the branch's kernels the main stream's labels
     const bool pside = !decode && prompt_side && side_ok() && !probed && !g_prof && a8_ && qfuse && o_.prompt_a8 == 2 && o_.prompt_moe4 &&
                        moe4 && o_.moe_sparse && w2a4 && !o_.moe_host;
-    if (!decode)
+    if (!decode && !packed)
         for (int r = 0; r < n; ++r) prow_[r] = dsa::Row{slot * o_.max_context, p0 + r};   // the stream is idle here
     auto probe_streams = [&](int sublayer) -> Result<void> {
         if (!probe.streams) return {};
@@ -1471,10 +1684,10 @@ Result<void> Forward::pass(int n, int logit_rows, bool decode, int slot, int win
     // only for the kept logit rows t0 .. n - 1 (none in a chunk before the prompt's last; the next chunk starts from the
     // embedding). The last block's mixer still runs its state part for every row (the GDP core's state, DSA's caches),
     // then the kept rows move to the front and the rest of the block, the final read and the head run on them alone.
-    // Not with MTP (its head's cache entry of every row reads that row's final h), probes (they look at every row) or
-    // more kept rows than dropped ones (the move would overlap).
+    // Not with MTP (its head's cache entry of every row reads that row's final h), probes (they look at every row),
+    // more kept rows than dropped ones (the move would overlap) or a packed chunk (its kept rows end each piece).
     const int kept = logit_rows, t0 = n - logit_rows;
-    const bool dead = !decode && dead_end && W.has_head() && o_.mtp == 0 && !probed && kept < n && t0 >= kept;
+    const bool dead = !decode && !packed && dead_end && W.has_head() && o_.mtp == 0 && !probed && kept < n && t0 >= kept;
     const size_t RS = static_cast<size_t>(kStreams) * kDim;
     // the kept rows to rows 0 .. kept - 1: the streams, the mixer's output (rows of ld values; null: attend() wrote it
     // there) and an MoE block's shortcut read (its routed branch's input)
@@ -1547,6 +1760,9 @@ Result<void> Forward::pass(int n, int logit_rows, bool decode, int slot, int win
     auto wo_codes = [&](const Linear& wo, int K) {
         return qfuse && qcore8 && a8_ && o_.prompt_a8 == 2 && wo.is8() && wo.k8.K == K;
     };
+    // qcore4 (lever 47): DSA wo NVFP4 under prompt_t4x2, so the attention writes its A4 rows in lin()'s layout (kA4Ld,
+    // a4u_)
+    auto wo_codes4 = [&](const Linear& wo, int K) { return qfuse && qcore4 && t4_ && wo.is4() && wo.bf.K == K; };
     bool opened = false;   // the last write did the opening reads of this block
     for (size_t bi = static_cast<size_t>(W.first_block()); bi < end; ++bi) {
         const Block& b = c.blocks[bi];
@@ -1592,6 +1808,18 @@ Result<void> Forward::pass(int n, int logit_rows, bool decode, int slot, int win
             probe_input(kInGdp, b.mixer, xa_, kDim);
             FP4_TRY(cu(lin(g.in, xa_, kDim, fproj_, kGdpIn, n, s), "GDP input product"));
             if (decode && (ablate & 65536)) FP4_TRY(cu(lin(g.in, xa_, kDim, fproj_, kGdpIn, n, s), "GDP input product"));   // timing only
+            // keep_end: the inputs of the chunk's last 2 rows as the core reads them (bf16; f32 rows are rounded when read),
+            // before the core and anything that takes fproj_'s rows after it (the dead end, lever 57b's experts)
+            if (!decode && end_slot_ >= 0 && n >= kEndRows)
+                FP4_TRY(cu(k::round_bf16(fproj_ + static_cast<size_t>(n - kEndRows) * kGdpIn, static_cast<size_t>(kEndRows) * kGdpIn,
+                                         end_x(end_slot_, b.gdp), s),
+                           "kept end rows"));
+            if (packed)   // each piece's own last 2 rows
+                for (const PackPart& pq : pk_)
+                    if (pq.keep && pq.n >= kEndRows)
+                        FP4_TRY(cu(k::round_bf16(fproj_ + static_cast<size_t>(pq.row0 + pq.n - kEndRows) * kGdpIn,
+                                                 static_cast<size_t>(kEndRows) * kGdpIn, end_x(pq.slot, b.gdp), s),
+                                   "kept end rows"));
             mark("gdp in");
             gdp::Layer L{};
             L.w = {g.q_conv, g.k_conv, g.v_conv, g.a_log, g.dt_bias, g.o_norm};
@@ -1631,6 +1859,21 @@ Result<void> Forward::pass(int n, int logit_rows, bool decode, int slot, int win
                                              gsave_ + static_cast<size_t>(b.gdp) * static_cast<size_t>(drows_) * kGdpIn, s),
                                "GDP inputs kept"));
                 FP4_TRY(cu(gdp::window(L, reinterpret_cast<const gdp::Seq*>(wseq_), nseq, wout_, s), "GDP core"));
+            } else if (packed) {
+                // lever 78: a sequence per piece, side by side in one launch, each on its own state (kern/gdp: several
+                // sequences per launch, each with the bits it has alone); a piece's in-chunk points cut only its own
+                // sequence, launch x running every piece's x-th part (seq_ [x][piece], written by run_packed), and its
+                // state after the part goes to the snapshot as run_snap's pieces do
+                const int P = static_cast<int>(pk_.size());
+                for (int x = 0; x <= pk_cuts_; ++x) {
+                    FP4_TRY(cu(gdp::prompt(L, reinterpret_cast<const gdp::Seq*>(seq_ + 4 * P * x), P, s), core_label));
+                    for (const PackPart& pq : pk_)
+                        if (x < pq.nsnap)
+                            FP4_TRY(cu(cudaMemcpyAsync(pq.snaps[static_cast<size_t>(x)].dst + static_cast<size_t>(b.gdp) * gdp::kStateBytes,
+                                                       L.state_base + static_cast<size_t>(gstate(pq.slot)) * gdp::kStateFloats, gdp::kStateBytes,
+                                                       cudaMemcpyDeviceToDevice, s),
+                                       "snapshot inside the chunk"));
+                }
             } else if (snap_n_ > 0) {
                 // run_snap: the rows in pieces cut at the snapshots' rows, each piece's end state into its snapshot, the
                 // next piece from it (the same values in seq_ for every layer of the chunk: launches still in flight
@@ -1665,21 +1908,25 @@ Result<void> Forward::pass(int n, int logit_rows, bool decode, int slot, int win
             mark("gdp wo");
         } else {
             // the FFN read xf_ is free during the mixer: the indexer's LayerNorm goes there
-            const bool need_q = decode || p0 + n > kTopK;
+            const bool need_q = decode || prompt_end > kTopK;
             probe_input(kInDsa, b.mixer, xa_, kDim);
             const Linear& wo = W.dsa[static_cast<size_t>(b.dsa)].wo;
             const bool wo8 = !decode && wo_codes(wo, kHeads * kHeadDim);
+            const bool wo4 = !decode && wo_codes4(wo, kHeads * kHeadDim);
             const k::Q8To wq{q8_, kHeads * kHeadDim, xs8_, probed};
-            // the dead end: every row's caches, the attention (out at bmid_ row 0 on, its int8 rows too) only for the
-            // kept rows
+            const k::A4To w4{a4q_, kA4Ld, a4u_, probed};
+            bool wrote4 = false;
+            // the dead end: every row's caches, the attention (out at bmid_ row 0 on, its int8 / A4 rows too) only for
+            // the kept rows
             FP4_TRY(attend(W.dsa[static_cast<size_t>(b.dsa)], b.dsa, n, decode, xa_, xf_, decode ? drow_ : prow_, need_q, cut ? t0 : 0,
-                           wo8 ? &wq : nullptr));
+                           wo8 ? &wq : nullptr, wo4 ? &w4 : nullptr, &wrote4));
             FP4_TRY(mixer_done());
             if (cut) {
                 if (kept == 0) break;
                 FP4_TRY(compact(b, 0));
             }
             if (wo8) q8_src_ = bmid_;
+            if (wrote4) a4_src_ = bmid_;
             probe_input(kInDsaWo, b.mixer, bmid_, kHeads * kHeadDim);
             FP4_TRY(cu(lin(W.dsa[static_cast<size_t>(b.dsa)].wo, bmid_, kHeads * kHeadDim, fout_, kDim, n, s), "DSA wo"));
             mark("dsa wo");
@@ -1785,10 +2032,29 @@ Result<void> Forward::pass(int n, int logit_rows, bool decode, int slot, int win
         mark("head (screen)");
         lfill_ += n;
     } else if (logit_rows > 0) {
+        const uint16_t* hx = xa_ + static_cast<size_t>(n - logit_rows) * kDim;
+        if (packed) {   // lever 78: each piece's kept rows, one after the other in xf_ (free now), so the head reads its weights once
+            int g = 0;
+            for (const PackPart& q : pk_) {
+                if (q.lr <= 0) continue;
+                FP4_TRY(cu(cudaMemcpyAsync(xf_ + static_cast<size_t>(g) * kDim, xa_ + static_cast<size_t>(q.row0 + q.n - q.lr) * kDim,
+                                           static_cast<size_t>(q.lr) * kDim * 2, cudaMemcpyDeviceToDevice, s),
+                           "packed head rows"));
+                g += q.lr;
+            }
+            hx = xf_;
+            for (const PackPart& q : pk_)   // keep_end: each piece's last row's head input
+                if (q.keep && q.lr > 0)
+                    FP4_TRY(cu(cudaMemcpyAsync(endh_ + static_cast<size_t>(q.slot) * kDim, xa_ + static_cast<size_t>(q.row0 + q.n - 1) * kDim,
+                                               kDim * 2ull, cudaMemcpyDeviceToDevice, s),
+                               "kept end row"));
+        }
         // logits rows already kept by earlier chunks of this run() stay in front
-        FP4_TRY(cu(linear(W.head, xa_ + static_cast<size_t>(n - logit_rows) * kDim, kDim,
-                                   logits_ + static_cast<size_t>(lfill_) * kVocab, kVocab, logit_rows, s),
-                   "head"));
+        FP4_TRY(cu(linear(W.head, hx, kDim, logits_ + static_cast<size_t>(lfill_) * kVocab, kVocab, logit_rows, s), "head"));
+        if (!decode && end_slot_ >= 0)   // keep_end: the last row's head input (end_head's)
+            FP4_TRY(cu(cudaMemcpyAsync(endh_ + static_cast<size_t>(end_slot_) * kDim, xa_ + static_cast<size_t>(n - 1) * kDim, kDim * 2ull,
+                                       cudaMemcpyDeviceToDevice, s),
+                       "kept end row"));
         mark("head");
         lfill_ += logit_rows;
     }
@@ -1816,7 +2082,7 @@ Result<void> Forward::routed(int moe, const MoeW& m, int n, int p0, const uint16
         probe.router(moe, p0, n, ids.data(), wts.data());
     }
     FP4_TRY(cu(k::moe_group_build(pids_, P, grp_, s), "expert grouping"));
-    const k::ExpertSet set{m.codes, m.scales, m.scale2, m.w1_chains, m.w2_chains, m.s2, m.esc};
+    const k::ExpertSet set{m.codes, m.scales, m.scale2, m.w1_chains, m.w2_chains, m.s2, m.esc, nullptr, m.ctab};
     uint16_t* y16 = reinterpret_cast<uint16_t*>(fy_);   // y as bf16 by pair: the value the combine reads
     // qfuse (lever 29): with prompt_a8 2 the combine also writes latent up's int8 rows (lin() then skips its pass)
     auto combine = [&]() -> Result<void> {
@@ -1874,7 +2140,12 @@ Result<void> Forward::routed(int moe, const MoeW& m, int n, int p0, const uint16
         return {};
     }
     FP4_TRY(cu(k::gather_f16(flat_, kLatent, kLatent, nullptr, n, lat16_, s), "latent rounding"));
-    if (moe_fused) {
+    if (w_->ref_mx8()) {   // the reference stage: x and h as MXFP8 values (the release's W4A8 experts), in place
+        FP4_TRY(cu(mx8_rows(true, lat16_, kLatent, lat16_, kLatent, kLatent, n, s), "latent as MXFP8 (ref_mx8)"));
+        FP4_TRY(cu(k::experts_w1_grouped(set, grp_, lat16_, a16_, s), "experts w1"));
+        FP4_TRY(cu(mx8_rows(true, a16_, kExpertHidden, a16_, kExpertHidden, kExpertHidden, P, s), "expert h as MXFP8 (ref_mx8)"));
+        FP4_TRY(cu(k::experts_w2_grouped(set, grp_, a16_, y16, s), "experts w2"));
+    } else if (moe_fused) {
         FP4_TRY(cu(k::experts_grouped_fused(set, grp_, lat16_, a16_, y16, s), "experts"));
     } else {
         FP4_TRY(cu(k::experts_w1_grouped(set, grp_, lat16_, a16_, s), "experts w1"));
@@ -1905,7 +2176,7 @@ Result<void> Forward::routed_beside(const MoeW& m, int n, const uint16_t* xs, fl
     uint8_t* hq = fb + pside_hq(rows_);
     auto* uq = reinterpret_cast<int8_t*>(fb + pside_uq(rows_));
     auto* uxs = reinterpret_cast<float*>(fb + pside_uxs(rows_));
-    const k::ExpertSet set{m.codes, m.scales, m.scale2, m.w1_chains, m.w2_chains, m.s2, m.esc};
+    const k::ExpertSet set{m.codes, m.scales, m.scale2, m.w1_chains, m.w2_chains, m.s2, m.esc, nullptr, m.ctab};
     const int w1form = w1wide ? (w1defer ? k::kW1Defer : k::kW1Wide) : k::kW1Narrow;
     FP4_TRY(cu(k::experts_w1_grouped_a4q(set, grp_, xq, xu, hq, s, w1form), "experts w1 (A4, A4 h)"));
     const int tiles = std::min(P, kExperts + P / k::kGroupCols);
@@ -2044,7 +2315,8 @@ Result<void> Forward::routed_decode(int moe, const MoeW& m, int n, int p0, const
     }
     if (!rg && !(ablate & 2)) FP4_TRY(cu(k::gather_f16(flat_, kLatent, kLatent, dseq_, n, lat16_, s), "latent rounding"));
     if (!rg && (ablate & 512)) FP4_TRY(cu(k::gather_f16(flat_, kLatent, kLatent, dseq_, n, lat16_, s), "latent rounding"));
-    const k::ExpertSet set{m.codes, m.scales, m.scale2, m.w1_chains, m.w2_chains, m.s2, m.esc};
+    const k::ExpertSet set{m.codes, m.scales, m.scale2, m.w1_chains, m.w2_chains, m.s2, m.esc,
+                           o_.moe_sparse && !(ablate & 1048576) ? m.alive : nullptr, m.ctab};
     if (grouped) {
         if (!rg && !(ablate & 2)) FP4_TRY(cu(k::moe_group_build(drids_, P, grp_, s), "expert grouping"));
         if (!rg && (ablate & 256)) FP4_TRY(cu(k::moe_group_build(drids_, P, grp_, s), "expert grouping"));
@@ -2093,8 +2365,9 @@ Result<void> Forward::routed_decode(int moe, const MoeW& m, int n, int p0, const
 // with its rows' slice of every buffer and of the row table (the pieces run in order: a later piece's rows find the
 // earlier ones' keys in the caches).
 Result<void> Forward::attend(const DsaW& d, int layer, int n, bool decode, const uint16_t* x, uint16_t* xn, const dsa::Row* rows, bool need_q,
-                             int t0, const k::Q8To* q8) {
+                             int t0, const k::Q8To* q8, const k::A4To* a4, bool* a4_done) {
     cudaStream_t s = s_;
+    if (a4_done) *a4_done = false;
     t0 = decode ? 0 : std::clamp(t0, 0, n);
     // fork_: the indexer products (fidx_, xn) on the second stream beside the input product (fproj_, the NVFP4 scratch)
     cudaStream_t si = fork_ ? s2_ : s;
@@ -2144,8 +2417,28 @@ Result<void> Forward::attend(const DsaW& d, int layer, int n, bool decode, const
         const int np = (na + dsa_ppiece_ - 1) / dsa_ppiece_;
         piece = std::min(dsa_ppiece_, ((na + np - 1) / np + 31) / 32 * 32);
     }
-    for (int r0 = t0; r0 < n; r0 += piece) {
-        const int m = std::min(piece, n - r0);
+    // kern/dsa's prompt launches take the rows of one sequence (its pass 1 reads a tile's keys once for 32 rows): a
+    // packed chunk's pieces (lever 78) get launches of their own, each with the bits it has alone (the plan depends
+    // only on the row's list)
+    const auto launch_rows = [&](int r0) {
+        int m = std::min(piece, n - r0);
+        if (!decode)
+            for (int r = r0 + 1; r < r0 + m; ++r)
+                if (rows[r].base != rows[r0].base) {
+                    m = r - r0;
+                    break;
+                }
+        return m;
+    };
+    // a4 (qcore4): only where every launch runs one CTA per row (a split launch, few rows, cannot see its row's other
+    // heads); else none writes them and lin() quantizes the bf16 rows
+    bool a4ok = a4 && !decode && !q8;
+    for (int r0 = t0, m = 0; a4ok && r0 < n; r0 += m) {
+        m = launch_rows(r0);
+        a4ok = !dsa::prompt_split(m, L.sc);
+    }
+    for (int r0 = t0, m = 0; r0 < n; r0 += m) {
+        m = launch_rows(r0);
         const float* q = fproj_ + static_cast<size_t>(r0) * kDsaIn;
         const float* ix = fidx_ + static_cast<size_t>(r0) * kIdxLd;
         L.q = q, L.ld_q = kDsaIn;
@@ -2159,6 +2452,11 @@ Result<void> Forward::attend(const DsaW& d, int layer, int n, bool decode, const
             if (!q8->keep16) L.out16 = nullptr;
             L.q8 = q8->q + static_cast<size_t>(r0 - t0) * static_cast<size_t>(q8->ldq), L.ld_q8 = q8->ldq;
             L.xs8 = q8->s + static_cast<size_t>(r0 - t0) * (kHeads * kHeadDim / 32);
+        }
+        if (a4ok) {   // the same rows
+            if (!a4->keep16) L.out16 = nullptr;
+            L.a4 = a4->q + static_cast<size_t>(r0 - t0) * static_cast<size_t>(a4->ldq), L.ld_a4 = a4->ldq;
+            L.a4u = a4->u + (r0 - t0);
         }
         dsa::Marks dm;
         L.marks = !decode && g_prof ? prof_dsa_marks(dm) : nullptr;
@@ -2178,11 +2476,12 @@ Result<void> Forward::attend(const DsaW& d, int layer, int n, bool decode, const
                 if (hi >= 0) cap = std::min(cap, hi + 1);
             }
             const cudaError_t e = dsa::prompt(L, rows + r0, m, cap, s);
-            if (L.marks) prof_dsa_done(cap > dsa::kTopK, m < 24 && L.sc.part, L.sc.zeroed);
-            FP4_TRY(cu(e, q8 ? "attention (+ int8 rows)" : "attention"));
+            if (L.marks) prof_dsa_done(cap > dsa::kTopK, dsa::prompt_split(m, L.sc), L.sc.zeroed, a4ok);
+            FP4_TRY(cu(e, q8 ? "attention (+ int8 rows)" : a4ok ? "attention (+ A4 rows)" : "attention"));
         }
     }
     mark("dsa attention");
+    if (a4_done) *a4_done = a4ok;
     return {};
 }
 
@@ -2237,7 +2536,7 @@ Result<void> Forward::mtp_pass(int n, bool decode, const uint16_t* c2, bool head
     }
     if (hx16_ && n <= drows_) {   // head_screen: the screen's argmax (a draft only changes the speed; the K8 head is in host memory)
         FP4_TRY(cu(k::screen_prep(mout_, n, hx16_, hxn_, hcount_, s), "MTP head screen rows"));
-        FP4_TRY(cu(kern::prod_rows(W.screen.m, kern::XFmt::x16, hx16_, kDim, logits_, kVocab, n, nullptr, s), "MTP head screen"));
+        FP4_TRY(cu(k::screen_product(W.screen, hx16_, n, logits_, kVocab, s), "MTP head screen"));
     } else {
         FP4_TRY(cu(linear(W.head, mout_, kDim, logits_, kVocab, n, s), "MTP head"));
     }
@@ -2293,6 +2592,46 @@ Result<void> Forward::mtp_chunk(int slot, int n, const int32_t* ids) {
     mpos_[si] += total;
     pend_[si] = 0;
     return mtp_pend(slot, n - 1, 1, ids + (n - 1));
+}
+
+// mtp_chunk of every piece of a packed chunk (lever 78), their rows side by side in passes of up to rows_ rows: a head
+// row's cache entry comes from its own token and h alone (the products row by row, kern/dsa's appends per row, its
+// prompt launches per piece in attend()), so the grouping of the rows changes no bits.
+Result<void> Forward::mtp_packed() {
+    int m = 0, end = 0;
+    auto flush = [&]() -> Result<void> {
+        if (m == 0) return {};
+        FP4_TRY(mtp_pass(m, false, xa_, false, end > kTopK));
+        FP4_TRY(cu(cudaStreamSynchronize(s_), "MTP chunk (packed)"));   // the tables are rewritten for the next pass
+        m = 0, end = 0;
+        return {};
+    };
+    for (const PackPart& q : pk_) {
+        const size_t si = static_cast<size_t>(q.slot), base = si * static_cast<size_t>(wmax_);
+        const int p = pend_[si], total = p + q.n - 1;
+        const int32_t* ids = pk_ids_.data() + q.row0;
+        for (int k = 0; k < total; ++k) {
+            if (m == rows_) FP4_TRY(flush());
+            if (k < p) {
+                mhsrc_[m] = static_cast<int32_t>(base) + k;
+                mids_[m] = k + 1 < p ? ptok_[base + static_cast<size_t>(k)] : ids[0];
+            } else {
+                mhsrc_[m] = -1 - (q.row0 + k - p);
+                mids_[m] = ids[k - p + 1];
+            }
+            mrow(m, q.slot, mpos_[si] + k);
+            end = std::max(end, mpos_[si] + k + 1);
+            ++m;
+        }
+    }
+    FP4_TRY(flush());
+    for (const PackPart& q : pk_) {
+        const size_t si = static_cast<size_t>(q.slot);
+        mpos_[si] += pend_[si] + q.n - 1;
+        pend_[si] = 0;
+        FP4_TRY(mtp_pend(q.slot, q.row0 + q.n - 1, 1, pk_ids_.data() + q.row0 + q.n - 1));
+    }
+    return {};
 }
 
 // ------------------------------------------------------------------------------------------------ hot id ring
@@ -2474,6 +2813,7 @@ Result<void> Forward::draft(std::span<const int> slots, std::span<const int32_t>
         if (wrow_[si] >= 0) return fail("slot {}: accept() the windowed step first", sl);
         if (p < 1 || mpos_[si] + p != pos_[si]) return fail("slot {}: {} MTP rows pending at {} for position {}", sl, p, mpos_[si], pos_[si]);
         if (pos_[si] + depth - 1 > o_.max_context) return fail("slot {}: drafts past the context", sl);
+        if (pos_[si] + depth - 1 > kv_room(sl)) return fail("slot {}: drafts past its cache memory ({} rows)", sl, kv_room(sl));
         for (int j = 0; j < p; ++j, ++n) {
             mids_[n] = j + 1 < p ? ptok_[base + static_cast<size_t>(j)] : next[static_cast<size_t>(i)];
             mhsrc_[n] = static_cast<int32_t>(base) + j;

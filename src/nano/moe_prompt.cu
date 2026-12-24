@@ -160,14 +160,16 @@ struct Base {
     uint16_t* h;         // w1 output, w2 input: f16 [slots][4096]
     uint16_t* y;         // w2 output: bf16 [pairs][768] (the combine reads bf16(y): moe_combine16)
     bool s2;             // expert_s2 (lever 61): w1's scales in the 2-bit form (the kernel's Cfg has S2); no w2 tiles
+    const uint8_t* const* ctab;   // ExpertSet::ctab (experts_host)
 
     __device__ TileRef w1_tile(int e, int m16) const {
-        if (s2) return tile_nvfp4s2(codes + static_cast<size_t>(e) * kExpertCodes, scales + static_cast<size_t>(e) * kExpertS2, kLatent, m16);
-        return tile_nvfp4(codes + static_cast<size_t>(e) * kExpertCodes, scales + static_cast<size_t>(e) * kExpertScales, kLatent, m16);
+        const uint8_t* c = expert_codes(codes, ctab, e);
+        if (s2) return tile_nvfp4s2(c, scales + static_cast<size_t>(e) * kExpertS2, kLatent, m16);
+        return tile_nvfp4(c, scales + static_cast<size_t>(e) * kExpertScales, kLatent, m16);
     }
     __device__ TileRef w2_tile(int e, int m16) const {
-        return tile_nvfp4(codes + static_cast<size_t>(e) * kExpertCodes + kExpertMatCodes,
-                          scales + static_cast<size_t>(e) * kExpertScales + kExpertMatScales, kExpertHidden, m16);
+        return tile_nvfp4(expert_codes(codes, ctab, e) + kExpertMatCodes, scales + static_cast<size_t>(e) * kExpertScales + kExpertMatScales,
+                          kExpertHidden, m16);
     }
     __device__ const uint16_t* w1_row(const ExpertTile& t, int c) const {
         return c < t.nend ? x + static_cast<size_t>(spair[t.base + c] / kExpertsPerToken) * kLatent : nullptr;
@@ -616,7 +618,7 @@ cudaError_t per_sm(int& per) {
 }
 
 Base base(const ExpertSet& e, const MoeGroup& g, const uint16_t* x, uint16_t* a16, uint16_t* y) {
-    return Base{g.qt, g.nq, g.spair, e.codes, e.scales, e.scale2, x, a16, y, e.s2};
+    return Base{g.qt, g.nq, g.spair, e.codes, e.scales, e.scale2, x, a16, y, e.s2, e.ctab};
 }
 
 // Policy P on Cfg G: as many CTAs as fit (at most G::kMinB per SM).

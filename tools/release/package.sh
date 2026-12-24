@@ -8,7 +8,7 @@
 # text file holds a private string. It builds nothing. The Linux twin of package.ps1.
 #   tools/release/package.sh                     the build relbuild (tools/release/build-release.sh), into
 #                                                <build root>/release
-#   tools/release/package.sh --build relmistral --version 0.4.13 --out ~/release
+#   tools/release/package.sh --build relmistral --version 0.4.14 --out ~/release
 #   --no-smoke: no --help check;  --no-tar: stage only
 #   --allow-private-exe        package a development build anyway (only for tests: it names this machine's folders)
 set -euo pipefail

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # spark-check.py - the first-run check for a DGX Spark (docs/linux-spark-tests.md): asks a running Nibbler for text, a
-# picture, a long read and four answers at once, and prints a report to paste back. Python's standard library only.
+# picture, a long read and four answers at once, notes a kernel setting of this machine, and prints a report to paste
+# back. Python's standard library only.
 #   python3 -I spark-check.py [--port 8085] [--api-key KEY] [--out report.json] [--quick]
 import argparse, base64, json, random, struct, sys, threading, time, urllib.error, urllib.request, zlib
 
@@ -32,6 +33,11 @@ def check(name, ok, detail):
     failed += 0 if ok else 1
     report["checks"].append({"check": name, "ok": ok, "detail": detail})
     print("%-6s %-22s %s" % ("ok" if ok else "FAIL", name, detail), flush=True)
+
+
+def note(name, detail):
+    # a fact about this machine for the report; it neither passes nor fails
+    print("%-6s %-22s %s" % ("note", name, detail), flush=True)
 
 
 def chat(content, max_tokens, think=False):
@@ -119,6 +125,24 @@ check("props", status == 200 and bool(props.get("modalities", {}).get("vision"))
       "build %s, modalities %s, %s slots, context %s" % (props.get("build_info"), props.get("modalities"),
                                                        report["total_slots"], report["n_ctx"]))
 
+# ---- This machine ---------------------------------------------------------------------------------------------------
+# The kernel's proactive compaction (Linux 5.9 and later, 20 by default) moves pages in the background to keep large
+# blocks free. On DGX Sparks serving with vLLM it was seen to stall the server for 4-5 s about every 37 s; 0 turns it
+# off. Only reported: the setting is the machine owner's to change.
+try:
+    with open("/proc/sys/vm/compaction_proactiveness") as f:
+        proactive = int(f.read().strip())
+except (OSError, ValueError):
+    proactive = None
+report["compaction_proactiveness"] = proactive
+if proactive is None:
+    note("compaction", "vm.compaction_proactiveness cannot be read on this machine")
+elif proactive == 0:
+    note("compaction", "vm.compaction_proactiveness = 0 (off)")
+else:
+    note("compaction", "vm.compaction_proactiveness = %d; 0 may avoid stalls of seconds: "
+         "sudo sysctl -w vm.compaction_proactiveness=0 (until the next boot)" % proactive)
+
 # ---- Writing: the README's first speed test, C++ new code -----------------------------------------------------------
 t, u, text = chat("Write a header-only C++20 class template: a thread-safe LRU cache whose entries also expire after "
                   "a TTL. Include brief comments, then a short example of its use.", 1024)
@@ -149,7 +173,8 @@ check("picture", named, "%s prompt tokens in %.0f ms: %s" % (u.get("prompt_token
 for k in ([4] if args.quick else [4, 32]):
     t, u, text = chat(code_text(k * 1024) + "\n\nSay OK.", 4)
     report["read_%dk" % k] = {"prompt_tokens": u.get("prompt_tokens"), "tok_s": t.get("prompt_per_second")}
-    check("read %dK" % k, (u.get("prompt_tokens") or 0) > k * 900, "%s tokens, %.0f tok/s" % (
+    # more than 800 tokens per K: Mistral's tokenizer makes about 855 of this text (3,441 for 4K, 27,332 for 32K)
+    check("read %dK" % k, (u.get("prompt_tokens") or 0) > k * 800, "%s tokens, %.0f tok/s" % (
         u.get("prompt_tokens"), t.get("prompt_per_second") or 0))
 
 # ---- Four at once ---------------------------------------------------------------------------------------------------

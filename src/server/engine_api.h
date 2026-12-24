@@ -8,10 +8,12 @@
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "src/chat/chat.h"
 #include "src/gpu/result.h"
@@ -91,6 +93,13 @@ struct MediaRows {
     std::shared_ptr<const void> owner;            // keeps `rows` alive: the engine holds it until the request is done
 };
 
+// Lever 70: whether a call is text, as src/chat's Parser decides with the request's tools and rules (Parser::reset's
+// `unknown`): asked with the ids written between the call's [TOOL_CALLS] and its [ARGS] when that [ARGS] arrives. True:
+// the parser writes the call out as text and the reply stands again where it stood before that [TOOL_CALLS] (the
+// answer or the thinking), so neither one_call's stop nor ThinkControl may go on reading it as a call. The engine calls
+// it on its own thread and keeps a copy for as long as it holds the request.
+using TextCall = std::function<bool(std::span<const int32_t> name)>;
+
 // What the server hands the engine. The spans need to live only during submit(): the engine copies what it keeps.
 struct RequestSpec {
     std::span<const int32_t> ids;                 // the whole prompt (fp4_chat), forced call opening included
@@ -123,13 +132,18 @@ struct RequestSpec {
     // anyway; this keeps the engine from writing past it until the cancel arrives, and keeps the overrun out of the
     // conversation cache, so the client's next turn, which goes on after that call, continues the cached conversation
     // instead of reading its end again. The server decides what that [TOOL_CALLS] is (generate.cpp): never shown
-    // after a call it counted, the start of the next pass after calls that went out as text. Engines may ignore it.
+    // after a call it counted; after calls that went out as text it is none (text_call below, lever 70). Engines may
+    // ignore it.
     // The stop needs the [ARGS]: a call written name{...} without it (the parser's fallback) is cut by the server only.
     bool one_call = false;
     // Whether a [TOOL_CALLS] inside the thinking opens a call (src/chat Parser::reset's think_calls). False when the
     // request forces its call after the thinking (tool_choice required or named) or offers no tools: such a
     // [TOOL_CALLS] is thinking text and the thinking goes on. ThinkControl and one_call (CallPlace) read it alike.
     bool think_calls = true;
+    // Lever 70 (TextCall above): which calls the parser writes out as text. Empty: every call is a call. ThinkControl
+    // and one_call (CallTrack) follow it; an engine that honours one_call must, since the server takes the engine's
+    // stop for the end of the first call the client gets (no pass goes on after it).
+    TextCall text_call;
 };
 
 // Where a reply stands, as src/chat's Parser reads the markers: [THINK] outside a call opens the thinking, [/THINK]
@@ -137,7 +151,7 @@ struct RequestSpec {
 // where calls may start there (RequestSpec::think_calls); the [ARGS] after it opens the arguments; every other marker
 // is text where it stands. RequestSpec::one_call stops at a [TOOL_CALLS] in the arguments. One reading for the engines
 // and for the server, which follows it to know where the engine stops. A call that the parser turns into text (a name
-// no client offered) is still a call here: the server knows it is none (generate.cpp).
+// no client offered) is still a call here; CallTrack below follows the parser's verdict on it (lever 70).
 enum class CallPlace : uint8_t { outside, thinking, name, args };
 
 inline CallPlace call_place(CallPlace at, int32_t id, bool think_calls) {
@@ -151,9 +165,9 @@ inline CallPlace call_place(CallPlace at, int32_t id, bool think_calls) {
 }
 
 // Where a request starts: its prompt's last id says it. A forced call's opening ([TOOL_CALLS]name[ARGS]) leaves it in
-// the arguments, the server's own [TOOL_CALLS] (tool_choice required, or the pass after calls that went out as text)
-// in a name; any other prompt outside a call and outside the thinking (no prompt ends inside it: the model opens it,
-// and the server's passes start after a [/THINK] or a [TOOL_CALLS] it wrote).
+// the arguments, the server's own [TOOL_CALLS] (tool_choice required) in a name; any other prompt outside a call and
+// outside the thinking (no prompt ends inside it: the model opens it, and the server's passes start after a [/THINK]
+// or a [TOOL_CALLS] it wrote).
 inline CallPlace call_place_start(std::span<const int32_t> prompt) {
     if (prompt.empty()) return CallPlace::outside;
     return prompt.back() == text::tekken::kArgs        ? CallPlace::args
@@ -163,6 +177,39 @@ inline CallPlace call_place_start(std::span<const int32_t> prompt) {
 
 // RequestSpec::one_call's stop: token `id` written where the reply stands at `at`.
 inline bool second_call(CallPlace at, int32_t id) { return at == CallPlace::args && id == text::tekken::kToolCalls; }
+
+// Lever 70: CallPlace with the parser's verdict on a call (RequestSpec::text_call). A call to a name no client offered
+// went out as text while CallPlace stood on in its arguments: one_call's stop then took the next [TOOL_CALLS], which
+// opens the first call the client gets or is thinking text, for a second call (a pass of the server's each, and under
+// tool_choice required the call never came), and ThinkControl had left a thinking the parser was still in (its budget
+// and loop limit off). So the ids of a call's name are kept until its [ARGS] decides; a text call puts the reply back
+// where it stood before the call's [TOOL_CALLS], as the parser does. The engines and the server step it alike.
+struct CallTrack {
+    CallPlace at = CallPlace::outside;
+    CallPlace before = CallPlace::outside;   // where the reply stood before the call being named
+    std::vector<int32_t> name;               // the ids of that call's name so far (markers there are text)
+};
+
+inline CallTrack call_track_start(std::span<const int32_t> prompt) { return CallTrack{call_place_start(prompt)}; }
+
+inline void call_step(CallTrack& t, int32_t id, bool think_calls, const TextCall& text_call) {
+    const CallPlace next = call_place(t.at, id, think_calls);
+    if (t.at == CallPlace::name) {
+        if (next != CallPlace::args) {   // every other id is part of the name ([TOOL_CALLS] and [THINK] included)
+            t.name.push_back(id);
+            return;
+        }
+        const bool text = text_call && text_call(t.name);
+        t.name.clear();
+        t.at = text ? t.before : CallPlace::args;
+        return;
+    }
+    if (next == CallPlace::name) {   // a call opens: from the answer, the thinking or another call's arguments
+        t.before = t.at == CallPlace::thinking ? CallPlace::thinking : CallPlace::outside;
+        t.name.clear();
+    }
+    t.at = next;
+}
 
 enum class FinishReason : uint8_t {
     stop,       // an end token or a stop id: it was delivered as the last id
@@ -314,6 +361,12 @@ struct CacheStatus {
     // that cost (CacheDivergence::lost, summed), and the newest one's positions (-1: none yet)
     int64_t divergences = 0, divergence_tokens_lost = 0;
     int32_t divergence_last_at = -1, divergence_last_ideal = -1;
+    // lever 54 (src/engine README "Read ahead"): replies read again while the engine idled, in the form a client that
+    // drops the thinking sends them back, and the tokens read; requests that resumed from one and the tokens it spared
+    // them; reads a request stopped; ones dropped unused; the time the kept ones took, and the longest chunk part one
+    // ran (the longest a request that came during a read ahead waited for it)
+    int64_t ahead_reads = 0, ahead_tokens = 0, ahead_hits = 0, ahead_used = 0, ahead_cancelled = 0, ahead_dropped = 0;
+    double ahead_ms = 0, ahead_part_max_ms = 0;
 };
 
 // A copy, cheap enough to take for every status request (about 5 KB, no allocation).

@@ -53,13 +53,15 @@ struct Job {
     std::vector<int32_t> prediction;   // RequestSpec::prediction: its "kept drafts" are the reply's prefix it matches
     // RequestSpec::one_call as the real engine honours it: a [TOOL_CALLS] in a call's arguments ends the request as a
     // stop id, and is not kept in the cached conversation (never fed); RequestSpec::think_calls for CallPlace and the
-    // thinking's end
+    // thinking's end; RequestSpec::text_call for the calls that go out as text (lever 70)
     bool one_call = false, stopped_at_call = false, think_calls = true;
-    CallPlace place = CallPlace::outside;
+    CallTrack place;
+    TextCall text_call;
 
     // RequestSpec::think, copied when the engine honours it.
     bool watch = false;      // ThinkControl::thinking: the thinking is watched from the model's [THINK] on
-    bool in_think = false;   // between a [THINK] and its [/THINK]
+    CallTrack think;         // where the planned reply stands: thinking between a [THINK] and its [/THINK] (lever 70:
+                             // back there after a call in it that went out as text)
     bool spent = false;      // the budget's wrap-up was written
     int32_t budget = 0, loop_tokens = 0;
     std::vector<int32_t> wrap, close;
@@ -378,8 +380,7 @@ struct FakeEngine::Impl {
             }
             return;
         }
-        // "[TOOL_CALLS]" alone: the next call of the plan (a pass before may have written the first ones: the server's
-        // pass after calls that went out as text goes on from the [TOOL_CALLS] the engine stopped at)
+        // "[TOOL_CALLS]" alone: the next call of the plan (a pass before may have written the first ones)
         if (!tail.empty() && tail.back() == kToolCalls) {
             const int64_t k = calls_so_far() - 1;
             std::string name, args;
@@ -546,22 +547,21 @@ struct FakeEngine::Impl {
     }
 
     // ThinkControl for a planned id (engine_api.h): inside the thinking from the model's [THINK] to its [/THINK] or a
-    // [TOOL_CALLS] that may start a call there (RequestSpec::think_calls). True: the id is not written (an end token).
+    // [TOOL_CALLS] that may start a call there (RequestSpec::think_calls), and back in it after such a call that went
+    // out as text (RequestSpec::text_call, lever 70). True: the id is not written (an end token).
     bool think_step(Job& j, int32_t id) {
         auto put = [&](const std::vector<int32_t>& a) {
             j.inject.insert(j.inject.end(), a.begin(), a.end());
-            j.in_think = false;
+            j.think = CallTrack{};   // the engine's own ids end the thinking
         };
-        if (!j.in_think) {
-            if (id == kThink) {
-                j.in_think = true;
-                if (j.spent) {   // opened again after the wrap-up: closed at once, behind the [THINK]
-                    put(j.close);
-                    skip_thinking(j, j.pos + 1);
-                    j.inject.push_front(kThink);
-                    ++j.pos;
-                    return true;
-                }
+        if (j.think.at != CallPlace::thinking) {
+            call_step(j.think, id, j.think_calls, j.text_call);
+            if (id == kThink && j.think.at == CallPlace::thinking && j.spent) {   // opened again after the wrap-up:
+                put(j.close);                                                      // closed at once, behind the [THINK]
+                skip_thinking(j, j.pos + 1);
+                j.inject.push_front(kThink);
+                ++j.pos;
+                return true;
             }
             return false;
         }
@@ -571,10 +571,8 @@ struct FakeEngine::Impl {
             ++j.pos;
             return true;
         }
-        if (id == kThinkEnd || (id == kToolCalls && j.think_calls)) {
-            j.in_think = false;
-            return false;
-        }
+        call_step(j.think, id, j.think_calls, j.text_call);
+        if (j.think.at != CallPlace::thinking) return false;   // its [/THINK], or a [TOOL_CALLS] that opens a call
         ++j.thought;
         j.run_n = id == j.run_id ? j.run_n + 1 : 1;
         j.run_id = id;
@@ -591,11 +589,11 @@ struct FakeEngine::Impl {
 
     // RequestSpec::one_call after id was written: true when it starts a second call (the request ends with it)
     static bool ends_call(Job& j, int32_t id) {
-        if (j.one_call && second_call(j.place, id)) {
+        if (j.one_call && second_call(j.place.at, id)) {
             j.stopped_at_call = true;
             return true;
         }
-        j.place = call_place(j.place, id, j.think_calls);
+        call_step(j.place, id, j.think_calls, j.text_call);
         return false;
     }
 
@@ -906,7 +904,8 @@ Result<SlotId> FakeEngine::submit(const RequestSpec& spec, Sink* sink) {
     seen.think_calls = spec.think_calls;
     j->one_call = spec.one_call && !impl_->opt.ignore_one_call;
     j->think_calls = spec.think_calls;
-    j->place = call_place_start(spec.ids);
+    j->place = call_track_start(spec.ids);
+    j->text_call = spec.text_call;
     if (impl_->opt.think_control) {   // ThinkControl::after is left out: a planned call follows its [/THINK] anyway
         const ThinkControl& t = spec.think;
         j->watch = t.thinking;

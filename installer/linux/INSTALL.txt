@@ -52,7 +52,8 @@ Use
                         ~/.local/share/nibbler/stop-nibbler.sh
   The server listens on http://127.0.0.1:8085 with an OpenAI-style API (/v1/chat/completions, /v1/completions,
   /v1/responses), an Anthropic-style API (/v1/messages), and a dashboard at http://127.0.0.1:8085/.
-  The model id is qwen4-35b-a3b-nibbler. Stopping it gives the memory back.
+  The model id is qwen4-35b-a3b-nibbler. Stopping it gives the memory back: stop-nibbler.sh waits until it is free
+  again (a minute at most; --mem-wait 0: not at all), so that a start right after it gets all of it.
   --service runs it as a systemd service of your user (nibbler.service); its output is in the journal:
   journalctl --user -u nibbler.service -f. With --autostart the service starts when you log in.
   A user's services stop when the user's last session ends, an SSH session too. On a machine nobody logs in to,
@@ -64,6 +65,10 @@ First run on a DGX Spark
   Nibbler's Linux version has not yet been run on a real DGX Spark. With the server running, spark-check.py (in
   this folder) checks it and prints a report:  python3 -I spark-check.py
   What to look at and what to send back: docs/linux-spark-tests.md on the GitHub page above.
+  spark-check.py also prints the kernel setting vm.compaction_proactiveness. On DGX Sparks serving with vLLM, the
+  kernel's background compaction stalled the server for 4-5 s about every 37 s; whether it does so to Nibbler is not
+  known yet. 0 turns it off until the next boot:  sudo sysctl -w vm.compaction_proactiveness=0
+  (a file in /etc/sysctl.d/ keeps it). The installer leaves that setting to you.
 
 Settings
   settings.json in the install folder, the same keys as on Windows: port, ctx (context length in tokens), slots

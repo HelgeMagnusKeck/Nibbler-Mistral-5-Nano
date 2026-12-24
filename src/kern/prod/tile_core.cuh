@@ -23,6 +23,8 @@ using prodcore::kI8A8;
 using prodcore::kI8G;
 using prodcore::kInt8;
 using prodcore::kNVFP4;
+using prodcore::kInt4;
+using prodcore::f16w;
 using prodcore::sfor;
 using prodcore::TileRef;
 
@@ -105,9 +107,9 @@ struct Cfg {
     static constexpr int kFmt = FMT, kC = C, kC2 = C2, kWM = WM, kWN = WN, kMI = MI, kNI = NI, kST = ST, kMinB = MINB;
     static constexpr int kU = U;
     static_assert((U == 1 || U == 2) && ST > U);
-    static constexpr bool kFP4W = FMT == kNVFP4 || FMT == kFP4x2;   // NVFP4 weight tiles (codes, scale ring)
+    static constexpr bool kFP4W = f16w(FMT) || FMT == kFP4x2;   // NVFP4's weight tiles (codes, scale ring; kInt4 too)
     static constexpr bool kS2 = S2;
-    static_assert(!S2 || kFP4W, "S2: NVFP4 weight tiles only");
+    static_assert(!S2 || (kFP4W && FMT != kInt4), "S2: NVFP4 weight tiles only");
     static constexpr int SCH = S2 ? 3 : 16;   // 16-byte scale chunks per tile and group of 4 steps
     static_assert(!kFP4W || ST <= 5, "the scale ring holds 2 groups of 4 steps: loads at most 4 steps ahead");
     static constexpr int BM = WM * MI * 16, BN = WN * NI * 8, NT = 32 * WM * WN;
@@ -130,7 +132,7 @@ struct Cfg {
     // 16-byte chunk c of row r is stored at chunk c ^ swz(r): the fragment loads of 8 lanes (2 rows x 4 quads)
     // then hit 8 different bank groups. BF16 (and int8: bf16 rows) lanes read chunks 2t, 2t+1; NVFP4 activation
     // lanes read t, 4 + t.
-    static constexpr int BSWZ = FMT == kNVFP4 ? 4 : FMT == kFP4x2 ? 0 : 1;
+    static constexpr int BSWZ = f16w(FMT) ? 4 : FMT == kFP4x2 ? 0 : 1;
     static_assert(C == 1 || C == 2 || C == 4 || C == 8);
     static_assert(C2 == 1 || C2 == 2 || C2 == 4 || C2 == 8);
     static_assert(NT % 32 == 0);
@@ -678,7 +680,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
         } else {
             uint32_t sc[MI][4];   // NVFP4: the f16x2 block scales of each tile (rows g, g + 8; words 0-1 and 2-3)
             uint4 wv[MI];         // NVFP4: the step's code words of each tile
-            if constexpr (FMT == kNVFP4) {
+            if constexpr (f16w(FMT)) {
 #pragma unroll
                 for (int mi = 0; mi < MI; ++mi) {
                     const int tl = wm * MI + mi;
@@ -705,22 +707,27 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
 #pragma unroll
                 for (int ni = 0; ni < NI; ++ni) {
                     const int col = wn * NI * 8 + ni * 8 + g;
-                    const int c = FMT == kNVFP4 ? 4 * h + t : 2 * t + h;
+                    const int c = f16w(FMT) ? 4 * h + t : 2 * t + h;
                     const uint4 v = *reinterpret_cast<const uint4*>(Bs + col * 128 + ((c ^ ((col & 1) * BSWZ)) * 16));
                     xb[ni][0] = v.x, xb[ni][1] = v.y, xb[ni][2] = v.z, xb[ni][3] = v.w;
                 }
                 uint32_t af[MI][2][4];   // A fragment of m16 tile mi for k16 step 2h + i
 #pragma unroll
                 for (int mi = 0; mi < MI; ++mi) {
-                    if constexpr (FMT == kNVFP4) {
+                    if constexpr (f16w(FMT)) {
                         const uint32_t w[4] = {wv[mi].x, wv[mi].y, wv[mi].z, wv[mi].w};
                         uint32_t hv[2][4];   // code words 2h, 2h + 1 (rows g, g + 8), times the scale
 #pragma unroll
                         for (int r = 0; r < 2; ++r) {
-                            uint32_t d[4];
-                            e2m1x8_to_f16x2(w[2 * h + r], d);
+                            if constexpr (FMT == kInt4) {
+                                const uint32_t s = sc[mi][2 * h + r];
+                                prodcore::int4x8_to_f16x2(w[2 * h + r], s, prodcore::int4_c(s), hv[r]);
+                            } else {
+                                uint32_t d[4];
+                                e2m1x8_to_f16x2(w[2 * h + r], d);
 #pragma unroll
-                            for (int p = 0; p < 4; ++p) hv[r][p] = ptx::hmul2(d[p], sc[mi][2 * h + r]);
+                                for (int p = 0; p < 4; ++p) hv[r][p] = ptx::hmul2(d[p], sc[mi][2 * h + r]);
+                            }
                         }
 #pragma unroll
                         for (int i = 0; i < 2; ++i) {
@@ -755,7 +762,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
 #pragma unroll
                             for (int ni = 0; ni < NN; ++ni) {
                                 const uint32_t B[2] = {xb[ni][2 * i], xb[ni][2 * i + 1]};
-                                if constexpr (FMT == kNVFP4) mma_f16(cur[mi][ni], af[mi][i], B);
+                                if constexpr (f16w(FMT)) mma_f16(cur[mi][ni], af[mi][i], B);
                                 else mma_bf16(cur[mi][ni], af[mi][i], B);
                             }
                 };
@@ -766,7 +773,7 @@ __device__ __forceinline__ void gemm(P& pol, const int K, uint8_t* smem) {
                         if (na == decltype(k)::value) mmas(k);
                 });
             });
-            if (FMT == kNVFP4 && (st & 3) == 3) ++cgrp;
+            if (f16w(FMT) && (st & 3) == 3) ++cgrp;
         }
     };
 

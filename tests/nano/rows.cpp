@@ -9,7 +9,7 @@
 //      [--trunk4 gdp,dsa,dense,shared,mtp] [--mtp-hot 32768] [--bytes 0] [--rounds 0] [--prompts file] [--mk-ab 0]
 //      [--place-ab P,S[,R[,F]][/P,S[,R[,F]]..]] [--fuse-ab A,B[/A,B..]] [--side-ab 0] [--ablate-ab N] [--lazy-ab 0 [--lazy-keep 0,1]] [--dump-w2 <prefix>] [--ctalog <prefix>] [--l2probe 0]
 //      [--mtp 1] [--mtp-prob 0] [--prompts-esc 0] [--record file] [--rec-tokens 512] [--temp 0] [--seed 1000] [--costs 0]
-//      [--cost-slots 1] [--hot-extra 1024] [--hot-fresh 0]
+//      [--cost-slots 1] [--hot-extra 1024] [--hot-fresh 0] [--top2 0]
 //      [--expert-s2 1 (with --moe-sparse 1: the experts' 2-bit scales, lever 61)]
 //      (--shapes none: no step shapes)
 // --fuse-ab: steps alternating between Forward::fuse = A and B (the fused small kernels, forward.h), timed on the GPU
@@ -41,12 +41,15 @@
 // top-k, seed --seed + prompt index, position-keyed as the engine draws), and at every position records the head's
 // chain of --mtp drafts with their probabilities before one plain step feeds the token. Every draft depth policy can
 // then be replayed exactly: a round that starts at a position keeps 1 + the leading drafts that equal the tokens.
+// --top2 1 (with --record and --mtp 2 or 3; lever 16, a second draft beside draft 1): each line also gets the head's
+// second choice for draft 1 and its probability (softmax over the hot ids; -1 0 where the row read was not draft 1's).
 // --costs R: what the parts of a round cost (lever 56's replay): for --cost-slots S slots (default 1), every draft depth
 // d 0 .. --mtp and every keep 1 .. d + 1, R rounds of draft (pending rows = the keep before), verify window of d + 1
 // rows + argmax, accept; medians in ms, a line each ("cost ...").
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -172,6 +175,7 @@ int run(int argc, char** argv) {
     int mtp = 1, costs = 0, cost_slots = 1, rec_tokens = 512;
     int hot_extra = nano::ForwardOptions{}.mtp_hot_extra;
     bool mtp_prob = false, prompts_esc = false, hot_fresh = false;
+    bool top2 = false;   // --top2 1 (with --record; lever 16): the head's second choice for draft 1 and its probability
     std::string record;
     double temp = 0;
     unsigned long long seed = 1000;
@@ -221,6 +225,7 @@ int run(int argc, char** argv) {
         else if (a == "--cost-slots") cost_slots = std::atoi(v.c_str());
         else if (a == "--hot-extra") hot_extra = std::atoi(v.c_str());
         else if (a == "--hot-fresh") hot_fresh = std::atoi(v.c_str()) != 0;
+        else if (a == "--top2") top2 = std::atoi(v.c_str()) != 0;
         else if (a == "--side-ab") sideab = std::atoi(v.c_str()) != 0;
         else if (a == "--ablate-ab") ablateab = std::atoi(v.c_str());
         else if (a == "--lazy-ab") lazyab = std::atoi(v.c_str()) != 0;
@@ -259,6 +264,8 @@ int run(int argc, char** argv) {
     if (S > 8 || W > 128 || S * W > 8 * 33 || reps < 1) return std::printf("FAIL slots 1..8, windows 1..128, slots x window <= 264\n"), 1;
     if (mtp < 1 || mtp > 3 || cost_slots < 1 || cost_slots > 8 || rec_tokens < 1) return std::printf("FAIL --mtp 1..3, --cost-slots 1..8\n"), 1;
     if (!record.empty()) mtp_prob = true;
+    // draft()'s callback after the first pass runs only when a deeper pass may follow
+    if (top2 && (record.empty() || mtp < 2)) return std::printf("FAIL --top2 needs --record and --mtp 2 or 3\n"), 1;
 
     text::Tokenizer tok;
     std::string terr;
@@ -841,6 +848,8 @@ int run(int argc, char** argv) {
         nano::SampleParams sp;
         sp.temperature = static_cast<float>(temp), sp.top_p = 1.0f, sp.min_p = 0.005f, sp.top_k = 0;
         std::vector<float> lrow(static_cast<size_t>(nano::kVocab));
+        std::vector<float> hrow(static_cast<size_t>(nano::kVocab));   // --top2: the head's row over the hot ids
+        long long top2_miss = 0;   // --top2: positions whose row's argmax was not draft 1 (a2 -1 written)
         std::vector<int32_t> hist, d(static_cast<size_t>(D));
         std::vector<float> pr(static_cast<size_t>(D));
         long long all_tokens = 0;
@@ -874,13 +883,43 @@ int run(int argc, char** argv) {
                     break;
                 }
                 const int sl = 0;
-                if (auto r = F.draft(std::span<const int>(&sl, 1), std::span<const int32_t>(&t, 1), D, d, pr); !r)
+                // --top2 (lever 16): after the first pass the head's logits of its one row are still in F.logits() (over
+                // the hot ids); their two largest and the second's softmax probability, before the deeper passes
+                int32_t a2 = -1;
+                float p2 = 0.f;
+                bool top2_ok = true;
+                auto second = [&](int, int k, float) {
+                    if (k != 0 || !top2) return true;
+                    const int H = F.mtp_hot();
+                    if (H <= 0 || cudaMemcpy(hrow.data(), F.logits(), static_cast<size_t>(H) * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        top2_ok = false;
+                        return true;
+                    }
+                    int b1 = 0, b2 = -1;
+                    for (int j = 1; j < H; ++j) {
+                        if (hrow[static_cast<size_t>(j)] > hrow[static_cast<size_t>(b1)]) b2 = b1, b1 = j;
+                        else if (b2 < 0 || hrow[static_cast<size_t>(j)] > hrow[static_cast<size_t>(b2)]) b2 = j;
+                    }
+                    // the row read must be the one draft 1 came from (one pending row per position here)
+                    if (F.hot_ids()[static_cast<size_t>(b1)] != d[0]) {
+                        ++top2_miss;
+                        return true;
+                    }
+                    double sum = 0;
+                    for (int j = 0; j < H; ++j) sum += std::exp(static_cast<double>(hrow[static_cast<size_t>(j)] - hrow[static_cast<size_t>(b1)]));
+                    a2 = F.hot_ids()[static_cast<size_t>(b2)];
+                    p2 = static_cast<float>(std::exp(static_cast<double>(hrow[static_cast<size_t>(b2)] - hrow[static_cast<size_t>(b1)])) / sum);
+                    return true;
+                };
+                if (auto r = F.draft(std::span<const int>(&sl, 1), std::span<const int32_t>(&t, 1), D, d, pr, second); !r)
                     return std::printf("FAIL draft: %s\n", r.error().message.c_str()), 1;
+                if (!top2_ok) return std::printf("FAIL the head's row after the first pass\n"), 1;
                 if (auto r = F.step(std::span<const int>(&sl, 1), std::span<const int32_t>(&t, 1)); !r)
                     return std::printf("FAIL step: %s\n", r.error().message.c_str()), 1;
                 std::fprintf(rf, "T %d", t);
                 for (int k = 0; k < D; ++k) std::fprintf(rf, " %d", d[static_cast<size_t>(k)]);
                 for (int k = 0; k < D; ++k) std::fprintf(rf, " %.5f", pr[static_cast<size_t>(k)]);
+                if (top2) std::fprintf(rf, " %d %.5f", a2, p2);
                 std::fprintf(rf, "\n");
                 if (!choose(t)) return std::printf("FAIL token\n"), 1;
             }
@@ -892,6 +931,7 @@ int run(int argc, char** argv) {
         }
         std::fclose(rf);
         std::printf("record: %zu prompts, %lld tokens to %s\n", rprompts.size(), all_tokens, record.c_str());
+        if (top2) std::printf("record: --top2, %lld positions without a second choice (the row read was not draft 1's)\n", top2_miss);
     }
     if (costs > 0) {
         // the parts of MTP rounds by draft depth and keep: drafts of `CS` slots (pending rows = the previous round's keep),

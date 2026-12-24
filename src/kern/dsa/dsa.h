@@ -125,6 +125,12 @@ struct Layer {
     // (q8g.cuh): codes [rows][ld_q8] bytes in group order, scales xs8 [rows][kQ / 32]. Rows 2-byte aligned.
     int8_t* q8 = nullptr;       int ld_q8 = 0;
     float* xs8 = nullptr;
+    // a4 set (prompt only, the one-CTA form: not when prompt_split; not with q8): also the A4 rows of bf16(o), two
+    // NVFP4 terms with one unit per row, as kern/prod's prod_a4_quantize would write them (a4p.cuh): rows [rows][ld_a4]
+    // bytes (ld_a4 >= kQ + kQ / 8, a multiple of 16; rows 16-byte aligned), units a4u[rows]. The CTA holds the whole
+    // row, so the unit's amax is a CTA reduction (src/nano lever 47).
+    uint8_t* a4 = nullptr;      int ld_a4 = 0;
+    float* a4u = nullptr;
     Scratch sc;
     Marks* marks = nullptr;
 };
@@ -150,6 +156,9 @@ struct Layer {
 //         one CTA per row (or per group when rows_cap is small). The same bits as decode, row for row. Marks: append,
 //         pass 1 + threshold, pass 2, cuts and further passes, attend (+ merge when split).
 // Two live rows of one launch must not have the same slot.
+// prompt's attention form: true when it splits (few rows and a scratch with split parts: one CTA per group, then a
+// merge), false for one CTA per row. Callers that ask for Layer::a4 check it first.
+inline bool prompt_split(int rows_cap, const Scratch& sc) { return rows_cap < 24 && sc.part; }
 cudaError_t append(const Layer& L, const Row* rows, int rows_cap, cudaStream_t s, bool pdl = true);
 cudaError_t decode(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, cudaStream_t s, bool pdl = true);
 cudaError_t prompt(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, cudaStream_t s, bool pdl = true);

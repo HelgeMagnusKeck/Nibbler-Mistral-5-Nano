@@ -419,7 +419,8 @@ void ApiServer::Impl::models(net::Response& res, std::string_view id) {
 // request the engine took, so it only grows; equal to /metrics totals.requests once those have ended) and in_flight
 // (running + queued, as Basalt's). The counts are the server's own (Impl::preparing, taken, ended), which a client's
 // answer cannot outrun; the engine's snapshot only splits them into running and queued. A request refused before the
-// engine is in queued while it is checked, never in requests.
+// engine is in queued while it is checked, never in requests. checkpoint: the checkpoint folder's name beside model,
+// the alias (--alias), so a client can tell which weights answer; the name only, never the path.
 void ApiServer::Impl::status_route(net::Response& res) {
     // In this order: a request moves from preparing to taken to ended, so it is never missed, at worst counted twice
     // for a moment.
@@ -435,6 +436,8 @@ void ApiServer::Impl::status_route(net::Response& res) {
     std::string s;
     JsonOut j(s);
     j.obj().kv("engine", std::string("nibbler ") + kVersion).kv("model", cfg.model_id);
+    if (cfg.checkpoint.empty()) j.kv_null("checkpoint");
+    else j.kv("checkpoint", cfg.checkpoint);
     j.key("concurrency").obj().kv_int("running", running).kv_int("queued", queued).kv_int("serving", st.total_slots);
     j.end_obj().key("activity").obj().kv_int("requests", taken_n).kv_int("in_flight", running + queued).end_obj();
     j.key("context").obj().kv_int("native", n_ctx).kv_int("max_positions", n_ctx).end_obj();
@@ -460,7 +463,11 @@ void ApiServer::Impl::metrics_route(net::Response& res) {
     j.kv_int("evictions_pages", c.evictions_pages).kv_int("evictions_branched", c.evictions_branched);
     j.kv_int("snapshots_thinned", c.snapshots_thinned).kv_int("snapshots_dropped", c.snapshots_dropped);
     j.kv_int("divergences", c.divergences).kv_int("divergence_tokens_lost", c.divergence_tokens_lost);
-    j.kv_int("divergence_last_at", c.divergence_last_at).kv_int("divergence_last_ideal", c.divergence_last_ideal).end_obj();
+    j.kv_int("divergence_last_at", c.divergence_last_at).kv_int("divergence_last_ideal", c.divergence_last_ideal);
+    j.kv_int("ahead_reads", c.ahead_reads).kv_int("ahead_tokens", c.ahead_tokens).kv_int("ahead_hits", c.ahead_hits);
+    j.kv_int("ahead_used", c.ahead_used).kv_int("ahead_cancelled", c.ahead_cancelled);
+    j.kv_int("ahead_dropped", c.ahead_dropped).kv_num("ahead_ms", c.ahead_ms);
+    j.kv_num("ahead_part_max_ms", c.ahead_part_max_ms).end_obj();
     j.key("vision").raw(vision.stats_json()).end_obj();
     send_json(res, 200, metrics.json(engine_json));
 }

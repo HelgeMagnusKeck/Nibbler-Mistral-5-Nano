@@ -3,8 +3,8 @@
 // dense up to 2,048 tokens, decode == prompt bit for bit, FP8 KV, long prompt rows (selection without stored scores, up
 // to 400,000 positions; a tie at score 0 far wider than a candidate list; rows with heavily overlapping selections),
 // the FP8 mma with swapped operands, append without queries (L.iq null: the caches only; the long fills use it), the
-// W8A8 group codes of the output (q8) against kern/prod's quantizer, then decode timings at 32K and 128K context and
-// prompt timings.
+// W8A8 group codes (q8) and the A4 rows (a4) of the output against kern/prod's quantizers, then decode timings at 32K and
+// 128K context and prompt timings.
 //   kern_dsa_tests [check] [speed] [pspeed [T=n] [C=ctx] [Q=noise] [Z=1] [X=cap] [P=rows] [K=8|16]] [prof]   (none
 //   named: check + speed; pspeed Q: correlated selections, one indexer query for all rows + noise x a per-row one; Z=1:
 //   every row's top 2048 a tie at score 0; X: the launches' ctx_cap, P: rows per launch (the engine's form: its whole
@@ -28,6 +28,7 @@
 
 #include "src/kern/dsa/dsa.h"
 #include "src/kern/prod/k8.h"
+#include "src/kern/prod/prod.h"
 
 using namespace fp4::dsa;
 
@@ -749,6 +750,60 @@ void checks(Dev& D) {
         CK(cudaFree(q_got));
         CK(cudaFree(s_ref));
         CK(cudaFree(s_got));
+
+        // a4 (src/nano lever 47): the attention's A4 rows == kern/prod prod_a4_quantize of out16 (the pass they replace),
+        // one CTA per row (1024 rows, dense and sparse), with and without out16; the split form refuses a4
+        {
+            const int ld4 = (fp4::kern::a4_row_bytes(kQ) + 15) & ~15, n = kPromptRows, p0 = 1536;
+            const size_t nb = (size_t)n * ld4;
+            uint8_t *a_ref = dalloc<uint8_t>(nb), *a_got = dalloc<uint8_t>(nb);
+            float *u_ref = dalloc<float>(n), *u_got = dalloc<float>(n);
+            std::vector<GenRow> g(n);
+            for (int i = 0; i < n; ++i) g[i] = gen_row(A, p0 + i);
+            gen(D, g);
+            CK(cudaStreamSynchronize(D.s));
+            for (int i = 0; i < n; ++i) D.rows[i] = Row{A.base, p0 + i};
+            auto a4_run = [&](bool keep16, uint8_t* q, float* u, int rows) {
+                Layer L = make_layer(D, KvFmt::bf16, Fmt::f32, D.sp);
+                L.out = nullptr;
+                L.out16 = keep16 ? D.out16 : nullptr, L.ld_out16 = kQ;
+                L.a4 = q, L.ld_a4 = ld4, L.a4u = u;
+                const cudaError_t e = prompt(L, D.rows_d, rows, p0 + rows, D.s);
+                CK(cudaStreamSynchronize(D.s));
+                return e;
+            };
+            const size_t nq = (size_t)n * kQ;
+            CK(cudaMemset(D.out16, 0, nq * 2));
+            CK(a4_run(true, nullptr, nullptr, n));
+            const std::vector<uint16_t> o16 = down(D.out16, nq);
+            CK(cudaMemset(a_ref, 0, nb));
+            CK(fp4::kern::prod_a4_quantize(false, D.out16, kQ, kQ, a_ref, ld4, u_ref, n, nullptr, D.s, false));
+            CK(cudaStreamSynchronize(D.s));
+            const std::vector<uint8_t> ar = down(a_ref, nb);
+            const std::vector<float> ur = down(u_ref, n);
+            for (const bool keep16 : {true, false}) {
+                CK(cudaMemset(D.out16, keep16 ? 0 : 0x77, nq * 2));
+                CK(cudaMemset(a_got, 0, nb));   // the row padding past a4_row_bytes stays 0 in both
+                CK(cudaMemset(u_got, 0xFF, n * 4));   // NaN: a unit left unwritten differs
+                CK(a4_run(keep16, a_got, u_got, n));
+                const std::vector<uint8_t> ag = down(a_got, nb);
+                const std::vector<float> ug = down(u_got, n);
+                const std::vector<uint16_t> og = down(D.out16, nq);
+                const char* w = keep16 ? "with out16" : "a4 only";
+                size_t bad = 0;
+                for (size_t i = 0; i < nb; ++i) bad += ag[i] != ar[i];
+                check(bad == 0, "A: a4 one CTA per row, rows 1536..2559, %s: A4 rows == prod_a4_quantize(out16) (%zu of %zu bytes off)", w, bad, nb);
+                check(std::memcmp(ug.data(), ur.data(), ur.size() * 4) == 0, "A: a4 one CTA per row, %s: units == prod_a4_quantize(out16)", w);
+                check(keep16 ? og == o16 : og == std::vector<uint16_t>(nq, 0x7777), "A: a4 one CTA per row, %s: %s", w,
+                      keep16 ? "out16 == without a4" : "out16 untouched");
+            }
+            check(a4_run(true, a_got, u_got, 10) == cudaErrorInvalidValue, "A: a4 with the split form (10 rows): refused");
+            CK(cudaGetLastError());
+            CK(cudaFree(a_ref));
+            CK(cudaFree(a_got));
+            CK(cudaFree(u_ref));
+            CK(cudaFree(u_got));
+        }
     }
 
     // B: indexer keys repeat with period 500: every score of a row appears 6 times, the cut falls on equal scores.

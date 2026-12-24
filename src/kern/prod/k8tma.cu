@@ -9,7 +9,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>
 
 #include "src/kern/prod/k8.h"
 #include "src/kern/prod/k8_core.cuh"
@@ -261,19 +260,12 @@ bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) ==
 }  // namespace
 
 namespace {
-std::atomic<int> g_select{-1};   // prod8g_tma_select: -1 = the environment decides
+std::atomic<bool> g_on{true};   // prod8g_tma_select: on by default
 }  // namespace
 
-void prod8g_tma_select(int on) { g_select.store(on < 0 ? -1 : on != 0, std::memory_order_relaxed); }
+void prod8g_tma_select(int on) { g_on.store(on != 0, std::memory_order_relaxed); }   // -1: the default, on
 
-bool prod8g_tma_enabled() {
-    static const bool env_on = [] {
-        const char* e = std::getenv("NIBBLER_K8_TMA");
-        return !(e && e[0] == '0' && e[1] == 0);
-    }();
-    const int sel = g_select.load(std::memory_order_relaxed);
-    return (sel < 0 ? env_on : sel != 0) && encoder() != nullptr;
-}
+bool prod8g_tma_enabled() { return g_on.load(std::memory_order_relaxed) && encoder() != nullptr; }
 
 bool prod8g_tma_ok(const K8Matrix& m, int ncap, const int8_t* q, int ldq, const float* xs) {
     return m.chains == 2 && m.M % 16 == 0 && m.K % 256 == 0 && ncap >= 1 && ldq % 16 == 0 && aligned16(m.w) &&

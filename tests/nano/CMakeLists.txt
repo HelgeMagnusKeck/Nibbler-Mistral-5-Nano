@@ -9,15 +9,33 @@
 #                     --engines E: E engines one after the other in one process give the same bits
 #   nano_cache_test   the conversation cache: continued, diverging, repeated and salted prompts give the tokens of a
 #                     fresh read and report the cached tokens; snapshots at the last chunk and every snap_stride
+#   nano_pool_test    levers 20 / 33, the caches as one pool shared by all slots (--kv-pool) on blocks 0-3 and the head:
+#                     the tokens and logprob bits of the engine without it; in a small pool idle conversations give their
+#                     memory back, one request takes more than a fixed split's share, a prompt that does not fit waits,
+#                     a writer the full pool leaves no room ends with length
+#   nano_ahead_test   lever 53, the read ahead: the replies it reads and their form (CPU), then a dropping client's next
+#                     turns from it, stopped by a request and gone on with: the bits of a cold read, the counters
 #   nano_ctx_fit_test the start's context fit (src/nano/ctx_fit.h) with made-up figures: free memory on Windows / WSL
 #                     and on unified memory (DGX Spark), pinned memory, the context chosen with and without --ctx-strict
 #   nano_snap_test    Forward::run_snap (snapshots inside a chunk) and copy_rows / copy_snap on blocks 0-3 and the head:
 #                     the bytes of a snapshot() between two runs, the logits and drafts of a plain run after a restore
 #                     and after a copy into another slot
+#   nano_pack_test    lever 78: several slots' prompt pieces in one chunk (Forward::run_packed) against each read alone:
+#                     logits, snapshots, kept ends, drafts and the decode steps after it bit for bit (--blocks 40: whole model)
 #   nano_slots        decode steps of several slots at once on the whole model (same / different prompts), the decode
 #                     experts grouped and per pair alternating in one process: step times, the same tokens and bits
 #   nano_copy_test    copy drafts on the whole model: a rewrite request (a source file, one name renamed) with and without
 #                     the option, greedy and sampled: the same tokens; both speeds
+#   nano_screen_test  the head screen: its rescoring against the full K8 product on a synthetic head (no model), then
+#                     the whole model with mtp 2 and copy drafts, screened requests (alone, five at once) against the
+#                     full head's tokens, greedy and min-p
+#   nano_setup_test   the per-request setup on the CPU (lever 88): a slot's copy index kept from request to request
+#                     (copy_index.h start) against one built anew and the index before lever 88, shared_prefix; the
+#                     pieces' times at 2K-128K prompt tokens, cold and a next turn, before and after (no GPU)
+#   nano_views_test   the copy views on the CPU (levers 83-85, src/nano/copy_views.h): text forms, pieces, the views'
+#                     lookup; written answers replayed against the lookup with and without them; their making's time
+#   nano_corpus_test  the copy corpus on the CPU (lever 75, src/nano/copy_corpus.h): pieces, halves, the minimum match,
+#                     pick_copy with it; a retry, a file written again and a control replayed; lookup and add times
 #   nano_kl           KL divergence of a configuration against a reference dump (tests/nano/kl.cpp)
 #   nano_argmax_p_test  k::argmax_p (the MTP drafts' probability, lever 56) against k::argmax and a host softmax
 #   nano_w2_sparse    moe_sparse's decode w2 kernel forms on synthetic experts or replayed real steps (no model): the
@@ -29,8 +47,12 @@
 #   nano_s2_test      option expert_s2 (lever 61, 2-bit expert scales) on synthetic experts (no model): the load's
 #                     conversion against today's (codes, scale2, every block scale) and the decode kernels on the 2-bit
 #                     form against today's form (grouped w1, sparse w2 forms 0 and 1): the same bits, their speed
+#   nano_think        lever 87: the [THINK] row after a read, prompt form against decode form (second tokens, costs)
 #   nano_hess         trunk4 calibration statistics: input Hessians of the block linears over a token-id corpus
 #                     (tools/w4cal/nano_corpus.py -> nano_hess -> tools/w4cal/nano_w4cal.py)
+#   nano_host_experts lever 58: the routed-expert kernels with codes in pinned mapped host memory against the share
+#                     (synthetic experts, no model): the same bits; decode layers and prompt chunks timed
+#   nano_expert_use   lever 58's usage record: which experts the App's prompts choose (tools/nano/expert_rank.py)
 find_package(CUDAToolkit REQUIRED)
 add_executable(nano_load_check load_check.cpp)
 target_link_libraries(nano_load_check PRIVATE fp4_nano)
@@ -50,11 +72,31 @@ target_link_libraries(nano_long PRIVATE fp4_nano fp4_text)
 add_executable(nano_cache_test cache_test.cpp)
 target_link_libraries(nano_cache_test PRIVATE fp4_nano)
 
+# nano_ahead_test: lever 53, the read ahead (read_ahead.h on the CPU, then engines on a truncated model)
+add_executable(nano_ahead_test ahead_test.cpp)
+target_link_libraries(nano_ahead_test PRIVATE fp4_nano fp4_text)
+
 add_executable(nano_snap_test snap_test.cpp)
 target_link_libraries(nano_snap_test PRIVATE fp4_nano)
 
+add_executable(nano_pool_test pool_test.cpp)
+target_link_libraries(nano_pool_test PRIVATE fp4_nano)
+
+# nano_pack_test: lever 78, Forward::run_packed (several slots' prompt pieces in one chunk) against run_snap of each alone
+add_executable(nano_pack_test pack_test.cpp)
+target_link_libraries(nano_pack_test PRIVATE fp4_nano)
+
 # nano_slot_pick_test: the slot choice (src/nano/slot_pick.h) on the CPU, no GPU
 add_executable(nano_slot_pick_test slot_pick_test.cpp)
+
+# nano_setup_test: the per-request setup on the CPU (lever 88): the copy index kept between requests against one built
+# anew, shared_prefix; each piece's time at 2K-128K prompt tokens, before and after. No GPU (the tokenizer only)
+add_executable(nano_setup_test setup_test.cpp)
+target_link_libraries(nano_setup_test PRIVATE fp4_text)
+
+# nano_views_test: the copy views (levers 83-85) on the CPU, no GPU (the tokenizer only)
+add_executable(nano_views_test views_test.cpp)
+target_link_libraries(nano_views_test PRIVATE fp4_text)
 
 # nano_ctx_fit_test: the context fit (src/nano/ctx_fit.h: free memory, unified or not, --ctx-strict) on the CPU, no GPU
 add_executable(nano_ctx_fit_test ctx_fit_test.cpp)
@@ -64,6 +106,9 @@ target_link_libraries(nano_slots PRIVATE fp4_nano fp4_text)
 
 add_executable(nano_copy_test copy_test.cpp)
 target_link_libraries(nano_copy_test PRIVATE fp4_nano fp4_text)
+
+add_executable(nano_screen_test screen_test.cpp)
+target_link_libraries(nano_screen_test PRIVATE fp4_nano fp4_text)
 
 add_executable(nano_hess hess.cpp hess.cu hess.h)
 target_link_libraries(nano_hess PRIVATE fp4_nano)
@@ -90,3 +135,26 @@ target_link_libraries(nano_w1_a4 PRIVATE fp4_nano)
 # nano_s2_test: expert_s2's load conversion and decode kernels against today's form (no model): the same bits, speed
 add_executable(nano_s2_test s2_test.cpp)
 target_link_libraries(nano_s2_test PRIVATE fp4_nano)
+
+# nano_beside: lever 72 (a writers' decode step beside a long prompt chunk: streams of two priorities, or SMs apart);
+# --lab 1: two Forward passes on one set of weights, the chunk and the steps alone and at once (the whole model)
+add_executable(nano_beside beside.cpp)
+target_link_libraries(nano_beside PRIVATE fp4_nano fp4_text)
+
+# nano_think: lever 87 measured (the [THINK] row after a read in the prompt form against the decode form: second
+# tokens that differ, what each form costs or saves), the App's fastest options
+add_executable(nano_think think.cpp)
+target_link_libraries(nano_think PRIVATE fp4_nano fp4_text)
+
+# nano_corpus_test: the copy corpus shared across requests (lever 75, src/nano/copy_corpus.h) on the CPU, no GPU (the
+# tokenizer only): pieces, halves, pick_copy with it, replays of a retry, a file written again and a control; timings
+add_executable(nano_corpus_test corpus_test.cpp)
+target_link_libraries(nano_corpus_test PRIVATE fp4_text)
+# nano_host_experts: lever 58, the routed-expert kernels with the codes in pinned mapped host memory against the GPU
+# share (synthetic experts, no model): the same bits, time per decode layer and prompt chunk
+add_executable(nano_host_experts host_experts.cpp)
+target_link_libraries(nano_host_experts PRIVATE fp4_nano)
+# nano_expert_use: lever 58's usage record (the router's choices per MoE layer and expert, prompt and written rows, per
+# group of prompts) for tools/nano/expert_rank.py
+add_executable(nano_expert_use expert_use.cpp)
+target_link_libraries(nano_expert_use PRIVATE fp4_nano fp4_text)

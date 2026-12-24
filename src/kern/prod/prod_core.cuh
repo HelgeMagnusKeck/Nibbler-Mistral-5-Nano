@@ -28,6 +28,10 @@ constexpr int kFP4x2 = 5;   // K1x2: NVFP4 weights in fragment order x activatio
 constexpr int kNVFP4S2 = 6; // K3 with 2-bit scales (src/nano option expert_s2, lever 61): the codes of kNVFP4, a
                             // power-of-two scale per 32 values as a 2-bit step over a base per row (tile_nvfp4s2);
                             // the f16 scales are kNVFP4's values, so the products have its bits
+constexpr int kInt4 = 7;    // K3's layout with int4 codes (prod.h WFmt::int4; src/nano's head screen, lever 92): code u
+                            // is the mid-rise level (u - 7.5) s of its block's E4M3 scale s, a code word's values 2p,
+                            // 2p + 1 at its nibbles p, 4 + p (int4x8_to_f16x2); the loop and the tile path
+__host__ __device__ constexpr bool f16w(int fmt) { return fmt == kNVFP4 || fmt == kInt4; }   // 4-bit codes decoded to f16 (NVFP4's layout)
 constexpr int kMaxRows = 32;   // activation rows per product: 4 n8 tiles of the mma
 constexpr int kMaxChains = 8;   // K-chains per tile
 constexpr int kMaxWarps = 8;    // per CTA (__launch_bounds__(256))
@@ -59,6 +63,21 @@ __device__ __forceinline__ TileRef tile_nvfp4s2(const void* codes, const void* s
 }
 __device__ __forceinline__ uint32_t ld_u32(const uint8_t* p) { return __ldg(reinterpret_cast<const uint32_t*>(p)); }
 __device__ __forceinline__ uint32_t ld_u16(const uint8_t* p) { return __ldg(reinterpret_cast<const uint16_t*>(p)); }
+
+// kInt4: code word w's values times their scale, o[p] = values 2p, 2p + 1 as f16; s the scales (both halves), c = -520 s
+// (int4_c). The nibble u of a value, shifted to bits 1-4 of a half and or-ed with 0x6001, is the f16 512.5 + u (ulp 1/2
+// there), and one fma (512.5 + u) s - 520 s = (u - 7.5) s gives the level: exact, as the result has at most 8
+// significant bits (|u - 7.5| <= 7.5 times an E4M3 value) and fma rounds the exact sum once. c is exact while s <= 125
+// (520 s spans 10 bits), so WFmt::int4 keeps its scales at most 125. Three operations a pair against NVFP4's two
+// (cvt, mul; lab/screenrows).
+__device__ __forceinline__ uint32_t int4_c(uint32_t s) { return ptx::hmul2(s, 0xE010E010u); }   // -520 s, exact
+__device__ __forceinline__ void int4x8_to_f16x2(uint32_t w, uint32_t s, uint32_t c, uint32_t (&o)[4]) {
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t h = ((p == 0 ? w << 1 : w >> (4 * p - 1)) & 0x001E001Eu) | 0x60016001u;
+        asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(o[p]) : "r"(h), "r"(s), "r"(c));
+    }
+}
 
 // A unit is what one warp loads at once: G steps (64 values of K each) of one tile, for its rows g and g+8.
 template <int FMT, int G>
@@ -271,7 +290,7 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
         sfor<G>([&](auto J) {
             constexpr int jj = decltype(J)::value;
             const size_t k0 = static_cast<size_t>(s0 + j * G + jj) * 64;
-            if constexpr (FMT == kNVFP4 || FMT == kNVFP4S2) {
+            if constexpr (f16w(FMT) || FMT == kNVFP4S2) {
                 // lane (g, t): a0/a1 = rows g/g+8, values 8t..8t+7 of the step (block t/2); a2/a3 = values
                 // 32+8t..32+8t+7 (block 2+t/2). The scale word is {g blk t/2, g blk 2+t/2, g+8 blk t/2, g+8 blk 2+t/2}.
                 uint32_t sc[4];
@@ -291,9 +310,14 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
                 const uint32_t wv[4] = {u.w[jj].x, u.w[jj].y, u.w[jj].z, u.w[jj].w};
                 uint32_t h[4][4];
 #pragma unroll
-                for (int r = 0; r < 4; ++r)
+                for (int r = 0; r < 4; ++r) {
+                    if constexpr (FMT == kInt4) {
+                        int4x8_to_f16x2(wv[r], sc[r], int4_c(sc[r]), h[r]);
+                    } else {
 #pragma unroll
-                    for (int p = 0; p < 4; ++p) h[r][p] = ptx::hmul2(ptx::e2m1x2_to_f16x2(wv[r] >> (8 * p)), sc[r]);
+                        for (int p = 0; p < 4; ++p) h[r][p] = ptx::hmul2(ptx::e2m1x2_to_f16x2(wv[r] >> (8 * p)), sc[r]);
+                    }
+                }
 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) {
                     if (nt > 0 && 8 * nt >= ncol) break;
@@ -390,7 +414,7 @@ __device__ __forceinline__ void run(P& pol, const int K, const int C, float* sme
         for (int k = 0; budget > 0 && group + k * groups < items; ++k) {
             const TileRef tr = k == 0 ? tra : pol.tile(group + k * groups);
             const int sa = k == 0 ? min(S, 2 * G) : 0;
-            if constexpr (FMT == kNVFP4) {
+            if constexpr (f16w(FMT)) {
                 const int bytes = min((S - sa) * 512, budget) & ~15;
                 if (lane == 0 && bytes > 0) ptx::prefetch_l2(tr.w + static_cast<size_t>(s0 + sa) * 512, bytes);
                 if (lane == 1 && k > 0) ptx::prefetch_l2(tr.s + static_cast<size_t>(s0 >> 2) * 256, (S >> 2) * 256);

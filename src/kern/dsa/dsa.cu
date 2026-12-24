@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 
+#include "src/kern/prod/a4p.cuh"
 #include "src/kern/prod/q8g.cuh"
 
 namespace fp4::dsa {
@@ -1490,6 +1491,9 @@ struct AttArgs {
     int8_t* q8;
     int ld_q8;
     float* xs8;
+    uint8_t* a4;
+    int ld_a4;
+    float* a4u;
 };
 
 // Merge of a group state (mg, lg) into the running state (M, L): the factors for the old and the new O. The same
@@ -1790,7 +1794,78 @@ __global__ void __launch_bounds__(kAttThreads, SPLIT ? 1 : 2) attend_kernel(cons
         }
     }
     if constexpr (!SPLIT) {
-        if (a.q8) {
+        if (a.a4) {
+            // The A4 rows of bf16(o) (a4p.cuh: kern/prod's pass's bytes). The CTA holds the whole row, so its unit is a
+            // CTA-wide amax (S is free after the loop's last barrier: alpha takes the warps' maxima). Warp w of head h
+            // holds the 64-value step 4 h + w; in it lanes 4 g .. 4 g + 3 hold the pairs t of 16-value block b (j = 2 b +
+            // half), so a block's amax is a reduction over 4 lanes, and transpose4 turns the lanes' code bytes into words.
+            uint32_t w[2][8];
+            float am = 0.0f;
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+                const float Lh = hh ? Lb : La;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    w[hh][j] = pack_bf16(ot[j][2 * hh] / Lh, ot[j][2 * hh + 1] / Lh);
+                    am = fmaxf(am, fmaxf(fabsf(bf16_val((uint16_t)(w[hh][j] & 0xffffu))), fabsf(bf16_val((uint16_t)(w[hh][j] >> 16)))));
+                    if (a.out16)
+                        *reinterpret_cast<uint32_t*>(a.out16 + (size_t)r * a.ld_out16 + (g + 8 * hh) * kDim + 64 * warp + 8 * j + 2 * t) =
+                            w[hh][j];
+                }
+            }
+#pragma unroll
+            for (int m = 16; m > 0; m >>= 1) am = fmaxf(am, __shfl_xor_sync(kFull, am, m));
+            if (lane == 0) S.alpha[warp] = am;
+            __syncthreads();
+            am = fmaxf(fmaxf(S.alpha[0], S.alpha[1]), fmaxf(S.alpha[2], S.alpha[3]));
+            const float u = kern::a4p::unit(am);
+            if (tid == 0) a.a4u[r] = u;
+            uint8_t* const qr = a.a4 + (size_t)r * a.ld_a4;
+            // Both heads at once (independent work for 4 warps a CTA). A block's step is computed once, by lane t for
+            // block t (a division and a reciprocal: the epilogue's dearest operations), and shared over the 4 lanes.
+            float x[2][2][8];   // [head][half][2 b + e]: value 16 b + 8 half + 2 t + e of the head's step
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh)
+#pragma unroll
+                for (int b = 0; b < 4; ++b)
+#pragma unroll
+                    for (int hf = 0; hf < 2; ++hf) {
+                        const uint32_t v = w[hh][2 * b + hf];
+                        x[hh][hf][2 * b] = bf16_val((uint16_t)(v & 0xffffu)), x[hh][hf][2 * b + 1] = bf16_val((uint16_t)(v >> 16));
+                    }
+            uint32_t c[2][2][2], kb[2][2];   // code words [head][term][half] (byte b: block b's pair t); block t's scale byte
+#pragma unroll
+            for (int tm = 0; tm < 2; ++tm)
+#pragma unroll
+                for (int hh = 0; hh < 2; ++hh) {
+                    float lm[4];
+#pragma unroll
+                    for (int b = 0; b < 4; ++b)
+                        lm[b] = fmaxf(fmaxf(fabsf(x[hh][0][2 * b]), fabsf(x[hh][0][2 * b + 1])),
+                                      fmaxf(fabsf(x[hh][1][2 * b]), fabsf(x[hh][1][2 * b + 1])));
+                    const float qt = kern::a4p::step(kern::a4p::max4_scatter(lm), u, kb[hh][tm]);
+                    const float it = __frcp_rn(qt);
+                    float q[4], inv[4];
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) q[b] = __shfl_sync(kFull, qt, b, 4), inv[b] = __shfl_sync(kFull, it, b, 4);
+                    c[hh][tm][0] = kern::a4p::codes4(x[hh][0], q, inv);
+                    c[hh][tm][1] = kern::a4p::codes4(x[hh][1], q, inv);
+                }
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+                const int step = 4 * (g + 8 * hh) + warp;
+                // lane t: the words of block t (bytes from lanes 4 g .. 4 g + 3) where a4.cuh puts them (half hf at
+                // 16 (2 (t & 1) + hf) + 4 (t >> 1) of the step's 64 code bytes, term 1 at + 8), and its scale bytes
+                uint8_t* const sp = qr + step * 64 + 16 * (2 * (t & 1)) + 4 * (t >> 1);
+#pragma unroll
+                for (int tm = 0; tm < 2; ++tm)
+#pragma unroll
+                    for (int hf = 0; hf < 2; ++hf)
+                        *reinterpret_cast<uint32_t*>(sp + 16 * hf + 8 * tm) = kern::a4p::transpose4(c[hh][tm][hf]);
+                qr[kQ + 8 * step + t] = (uint8_t)kb[hh][0];
+                qr[kQ + 8 * step + 4 + t] = (uint8_t)kb[hh][1];
+            }
+        } else if (a.q8) {
             // The W8A8 group codes of bf16(o) too (q8g.cuh): head h's dims 64 warp + 32 i .. + 31 (j / 4 = i) are a group,
             // held by lanes 4 g .. 4 g + 3 (8 values each), so its amax is two butterfly steps of fmaxf.
             int8_t* const qr = a.q8 + (size_t)r * a.ld_q8;
@@ -1990,7 +2065,8 @@ void mark(const Layer& L, int& i, cudaStream_t s) {
     } while (0)
 
 AttArgs att_args(const Layer& L, const Row* rows) {
-    return AttArgs{rows, L.q, L.ld_q, L.in, L.kv, L.sc.sel, L.sc.part, L.out, L.ld_out, L.out16, L.ld_out16, L.q8, L.ld_q8, L.xs8};
+    return AttArgs{rows,     L.q,        L.ld_q, L.in,    L.kv,  L.sc.sel, L.sc.part, L.out, L.ld_out,
+                   L.out16,  L.ld_out16, L.q8,   L.ld_q8, L.xs8, L.a4,     L.ld_a4,   L.a4u};
 }
 
 cudaError_t attend(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, bool split, cudaStream_t s, bool pdl,
@@ -2130,7 +2206,7 @@ cudaError_t append(const Layer& L, const Row* rows, int rows_cap, cudaStream_t s
 
 cudaError_t decode(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, cudaStream_t s, bool pdl) {
     if (rows_cap <= 0) return cudaSuccess;
-    if (rows_cap > kSplitRows) return cudaErrorInvalidValue;
+    if (rows_cap > kSplitRows || L.a4) return cudaErrorInvalidValue;
     DSA_TRY(smem_attrs());
     int mk = 0;
     DSA_TRY(append(L, rows, rows_cap, s, pdl));
@@ -2159,6 +2235,7 @@ cudaError_t decode(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, c
 cudaError_t prompt(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, cudaStream_t s, bool pdl) {
     if (rows_cap <= 0) return cudaSuccess;
     if (ctx_cap > kMaxCtx) return cudaErrorInvalidValue;
+    if (L.a4 && (prompt_split(rows_cap, L.sc) || L.q8 || !L.a4u || L.ld_a4 < kQ + kQ / 8 || L.ld_a4 % 16)) return cudaErrorInvalidValue;
     DSA_TRY(smem_attrs());
     int mk = 0;
     DSA_TRY(append(L, rows, rows_cap, s, pdl));
@@ -2190,7 +2267,7 @@ cudaError_t prompt(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, c
         mark(L, mk, s);
     }
     // Few rows: one CTA per group keeps the SMs busy (needs the split scratch); same bits either way.
-    return attend(L, rows, rows_cap, ctx_cap, rows_cap < 24 && L.sc.part, s, pdl, mk);
+    return attend(L, rows, rows_cap, ctx_cap, prompt_split(rows_cap, L.sc), s, pdl, mk);
 }
 
 cudaError_t index_norm(const uint16_t* x, int ld_x, const uint16_t* w, const uint16_t* b, uint16_t* out, int ld_out,

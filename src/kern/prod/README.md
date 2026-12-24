@@ -8,7 +8,8 @@ Row i of the result has the same bits whatever n is and whatever the other rows 
 Files: `prod.h` (host interface), `prod.cu` (the dense launches), `prod_core.cuh` (decode device loop and policy
 API), `tile_core.cuh` (many-row tensor-core tiles; a policy's own shared memory and `tile_out` after each job, or
 with `kOutPieces` in pieces inside the CTA's next job: src/nano lever 23), `q8g.cuh` (k8.cu's W8A8 group quantization
-one value at a time, for kernels that produce the rows: src/kern/gdp and src/kern/dsa),
+one value at a time, for kernels that produce the rows: src/kern/gdp and src/kern/dsa), `a4p.cuh` (a4.cuh's A4 term
+arithmetic on pairs of values, for kernels that produce the rows: src/kern/dsa's attention, src/nano lever 47),
 `ptx.cuh` (mma, conversions, PDL, loads), `layout.cpp` (host reference of the NVFP4 fragment order).
 
 ## Interface (`prod.h`)
@@ -171,6 +172,14 @@ the values of the E4M3 scales the loader would have written, so the same bits. t
 (kNVFP4 and kFP4x2 weight tiles) reads the same tiles: per tile and group of 4 steps 48 bytes in the scale ring (the
 quad's 32 step bytes and the 16 bases) instead of 256; kFP4x2 turns base + step into the UE4M3 bytes of mxf4nvf4
 through f16 (`ptx::f16x2_to_e4m3x2`, exact for these powers of two).
+
+`kInt4` (`WFmt::int4`, lever 92 of the Nano fork, used only by its head screen): NVFP4's tiles and scales, each code
+u the mid-rise level (u - 7.5) s instead of an E2M1 value, a code word's values 2p, 2p + 1 at its nibbles p, 4 + p.
+The decode (`int4x8_to_f16x2`): the nibble shifted to bits 1-4 of each half and or-ed with 0x6001 is the f16 512.5 + u,
+one `fma` with s and -520 s gives the level exactly (scales at most 125, so that 520 s is an f16). Three operations a
+pair against NVFP4's two: the loop runs at NVFP4's speed to 64 rows, the tiles 0-7 % slower above (lab/screenrows).
+`prod()` (the loop, f16 rows) and `prod_rows` / `prod_rows_tiles` (one-chain matrices) read it; no staged kernel, no
+gate, no A4.
 
 `run<FMT, NT, G, XT, RB>` (and `k8core::run<NT, G, XT, RB>`): RB, the most groups a CTA of the kernel has, picks the
 chain-sum barrier (`group_bar`). With the default RB = 8 the barrier id 1 + group is in a register, and ptxas then
@@ -527,10 +536,10 @@ the row kernel calls per step (same bits); prompt chunks (more rows) keep a warp
 
 ### W8A8 groups on TMA tiles (2026-12-21, Qwen lever 23, ported to src/nano as lever 49)
 
-`k8tma.cu`, shape 6 of `prod8g_rows`, the default for ungated 2-chain matrices from 1,024 rows; `NIBBLER_K8_TMA=0`
-goes back to shape 4 (`prod8g_tma_select` for tests). The arithmetic is D2's above in the same order, so every value
-keeps its bits. Taken over unchanged from the Qwen server (master 2610fa0), where it was measured first (Nibbler
-`lab/k8tma`, not in this fork).
+`k8tma.cu`, shape 6 of `prod8g_rows`, the default for ungated 2-chain matrices from 1,024 rows; `prod8g_tma_select(0)`
+(tests only; the server's off switch and `NIBBLER_K8_TMA` are gone since 2026-12-23) goes back to shape 4. The
+arithmetic is D2's above in the same order, so every value keeps its bits. Taken over unchanged from the Qwen server
+(master 2610fa0), where it was measured first (Nibbler `lab/k8tma`, not in this fork).
 
 - One persistent CTA of 8 warps per SM, 128 x 128 jobs in raster groups. Thread 0 issues every copy by TMA: the
   weights through a 3-D map over the fragment-order tiles (128-byte swizzle, so the A fragments come by `ldmatrix.x4`

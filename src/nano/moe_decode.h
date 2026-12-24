@@ -10,6 +10,8 @@
 
 #include <cstdint>
 
+#include "src/nano/dims.h"
+
 namespace fp4::nano::k {
 
 // One MoE layer's routed experts as loaded (weights.h MoeW): expert e's w1 codes at codes + e kExpertCodes, w2 at
@@ -23,7 +25,23 @@ struct ExpertSet {
     int w1_chains, w2_chains;
     bool s2 = false;
     const uint8_t* esc = nullptr;
+    // moe_sparse's dead-unit mask (moe_sparse.h experts_alive_mask; [512][kExpertAliveWords] of this layer) or nullptr:
+    // the grouped w1 writes h = 0 for a dead unit, whose w2 column is all zero, so sparse w2 never lists it (exact: a term
+    // of +-0 adds nothing to its f32 sums)
+    const uint32_t* alive = nullptr;
+    // experts_host (lever 58, weights.h PlanOptions::experts_host): per expert of the layer the address of its codes
+    // (kExpertCodes bytes, w1 then w2), in the GPU share or in pinned mapped host memory, device [512]; codes is then
+    // unused. nullptr: expert e's codes at codes + e kExpertCodes. moe_mk refuses a set with a table.
+    const uint8_t* const* ctab = nullptr;
 };
+
+#ifdef __CUDACC__
+// Expert e's codes: the table's address with experts_host, else the slot order (a uniform branch on the set).
+__device__ __forceinline__ const uint8_t* expert_codes(const uint8_t* codes, const uint8_t* const* ctab, int e) {
+    return ctab ? reinterpret_cast<const uint8_t*>(__ldg(reinterpret_cast<const unsigned long long*>(ctab) + e))
+                : codes + static_cast<size_t>(e) * kExpertCodes;
+}
+#endif
 
 struct MoeGroup;   // moe_prompt.h
 

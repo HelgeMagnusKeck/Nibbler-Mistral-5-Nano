@@ -59,8 +59,10 @@ else()
 endif()
 
 # nibbler.exe: the Mistral 5 Nano engine when src/nano is part of the build (a generator expression: it is added after
-# this folder), else --fake only.
+# this folder), else --fake only. --plan takes the Qwen plan's machine rules (src/engine's fp4_engine_memplan, host
+# code: a running server counted as stopped, the GPU share advice).
 add_executable(nibbler main.cpp $<$<TARGET_EXISTS:fp4_vision>:${CMAKE_CURRENT_SOURCE_DIR}/gpu_tower.cpp> gpu_tower.h)
-target_link_libraries(nibbler PRIVATE fp4_server $<TARGET_NAME_IF_EXISTS:fp4_nano> $<TARGET_NAME_IF_EXISTS:fp4_vision>)
+target_link_libraries(nibbler PRIVATE fp4_server $<TARGET_NAME_IF_EXISTS:fp4_nano> $<TARGET_NAME_IF_EXISTS:fp4_vision>
+                                      $<$<TARGET_EXISTS:fp4_nano>:fp4_engine_memplan>)
 target_compile_definitions(nibbler PRIVATE $<$<TARGET_EXISTS:fp4_nano>:FP4_WITH_NANO>
                                            $<$<TARGET_EXISTS:fp4_vision>:FP4_WITH_VISION>)

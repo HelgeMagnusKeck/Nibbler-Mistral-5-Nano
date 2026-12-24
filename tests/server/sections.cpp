@@ -82,6 +82,7 @@ void test_routes(const text::Tokenizer& tok, const std::string& repo) {
     fo.decode_tok_s = 50000;
     ServerConfig cfg;
     cfg.model_path = "C:/models/x";
+    cfg.checkpoint = "x";
     Rig rig(tok, fo, cfg);
 
     HttpResult r = rig.get("/health");
@@ -237,10 +238,11 @@ void test_routes(const text::Tokenizer& tok, const std::string& repo) {
         const json::Value& c = st["concurrency"];
         const json::Value& a = st["activity"];
         const json::Value& d = st["dialects"];
-        expect(r.status == 200 && join(keys(st.root())) == "engine,model,concurrency,activity,context,dialects" &&
+        expect(r.status == 200 && join(keys(st.root())) == "engine,model,checkpoint,concurrency,activity,context,dialects" &&
                    join(keys(c)) == "running,queued,serving" && join(keys(a)) == "requests,in_flight" &&
                    join(keys(st["context"])) == "native,max_positions" &&
                    st["engine"].as_string() == std::string("nibbler ") + kVersion && st["model"].as_string() == cfg.model_id &&
+                   st["checkpoint"].as_string() == "x" &&
                    c["running"].as_int64() == 0 && c["queued"].as_int64() == 0 && c["serving"].as_int64() == 8 &&
                    finished == 5 && a["requests"].as_int64() == finished && a["in_flight"].as_int64() == 0 &&
                    st["context"]["native"].as_int64() == 524288 && st["context"]["max_positions"].as_int64() == 524288 &&

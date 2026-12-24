@@ -42,7 +42,7 @@ struct Dense {
     __device__ const XT* xrow(int, int col) const { return col < n ? x + static_cast<size_t>(col) * ldx : nullptr; }
     __device__ void store(int i, int col, int r, float a, float b) const {
         if (col >= n) return;
-        if constexpr (FMT == kNVFP4) a *= scale2, b *= scale2;
+        if constexpr (f16w(FMT)) a *= scale2, b *= scale2;
         float* yc = y + static_cast<size_t>(col) * ldy;
         const int row = i * 16 + r;
         if (row < M) yc[row] = a;
@@ -384,7 +384,7 @@ bool valid(const ProdMatrix& m) {
     if (m.chains != 1 && m.chains != 2 && m.chains != 4 && m.chains != 8) return false;
     const int steps = m.K / 64;
     if (m.K % 64 || steps % m.chains) return false;
-    if (m.fmt == WFmt::nvfp4) return m.s && m.M % 16 == 0 && m.K % 256 == 0 && (steps / m.chains) % 4 == 0;
+    if (m.fmt != WFmt::bf16) return m.s && m.M % 16 == 0 && m.K % 256 == 0 && (steps / m.chains) % 4 == 0;
     return true;
 }
 
@@ -427,7 +427,7 @@ struct DenseTile {
     }
     __device__ void store(const tilecore::Job&, int m16, int col, int r, float a, float b) const {
         if (col >= n) return;
-        if constexpr (FMT == kNVFP4) a *= scale2, b *= scale2;
+        if constexpr (f16w(FMT)) a *= scale2, b *= scale2;
         float* yc = y + static_cast<size_t>(col) * ldy;
         const int row = m16 * 16 + r;
         if (row < M) yc[row] = a;
@@ -504,6 +504,13 @@ cudaError_t dense_tiles_c(const ProdMatrix& m, const uint16_t* x, int ldx, float
     if (shape == 0 && FMT == kBF16 && C <= 4 && m.M >= 4096 && ncap >= 1024) shape = 3;
     if (shape == 2) return dense_tiles<FMT, C, 4, 2, 4>(m, x, ldx, y, ldy, ncap, n_live, st, pdl);
     if (shape == 3) return dense_tiles_x<FMT, C, 2, 4, 4, 4, 3>(m, x, ldx, y, ldy, ncap, n_live, st, pdl);
+    // 256-row tiles for one-chain 4-bit matrices only (src/nano's head screen at 65..264 rows, lever 93, lab/screenrows):
+    // a warp's 64 weight rows decoded once for 48 / 64 columns; instantiated for that matrix kind alone
+    if constexpr (f16w(FMT) && C == 1) {
+        if (shape == 4) return dense_tiles_x<FMT, C, 4, 2, 4, 6, 4>(m, x, ldx, y, ldy, ncap, n_live, st, pdl);
+        if (shape == 5) return dense_tiles_x<FMT, C, 4, 2, 4, 8, 3>(m, x, ldx, y, ldy, ncap, n_live, st, pdl);
+    }
+    if (shape >= 4) return cudaErrorInvalidValue;
     return dense_tiles<FMT, C, 2, 4, 4>(m, x, ldx, y, ldy, ncap, n_live, st, pdl);
 }
 
@@ -585,10 +592,10 @@ cudaError_t prod_round_rows_bh(XFmt xf, const void* x, int ldx, uint16_t* x16, i
 }
 
 int prod_chains(WFmt fmt, int M, int K, int per_call) {
-    const int steps = K / 64, min_steps = fmt == WFmt::nvfp4 ? 4 : 2;
+    const int steps = K / 64, min_steps = fmt != WFmt::bf16 ? 4 : 2;
     int maxc = 1;
     while (maxc < 8 && steps % (2 * maxc) == 0 && steps / (2 * maxc) >= min_steps &&
-           (fmt != WFmt::nvfp4 || (steps / (2 * maxc)) % 4 == 0))
+           (fmt == WFmt::bf16 || (steps / (2 * maxc)) % 4 == 0))
         maxc *= 2;
     const long long tiles = static_cast<long long>((M + 15) / 16) * per_call;
     int c = 1;
@@ -637,6 +644,8 @@ cudaError_t prod(const ProdMatrix& m, XFmt xf, const void* x, int ldx, float* y,
     if (m.fmt == WFmt::bf16)
         return xf == XFmt::f32 ? go_nt<kBF16, float>(m, x, ldx, y, ldy, ncap, n_live, stream, pdl, L)
                                : go_nt<kBF16, uint16_t>(m, x, ldx, y, ldy, ncap, n_live, stream, pdl, L);
+    if (m.fmt == WFmt::int4)   // f16 rows only (its one user, src/nano's head screen, has no others)
+        return xf == XFmt::x16 ? go_nt<kInt4, uint16_t>(m, x, ldx, y, ldy, ncap, n_live, stream, pdl, L) : cudaErrorInvalidValue;
     return xf == XFmt::f32 ? go_nt<kNVFP4, float>(m, x, ldx, y, ldy, ncap, n_live, stream, pdl, L)
                            : go_nt<kNVFP4, uint16_t>(m, x, ldx, y, ldy, ncap, n_live, stream, pdl, L);
 }
@@ -656,13 +665,15 @@ cudaError_t prod_rows_tiles(const ProdMatrix& m, const uint16_t* x16, int ldx, f
                             const int* n_live, cudaStream_t stream, bool pdl, ProdTileLaunch L) {
     if (!valid(m) || !x16 || !y || ncap < 1 || ldx < m.K || ldx % 8 || ldy < m.M) return cudaErrorInvalidValue;
     if (m.fmt == WFmt::bf16) return dense_tiles_f<kBF16>(m, x16, ldx, y, ldy, ncap, n_live, stream, pdl, L.shape);
+    if (m.fmt == WFmt::int4)   // one-chain matrices only (the head screen's K-plan)
+        return m.chains == 1 ? dense_tiles_c<kInt4, 1>(m, x16, ldx, y, ldy, ncap, n_live, stream, pdl, L.shape) : cudaErrorInvalidValue;
     return dense_tiles_f<kNVFP4>(m, x16, ldx, y, ldy, ncap, n_live, stream, pdl, L.shape);
 }
 
 cudaError_t prod_rows_gated(const ProdMatrix& m, const uint16_t* x16, int ldx, float* y, int ldy, int ncap,
                             const int* n_live, cudaStream_t stream, bool pdl, const RowGate& gate) {
     if (!valid(m) || !x16 || !y || ncap <= kMaxRows || ldx < m.K || ldx % 8 || ldy < m.M) return cudaErrorInvalidValue;
-    if (!gate.done || !gate.exits || gate.nwords < 1) return cudaErrorInvalidValue;
+    if (!gate.done || !gate.exits || gate.nwords < 1 || m.fmt == WFmt::int4) return cudaErrorInvalidValue;
     if (m.fmt == WFmt::nvfp4) switch (m.chains) {   // dense_w4's out_proj (the default NVFP4 tile shape, 64 x 128)
         case 1: return gated_tiles_c<kNVFP4, 1>(m, x16, ldx, y, ldy, ncap, n_live, stream, pdl, gate);
         case 2: return gated_tiles_c<kNVFP4, 2>(m, x16, ldx, y, ldy, ncap, n_live, stream, pdl, gate);

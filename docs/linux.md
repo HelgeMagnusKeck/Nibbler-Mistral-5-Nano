@@ -124,7 +124,12 @@ setting.
 **Stopping.** `nibbler` stops cleanly on SIGINT (Ctrl+C), SIGTERM (`stop-nibbler.sh`, `systemctl --user stop`) and
 SIGHUP (the terminal went away): it ends the running requests and exits with 0. `stop-nibbler.sh` leaves a server
 that is working on requests unless `--force` is given, sends SIGTERM, and kills the process if it has not ended after
-15 s. Exit code 1 is an error at start, 2 a wrong option.
+15 s. Then it waits until the memory the server held is free again, 60 s at most (`--mem-wait <seconds>`, `0`: not at
+all), and says how long that took: in another engine's two-Spark setup (with Docker) the memory took 30-60 s to come
+back after a server ended, and a start before that would plan with less. It waits for what `nibbler --plan` counts
+for a running server: the device block and the pinned memory the server names in `/health`, and the rest of its own
+RAM; 9 parts in 10 of it back count as free, since other programs move the figure too. Exit code 1 is an error at
+start, 2 a wrong option.
 
 **Uninstall.** `~/.local/share/nibbler/uninstall.sh` stops the server, removes the service and the program, and asks
 whether to keep the model files (kept by default; `--remove-models`, `--keep-models`). A model folder of your own is
@@ -394,6 +399,14 @@ What to look at:
   benchmark, so they do not compare one to one with the laptop's.
 - **Staying awake.** A DGX Spark without a monitor, at the login screen, may suspend after about 20 minutes
   (reported by users): switch that off in the system's power settings if the server should stay reachable.
+- **Kernel page compaction.** In another engine's two-Spark setup (vLLM), the kernel's proactive compaction stalled
+  the server for 4-5 s about every 37 s, about a tenth of its throughput; `vm.compaction_proactiveness=0` turned it
+  off. Whether it touches Nibbler is not known yet. `spark-check.py` prints the current value (the kernel's default is
+  20); `sudo sysctl -w vm.compaction_proactiveness=0` sets 0 until the next boot, a file in `/etc/sysctl.d/` for
+  good. Neither the installer nor the scripts change it.
+- **The page cache.** The side file goes through the page cache twice at the start (its hash, then its matrices);
+  the server then drops it from the cache (`POSIX_FADV_DONTNEED`), as the loader does with the checkpoint's blocks,
+  so the 0.76 GB do not stay there.
 - **Building there.** DGX OS's own GCC is 13; `build.sh` uses `g++-14` (`sudo apt install g++-14`), which is what
   the project builds and tests with. One user built it with GCC 13.3 too (`NIBBLER_CXX=g++ bash build.sh ...`). A program built
   on the laptop runs on the Spark: the laptop's CPU features are a subset of the Spark's (same chip).

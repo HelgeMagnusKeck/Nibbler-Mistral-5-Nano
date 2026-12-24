@@ -10,6 +10,8 @@
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
 #else
+#include <fcntl.h>
+
 #include "src/engine/sha256_linux.h"
 #endif
 
@@ -2855,6 +2857,11 @@ Result<void> Core::Impl::convert_stage2() {
         }
     }
     FP4_TRY(stream.sync());
+#ifndef _WIN32
+    // The side file went through the page cache twice (the hash, then the matrices above) and nothing reads it again:
+    // out of the cache with it, 0.76 GB that on a DGX Spark the GPU's own allocations would first have to win back.
+    if (w4_fp) ::posix_fadvise(::fileno(w4_fp), 0, 0, POSIX_FADV_DONTNEED);
+#endif
     if (w4_fp) std::fclose(w4_fp), w4_fp = nullptr;
     w4_index.reset();
     if (w4_count || w4_kept)   // also without verbose (gate_run): the variant and its bytes belong in every log

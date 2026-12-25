@@ -10,7 +10,8 @@
 // stop, no call is lost and no stray [TOOL_CALLS] text appears. A [TOOL_CALLS] in the thinking of a forced reply or of
 // one without tools is thinking text, and a call that went out as text keeps the text around it. After such a call
 // the engine stands where the parser stands (lever 70, RequestSpec::text_call): the stop waits for the second call
-// the client would get, in one pass, and a thinking the text call came from keeps its budget.
+// the client would get, in one pass, and a thinking the text call came from keeps its budget. Arguments whose quotes
+// lack their backslashes (fake:args=quotes) come out mended on all three, unless the cap cut them.
 #include <functional>
 
 #include "src/chat/chat.h"
@@ -31,6 +32,8 @@ struct Clock {
 };
 
 std::string q(std::string_view s) { return dump(json::Value::string(s)); }
+
+const std::string kMended = R"({"product": "a \"fake\" one"})";   // what fake:args=quotes comes to
 
 constexpr std::string_view kSchema = R"({"type": "object", "properties": {"product": {"type": "string"}}, "required": ["product"]})";
 
@@ -62,7 +65,7 @@ const std::string kOne = tools(Family::chat, {"get_stock"});
 struct Reply {
     int status = 0;
     std::string names, finish, content, body;
-    std::string args;              // the first call's arguments (Chat Completions)
+    std::string args;              // the first call's arguments (Messages without streaming: the input object's JSON)
     std::string reasoning;         // the thinking (Chat Completions)
     int64_t completion = -1;       // usage's completion_tokens (Chat Completions)
     int64_t reasoning_tokens = -1; // usage's output_tokens_details.reasoning_tokens (Responses)
@@ -116,6 +119,9 @@ Reply ask(Rig& rig, Family family, const std::string& fields, bool stream) {
                 const std::string_view type = e["type"].as_string();
                 if (type == "content_block_start" && e["content_block"]["type"].as_string() == "tool_use")
                     add_name(x.names, e["content_block"]["name"].as_string());
+                else if (type == "content_block_delta" && e["delta"]["type"].as_string() == "input_json_delta" &&
+                         x.names.find(',') == std::string::npos)
+                    x.args += e["delta"]["partial_json"].as_string();
                 else if (type == "content_block_delta" && e["delta"]["type"].as_string() == "text_delta")
                     x.content += e["delta"]["text"].as_string();
                 else if (type == "message_delta")
@@ -124,7 +130,10 @@ Reply ask(Rig& rig, Family family, const std::string& fields, bool stream) {
         } else {
             const J b(r.body);
             for (const json::Value& block : b["content"].items()) {
-                if (block["type"].as_string() == "tool_use") add_name(x.names, block["name"].as_string());
+                if (block["type"].as_string() == "tool_use") {
+                    if (x.names.empty()) x.args = dump(block["input"]);
+                    add_name(x.names, block["name"].as_string());
+                }
                 if (block["type"].as_string() == "text") x.content += block["text"].as_string();
             }
             x.finish = b["stop_reason"].as_string();
@@ -132,17 +141,22 @@ Reply ask(Rig& rig, Family family, const std::string& fields, bool stream) {
     } else {
         const auto read_output = [&](const json::Value& output) {
             for (const json::Value& item : output.items()) {
-                if (item["type"].as_string() == "function_call") add_name(x.names, item["name"].as_string());
+                if (item["type"].as_string() == "function_call") {
+                    if (x.names.empty()) x.args = item["arguments"].as_string();
+                    add_name(x.names, item["name"].as_string());
+                }
                 if (item["type"].as_string() == "message")
                     for (const json::Value& part : item["content"].items()) x.content += part["text"].as_string();
             }
         };
         if (stream) {   // the calls as they open, the rest from the final response object
-            std::string opened;
+            std::string opened, pieces;
             each_event(r.body, [&](const J& e) {
                 const std::string_view type = e["type"].as_string();
                 if (type == "response.output_item.added" && e["item"]["type"].as_string() == "function_call")
                     add_name(opened, e["item"]["name"].as_string());
+                else if (type == "response.function_call_arguments.delta" && opened.find(',') == std::string::npos)
+                    pieces += e["delta"].as_string();
                 else if (type == "response.completed" || type == "response.incomplete") {
                     read_output(e["response"]["output"]);
                     x.finish = e["response"]["status"].as_string();
@@ -151,6 +165,7 @@ Reply ask(Rig& rig, Family family, const std::string& fields, bool stream) {
                 }
             });
             if (opened != x.names) x.names = "streamed '" + opened + "', final '" + x.names + "'";
+            if (pieces != x.args) x.args = "streamed '" + pieces + "', final '" + x.args + "'";
         } else {
             const J b(r.body);
             read_output(b["output"]);
@@ -488,7 +503,8 @@ void test_tool_rules(const text::Tokenizer& tok) {
             std::string want_args;
         };
         const Case cases[] = {{"a bare value", "fake:args=scalar", "42"},
-                              {"broken JSON", "fake:args=broken", R"({"product": "fake",})"}};
+                              {"broken JSON", "fake:args=broken", R"({"product": "fake",})"},
+                              {"JSON with quotes that lack their backslashes (mended)", "fake:args=quotes", kMended}};
         for (const Case& c : cases) {
             for (int named = 0; named < 2; ++named) {
                 for (const Family f : families) {
@@ -507,12 +523,12 @@ void test_tool_rules(const text::Tokenizer& tok) {
                         // Messages' answer without streaming has no tool_use whose input is no JSON object: the call is
                         // the model's text there, and the answer ends as one without calls (writers.cpp); its stream
                         // shows the call as it was written.
-                        const bool text = f == Family::messages && !stream;
+                        const bool text = f == Family::messages && !stream && c.want_args != kMended;
                         ++requests;
                         expect(x.status == 200 && x.names == (text ? "" : "get_stock") &&
                                    x.finish == (text ? answered(f) : called(f)) &&
                                    x.content == (text ? "[TOOL_CALLS]get_stock[ARGS]" + c.want_args : std::string()) &&
-                                   (f != Family::chat || x.args == c.want_args),
+                                   (text || x.args == c.want_args),
                                "tool rules: one call whose arguments are %s (%s, %s%s): calls '%s', arguments '%s', end %s, "
                                "text '%s': %s",
                                c.what, named ? "named" : "one call", family_name(f), stream ? ", streamed" : "", x.names.c_str(),
@@ -593,6 +609,7 @@ void test_tool_rules(const text::Tokenizer& tok) {
             bool json;
         };
         const Case cases[] = {{"broken JSON", " fake:args=broken", R"({"product": "fake",})", false},
+                              {"JSON with quotes that lack their backslashes (mended)", " fake:args=quotes", kMended, true},
                               {"JSON", "", R"({"product": "fake"})", true}};
         for (const Case& c : cases) {
             for (const Family f : families) {
@@ -607,7 +624,7 @@ void test_tool_rules(const text::Tokenizer& tok) {
                     ++requests;
                     expect(x.status == 200 && x.names == (text ? "" : "get_stock") && x.finish == (text ? answered(f) : called(f)) &&
                                x.content == (text ? "[TOOL_CALLS]get_stock[ARGS]" + c.want_args : std::string()) &&
-                               (f != Family::chat || x.args == c.want_args) && ps.size() == 1 && !ps[0].stopped_at_call,
+                               (text || x.args == c.want_args) && ps.size() == 1 && !ps[0].stopped_at_call,
                            "tool rules: one call written name{...} without [ARGS], %s (%s%s): calls '%s', arguments '%s', end %s, "
                            "text '%s', %zu passes, the engine's stop %s: %s",
                            c.what, family_name(f), stream ? ", streamed" : "", x.names.c_str(), x.args.c_str(), x.finish.c_str(),
@@ -661,18 +678,62 @@ void test_tool_rules(const text::Tokenizer& tok) {
                        x.body.c_str());
             }
         }
-        for (int stream = 0; stream < 2; ++stream) {
+        for (int stream = 0; stream < 4; ++stream) {
+            const bool quotes = stream >= 2;
             std::string salt;
             const Reply x = ask(rig, Family::chat,
-                                user(Family::chat, "Stock, price and delivery. fake:calls=3 fake:args=broken") + ", " +
-                                    brief(Family::chat) + ", " + kThree + ", " + one_call(Family::chat, salt),
+                                user(Family::chat, std::string("Stock, price and delivery. fake:calls=3 fake:args=") + (quotes ? "quotes" : "broken")) +
+                                    ", " + brief(Family::chat) + ", " + kThree + ", " + one_call(Family::chat, salt),
+                                stream % 2 != 0);
+            ++requests;
+            expect(x.status == 200 && x.names == "get_stock" && x.args == (quotes ? kMended : R"({"product": "fake",})") &&
+                       x.finish == "tool_calls" && x.content.empty(),
+                   "tool rules: one call whose arguments are broken JSON%s, the engine ignoring one_call (%s): calls '%s', "
+                   "arguments '%s', end %s, text '%s'",
+                   quotes ? " (mended)" : "", stream % 2 ? "streamed" : "plain", x.names.c_str(), x.args.c_str(), x.finish.c_str(),
+                   x.content.c_str());
+        }
+    }
+    {
+        // i. Arguments whose quotes lack their backslashes, where the reply goes on: the next call of the reply (auto,
+        // required), and the end of the reply (the only call). Cut by the cap they stay as the model wrote them.
+        Rig rig(tok, fo);
+        for (const Family f : families) {
+            for (int required = 0; required < 2; ++required) {
+                for (int calls = 1; calls <= 2; ++calls) {
+                    for (int stream = 0; stream < 2; ++stream) {
+                        const std::string choice = !required                ? ""
+                                                   : f == Family::messages ? R"(, "tool_choice": {"type": "any"})"
+                                                                            : R"(, "tool_choice": "required")";
+                        const Reply x = ask(rig, f,
+                                            user(f, "Stock and price. fake:args=quotes fake:calls=" + std::to_string(calls)) + ", " + brief(f) +
+                                                ", " + tools(f, {"get_stock", "get_price", "get_delivery"}) + choice,
+                                            stream != 0);
+                        ++requests;
+                        expect(x.status == 200 && x.names == (calls == 1 ? "get_stock" : "get_stock,get_price") && x.finish == called(f) &&
+                                   x.args == kMended && x.content.empty(),
+                               "tool rules: %d call(s), the first with quotes that lack their backslashes (%s, %s%s): calls '%s', "
+                               "arguments '%s', end %s, text '%s': %s",
+                               calls, required ? "required" : "auto", family_name(f), stream ? ", streamed" : "", x.names.c_str(),
+                               x.args.c_str(), x.finish.c_str(), x.content.c_str(), x.body.c_str());
+                    }
+                }
+            }
+        }
+        std::vector<int32_t> cut;
+        tok.encode_with_special(R"([TOOL_CALLS]get_stock[ARGS]{"product": "a "fake" o)", cut);
+        for (int stream = 0; stream < 2; ++stream) {
+            const Reply x = ask(rig, Family::chat,
+                                user(Family::chat, "Stock. fake:args=quotes") + R"(, "reasoning_effort": "low", "max_tokens": )" +
+                                    std::to_string(cut.size()) + ", " + kThree,
                                 stream != 0);
             ++requests;
-            expect(x.status == 200 && x.names == "get_stock" && x.args == R"({"product": "fake",})" && x.finish == "tool_calls" &&
-                       x.content.empty(),
-                   "tool rules: one call whose arguments are broken JSON, the engine ignoring one_call (%s): calls '%s', "
-                   "arguments '%s', end %s, text '%s'",
-                   stream ? "streamed" : "plain", x.names.c_str(), x.args.c_str(), x.finish.c_str(), x.content.c_str());
+            const std::string_view wrote = R"({"product": "a "fake" one"})";
+            // without streaming a call the cap cut is left out, whatever its arguments (generate.cpp)
+            const bool shown = stream ? x.names == "get_stock" && x.args.size() > 18 && wrote.starts_with(x.args) : x.names.empty();
+            expect(x.status == 200 && x.finish == "length" && shown,
+                   "tool rules: quotes that lack their backslashes, cut by the cap (%s): calls '%s', arguments '%s', end %s: %s",
+                   stream ? "streamed" : "plain", x.names.c_str(), x.args.c_str(), x.finish.c_str(), x.body.c_str());
         }
     }
 

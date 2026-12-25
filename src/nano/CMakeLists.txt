@@ -12,6 +12,7 @@ add_library(fp4_nano STATIC
     sample_dev.cu
     engine.cpp
     kv_pool.cpp
+    disk_store.cpp
     generate.cpp
     expert.cu
     convert.cu
@@ -44,6 +45,7 @@ add_library(fp4_nano STATIC
     engine.h
     ctx_fit.h
     kv_pool.h
+    disk_store.h
     generate.h
 )
 target_link_libraries(fp4_nano PUBLIC fp4_load fp4_kern_prod fp4_kern_gdp fp4_kern_dsa fp4_json fp4_text CUDA::cudart_static)

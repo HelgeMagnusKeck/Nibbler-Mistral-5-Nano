@@ -20,9 +20,11 @@ enum class EventKind : uint8_t {
     content,      // text: a piece of the answer (trailing white space held back; dropped when a call follows)
     tool_start,   // a call opens: text is the function's name (white space stripped), final once [ARGS] arrived
     tool_args,    // text: the next piece of the call's arguments as the model writes them (JSON text); all pieces
-                  // joined equal tool_end's text
+                  // joined equal tool_end's text. Behind a quote that cannot be right none comes until the call is over
     tool_end,     // the call is over: text is its arguments, the first complete JSON value as written ("{}" when
-                  // empty; the stripped text when it is no JSON). Sent as soon as that value is complete.
+                  // empty). Sent as soon as that value is complete. Arguments that are no JSON because of misplaced
+                  // backslashes: mended (mend.h) if there is one way to read them; else, and whatever else is wrong,
+                  // the stripped text as written.
     end,          // the reply is over: `reason` says why
 };
 
@@ -64,12 +66,13 @@ public:
     Parser& operator=(const Parser&) = delete;
 
     // A new reply. A reply always starts as answer text (the model opens [THINK] itself): `thinking` is kept for the
-    // server's sake and changes nothing; calls are read without the tools' schemas. `tools` (they must outlive the
-    // reply) and `unknown` decide which calls are text: such a call goes out as the text the model wrote, white space
-    // before it included ("[TOOL_CALLS]" + the name as written + "[ARGS]" when there was one), and the reply goes on
-    // where it was, in the answer or in the thinking, as if the [TOOL_CALLS] had opened nothing; it does not count as
-    // a call. `think_calls` false: a [TOOL_CALLS] in the thinking is thinking text (the request forces its call after
-    // the thinking: tool_choice required or named); with no tools and Unknown::text it is text anyway.
+    // server's sake and changes nothing. `tools` must outlive the reply, their schemas too (mend.h reads broken
+    // arguments with them). `tools` and `unknown` decide which calls are text: such a call goes out as the text the
+    // model wrote, white space before it included ("[TOOL_CALLS]" + the name as written + "[ARGS]" when there was one),
+    // and the reply goes on where it was, in the answer or in the thinking, as if the [TOOL_CALLS] had opened nothing;
+    // it does not count as a call. `think_calls` false: a [TOOL_CALLS] in the thinking is thinking text (the request
+    // forces its call after the thinking: tool_choice required or named); with no tools and Unknown::text it is text
+    // anyway.
     void reset(bool thinking, std::span<const ToolSpec> tools, Unknown unknown = Unknown::call, bool think_calls = true);
 
     // One generated token. `out` is cleared and receives the token's events; their text stays valid until the next

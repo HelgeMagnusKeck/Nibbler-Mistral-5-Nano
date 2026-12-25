@@ -104,6 +104,11 @@ struct Layer {
     // its pending rows (the replay has read them by then).
     uint16_t* stage = nullptr;  int ld_stage = 0;
     const Pend* pend = nullptr;
+    // Row arrivals for a4_follow (prompt forms only, with out16; null: none): once head h's 64 values of row r are in
+    // out16, done[r] += 1 (release, GPU scope), so a row is complete at kHeads. The split kernel counts a tile's rows
+    // when its gated-norm warp starts the next tile's (the stores have long landed, so the fence has little to wait for),
+    // the last tile's at its end. Every word of the launch's rows must be 0 at its start: a4_follow sets them back.
+    unsigned* done = nullptr;
 };
 
 // One sequence of a prompt launch: rows row0 .. row0 + nrows - 1 are consecutive tokens of the sequence whose state
@@ -145,5 +150,20 @@ cudaError_t prompt(const Layer& L, const Seq* seqs, int max_seqs, cudaStream_t s
 cudaError_t prompt_split(const Layer& L, const Seq* seqs, int max_seqs, cudaStream_t s, bool pdl = true);
 cudaError_t prompt_cta(const Layer& L, const Seq* seqs, int max_seqs, cudaStream_t s, bool pdl = true);
 cudaError_t window(const Layer& L, const Seq* seqs, int max_seqs, const int32_t* row_out, cudaStream_t s, bool pdl = true);
+
+// a4_follow (src/nano lever 47's GDP half): the A4 rows of a prompt launch's out16 rows, as kern/prod's prod_a4_quantize
+// writes them (prod.h: a4_row_bytes(kOut) bytes at q + r * ldq, unit u[r]; ldq >= 1,728, ldq % 16 == 0), each row while
+// the launch still runs. Launch it on the prompt launch's stream right after it (prompt, prompt_split or prompt_cta,
+// with Layer::done = done), with the same seqs and max_seqs and no other work in between. With pdl it starts once every
+// CTA of the prompt launch has started (they trigger at their start), so it never takes an SM the prompt launch still
+// needs; each of its CTAs (one warp) takes every ctas-th row of the launch (sequences in table order), waits until
+// done[r] == kHeads (relaxed polls with a growing sleep, then an acquire fence), quantizes the row and sets done[r]
+// back to 0. Every CTA executes griddepcontrol.wait before it exits, so it completes after the prompt launch (its
+// state stores included). Without pdl it runs after the prompt launch: the same bytes. The overlap needs a CUDA graph:
+// launched on a stream (eagerly) the follower starts only when the prompt launch has ended, PDL or not (nsys, this
+// machine, 2026-12-24), so src/nano captures the two into a graph per launch. ctas: 0 = 48; smem: dynamic shared memory
+// per CTA (none used; -1 = default: 4 KB, so beside a split CTA's 91,568 B one fits per SM).
+cudaError_t a4_follow(const uint16_t* out16, int ld_out16, uint8_t* q, int ldq, float* u, unsigned* done, const Seq* seqs,
+                      int max_seqs, cudaStream_t s, bool pdl = true, int ctas = 0, int smem = -1);
 
 }   // namespace fp4::gdp

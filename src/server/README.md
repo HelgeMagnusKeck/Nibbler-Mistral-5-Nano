@@ -56,8 +56,8 @@ which the engine would write until it saw the cancel, out of the conversation ca
 continues the cached conversation instead of re-reading the prompt's last chunk. The server follows the same reading
 (generate.cpp) and decides what that `[TOOL_CALLS]` means; it never reaches the parser as a call of its own:
 - While a call the client gets is open (`Parser::call_open`: its arguments no complete JSON value yet, a bare value,
-  broken JSON, `name{...}` without `[ARGS]`), the call ends there as written; after a complete one the reply has
-  already ended.
+  broken JSON, `name{...}` without `[ARGS]`), the call ends there, its arguments as written or mended where only
+  backslashes are misplaced (`src/chat/README.md`); after a complete one the reply has already ended.
 - After calls that went out as text (`--unknown-calls-as-text`, a name no client could offer), it opens the first call
   the client gets, and the engine writes on through it (lever 70; until then the engine stopped there and one more pass
   went on from it). It is held until the next id comes.
@@ -145,10 +145,11 @@ Beyond the route table (S14 2.2, 2.8):
   behaviour); the Parser decides it (`chat::Unknown`), and calls after such text keep their client indexes 0, 1, ...
   Under `tool_choice` required or named, and without tools, a `[TOOL_CALLS]` in the thinking is thinking
   (`RequestSpec::think_calls`): the thinking goes on, its budget counts it, and the call must still come after it. A
-  Messages answer without streaming gives a call whose arguments are no JSON object (`42`, broken JSON) as a text block
-  with the model's text (a `tool_use` input must be an object), and says `stop_reason` `tool_use` only when a `tool_use`
-  block remains (else `end_turn`). How many calls: `tool_choice` required means at least one, the model may write more
-  (vLLM's grammar for it allows a list); a named choice gets one, and the reply ends after it (`tool_calls`), as Basalt;
+  Messages answer without streaming gives a call whose arguments are no JSON object (`42`, JSON that is broken and not
+  mended by the parser, `src/chat/README.md`) as a text block with the model's text (a `tool_use` input must be an
+  object), and says `stop_reason` `tool_use` only when a `tool_use` block remains (else `end_turn`). How many calls:
+  `tool_choice` required means at least one, the model may write more (vLLM's grammar for it allows a list); a named
+  choice gets one, and the reply ends after it (`tool_calls`), as Basalt;
   `parallel_tool_calls: false` (chat and Responses; Anthropic's `tool_choice.disable_parallel_tool_use`, which the
   Messages dialect turns into it) ends the reply when the first call's arguments are complete, and the engine stops at
   the second call's `[TOOL_CALLS]` (`RequestSpec::one_call`, above; calls that went out as text do not count). Each must
@@ -321,6 +322,16 @@ of starting with M and saying so; for clients set up for a fixed length. The fre
 less the pinned host memory and 4 GiB more on unified memory (the DGX Spark), as before elsewhere (src/nano README
 "Context").
 
+`--kv-disk-dir DIR`, `--kv-disk-gib G` (2026-12-25, src/nano LEVERS 65, default off): a clean stop writes the cached
+conversations to DIR (at most G GiB, default 8, the most recently used first), and after a restart a request that
+continues one reads it back into a slot instead of reading the whole prompt; the same tokens (src/nano README
+"Conversations kept across a restart"). It stores what users wrote, so it is never on unasked; the server makes DIR
+readable by the current user alone (Windows: a protected DACL with that user only, on the folder when it makes it and
+on every file; Linux: mode 0700 and 0600). A clean stop is Ctrl+C, SIGTERM (Linux), or on Windows the named event
+`Local\nibbler-stop-<pid>`, which any program of the same logon session can set (there from the moment the server
+listens); killing the process or closing its console window writes nothing. `start-nano.ps1 -KvDiskDir DIR
+[-KvDiskGib G]`.
+
 Model files: the checkpoint folder holds `tekken.json` (the tokenizer) and, for the real engine, `params.json` and the
 weights. `--models DIR` or `--model-dir DIR`: DIR is the checkpoint, or holds it as `mistral-5-nano\` or
 `Mistral-5-Nano-95B-A7B-Preview\`. Without them: `NIBBLER_MODEL_DIR`, else `<exe dir>\..\models` (same two names),
@@ -403,7 +414,8 @@ bluescreens this Surface), waits until `/health` answers and records the server'
 `%TEMP%\nibbler-nano-<port>.json`. A port in use by anything else is left alone (nothing started). `-Trunk8`,
 `-Head8`, `-Slots n`, `-Ctx n`, `-Port n`, `-Listen`, `-ApiKey`, `-Fake` (tests: the fake engine, no GPU).
 `stop-nano.ps1 [-Port n] [-Force]` stops only that recorded process (PID, start time and path must match) and its
-window, and leaves a server with running requests alone without `-Force`. Both run in Windows PowerShell 5.1 and pwsh 7.
+window, and leaves a server with running requests alone without `-Force`. It asks for the clean stop first (the event
+`Local\nibbler-stop-<pid>`) and kills the process only if it has not ended in 30 s. Both run in Windows PowerShell 5.1 and pwsh 7.
 
 ## Start and stop the Qwen server (`tools/start-nibbler.ps1`, `tools/stop-nibbler.ps1`, from the Qwen repository)
 
@@ -486,8 +498,9 @@ opening gets the rest of that call. Directives in the prompt text: `fake:tokens=
 `fake:think=N`, `fake:thinkend` (the thinking ends with `</s>`), `fake:loop` (one token forever inside the thinking),
 `fake:calls=N` (N calls, to the first N tools, wrapping), `fake:callto=NAME` (the first call to NAME, a tool or not;
 letters, digits, `_`, `-`, `.`), `fake:args=scalar` / `fake:args=broken` (the first call's arguments are `42`, or JSON
-with a trailing comma), `fake:strayargs` ("Plan:" and an `[ARGS]` before the first call), `fake:noargs` (the first
-call written `name{...}` without `[ARGS]`), `fake:thinkcall=NAME` (the thinking opens with `[TOOL_CALLS]NAME[ARGS]{}`).
+with a trailing comma), `fake:args=quotes` (they are `{"product": "a "fake" one"}`, the inner quotes without their
+backslashes), `fake:strayargs` ("Plan:" and an `[ARGS]` before the first call), `fake:noargs` (the first call written
+`name{...}` without `[ARGS]`), `fake:thinkcall=NAME` (the thinking opens with `[TOOL_CALLS]NAME[ARGS]{}`).
 It honours `RequestSpec::one_call` and `think_calls` as the Nano engine does (`seen()` records both, the request's
 id, its tokens written and whether it ended at the one-call stop; `FakeOptions::ignore_one_call` ignores one_call as
 an engine may), and a prompt that ends with `[TOOL_CALLS]` gets the plan's next call (the turn's calls after its last
@@ -595,7 +608,7 @@ batch of the engine's ids).
   conversation sent back as written resumes at the ideal point and counts nothing; a retry counts nothing; an edited
   earlier assistant turn counts one divergence at its first changed token; another conversation sharing the opening
   counts nothing; `/metrics` shows the counters.
-- toolrules (`tool_rules_tests.cpp`, GitHub issue #8, 259 checks): how many calls a reply gets, with the FakeEngine
+- toolrules (`tool_rules_tests.cpp`, GitHub issue #8, 305 checks): how many calls a reply gets, with the FakeEngine
   writing three (`fake:calls=3`): on chat, `tool_choice` auto / required / named against `parallel_tool_calls`
   true / false / null / absent and one tool or several, at effort low and high (the thinking first), plain and
   streamed, with the server's passes and with the engine's ThinkControl, and that `one_call` reaches the engine; on
@@ -613,6 +626,9 @@ batch of the engine's ids).
   - First-call arguments that are no JSON (`fake:args=scalar`, `fake:args=broken`), also under a named choice: the
     call as written, no second one (the engine's stop used); on Messages without streaming the model's text and
     `end_turn`.
+  - Arguments whose quotes lack their backslashes (`fake:args=quotes`, pull request #17): mended on all three APIs,
+    plain and streamed, as the only call, before a second one, under `required`, a named choice and one call at most,
+    with and without `[ARGS]`; cut by the cap as the model wrote them.
   - An `[ARGS]` in the text before the call (`fake:strayargs`): the text, then the call, in one pass.
   - A first call written `name{...}` without `[ARGS]` (`fake:noargs`, JSON and broken JSON): cut by the server at the
     second call's `[TOOL_CALLS]`, the engine's stop unused.

@@ -26,6 +26,10 @@
 #                                      per layer and token: more context per slot; --kv8)
 #   start-nano.ps1 -KvPool             the attention caches as one pool for all slots (--kv-pool; the same tokens): a long
 #                                      request takes what short ones leave, idle conversations give theirs back when full
+#   start-nano.ps1 -Best -KvDiskDir "$env:LOCALAPPDATA\Nibbler\kv-cache"  keep the cached conversations across a restart
+#                                      (--kv-disk-dir; off by default: it stores what users wrote; the folder is made
+#                                      readable by you alone): stop-nano.ps1 writes them, the first turn after a start
+#                                      reads its conversation back; -KvDiskGib N the most the folder holds (the server's 8)
 #   start-nano.ps1 -MoeSparse          the routed experts' w2 read only the hidden units in use (--moe-sparse)
 #   start-nano.ps1 -MoeSparse -NoExpertS2  their block scales as E4M3 bytes instead of 2-bit steps (--no-expert-s2;
 #                                      the same numbers, 4.6 GiB more memory, slower expert products)
@@ -74,6 +78,8 @@ param(
     [switch]$PromptMoe4,        # prompt chunks' routed experts on two-term FP4 rows (option, default off)
     [switch]$Kv8,               # attention K|V caches in FP8 (option, default off)
     [switch]$KvPool,            # attention caches as one pool shared by all slots (option, default off)
+    [string]$KvDiskDir = '',    # conversations kept across a restart: their folder (option, default off)
+    [double]$KvDiskGib = 0,     # with -KvDiskDir: the most it holds in GiB (0: the server's default, 8)
     [switch]$MoeSparse,         # routed experts' w2 over the hidden units in use (option, default off)
     [switch]$NoExpertS2,        # with -MoeSparse: the experts' scales as E4M3 bytes, not 2-bit steps (default: 2-bit)
     [switch]$PromptT4x2,        # with -Trunk4: prompt chunks' NVFP4 block linears on two-term FP4 rows (option, default off)
@@ -196,6 +202,10 @@ if ($KvPool) { $serverArgs += " --kv-pool" }
 if ($MoeSparse) { $serverArgs += " --moe-sparse" }
 if ($NoExpertS2) { $serverArgs += " --no-expert-s2" }
 if ($NoCache) { $serverArgs += ' --no-cache' }
+if ($KvDiskDir -and -not $Fake) {
+    $serverArgs += " --kv-disk-dir $(Q $KvDiskDir)"
+    if ($KvDiskGib -gt 0) { $serverArgs += ' --kv-disk-gib ' + $KvDiskGib.ToString([Globalization.CultureInfo]::InvariantCulture) }
+}
 if ($Fake) { $serverArgs = '--fake ' + $serverArgs }
 $title = "Nibbler Nano :$Port"
 # The window keeps the system and the display awake for as long as the server runs (2147483651 = ES_CONTINUOUS |
@@ -218,6 +228,7 @@ if ($PromptMoe4) { Write-Host "  prompt_moe4: the prompt's routed experts on two
 if ($PromptT4x2) { Write-Host "  prompt_t4x2: the prompt's NVFP4 block linears on two-term FP4 rows$(if (-not $Trunk4) { ' - needs -Trunk4, off without it' })" }
 if ($Kv8) { Write-Host "  kv8: FP8 K|V caches" }
 if ($KvPool) { Write-Host "  kv pool: one cache pool shared by all slots" }
+if ($KvDiskDir) { Write-Host "  conversations kept across a restart in $KvDiskDir$(if ($NoCache) { ' - needs the conversation cache, off without it' })" }
 if ($MoeSparse) { Write-Host "  moe_sparse: expert w2 over the hidden units in use$(if ($NoExpertS2) { ', E4M3 expert scales' } else { ', 2-bit expert scales' })" }
 if ($Mtp -gt 0) { Write-Host "  MTP: $(if ($MtpAuto) { "0..$Mtp drafts per round by their probability" } else { "$Mtp drafts per round" })$(if ($MtpHot -gt 0) { ", over $MtpHot hot ids" })" }
 if ($Copy -gt 0) { Write-Host "  copy drafts: up to $Copy per round$(if ($CopyWide -gt 0) { ", wide windows up to $CopyWide rows" })" }

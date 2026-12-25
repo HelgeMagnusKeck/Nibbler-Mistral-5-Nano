@@ -42,6 +42,7 @@ struct FakeOptions {
 //   fake:calls=N    N calls in the reply (also after a forced opening), to the offered tools in turn
 //   fake:callto=X   the first call names X (letters, digits, _ - and .), a tool the request need not offer, with {}
 //   fake:args=scalar | fake:args=broken   the first call's arguments are 42, or JSON with a trailing comma
+//   fake:args=quotes   the first call's arguments are {"product": "a "fake" one"}: the backslashes of its quotes lost
 //   fake:strayargs  "Plan:" and an [ARGS] (text: no call is open) before the first call
 //   fake:noargs     the first call written name{...} without [ARGS] (the parser's fallback form)
 //   fake:thinkcall=NAME  the thinking (when the model thinks) opens with a call to NAME, [TOOL_CALLS]NAME[ARGS]{}

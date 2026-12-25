@@ -26,7 +26,7 @@ By hand
 
      bin/nibbler --models ~/models/Mistral-5-Nano --port 8086 --slots 8 --ctx 262144 --trunk8 --head8 \
          --head-screen --prompt-a8 2 --prompt-moe4 --kv8 --moe-sparse --mtp 1 --mtp-hot 32768 \
-         --copy 32 --snapshots 3 --snap-stride 8192
+         --copy 32 --copy-wide 128 --snapshots 3 --snap-stride 8192
 
      The server answers on http://127.0.0.1:8086 with the OpenAI and Anthropic APIs. Ctrl+C stops it.
   Memory: the context is fitted to the memory free at start. On the DGX Spark, where the GPU and the programs share
@@ -39,6 +39,11 @@ By hand
   for 4-5 s about every 37 s; whether it does so to Nibbler is not known yet. The setting is in
   /proc/sys/vm/compaction_proactiveness (the kernel's default is 20); 0 turns it off until the next boot:
   sudo sysctl -w vm.compaction_proactiveness=0 (a file in /etc/sysctl.d/ keeps it). Nibbler leaves it as it is.
+  Conversations across a restart: --kv-disk-dir ~/.local/share/nibbler/kv-cache writes the cached conversations to
+  that folder when the server stops (Ctrl+C or SIGTERM) and reads one back when a request goes on with it, so the
+  first turn after a restart does not read the whole prompt again. It stores what users wrote, so it is off by
+  default; the server makes the folder and its files readable by you alone. --kv-disk-gib G is the most it holds
+  (default 8).
   Pictures given as http(s) URLs are downloaded by the server, from public addresses only: a URL that leads to
   this machine, the local network (10.x, 172.16-31.x, 192.168.x, 100.64-127.x), a link-local or metadata address
   (169.254.x) or other special addresses is refused, also by way of a name or a redirect. --image-fetch-private

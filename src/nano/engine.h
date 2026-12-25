@@ -38,6 +38,8 @@
 // shows such a client (earlier replies sent back without their thinking), else (a first reply) into an empty slot from
 // a copy of that snapshot, leaving the reply as written for a client that sends it back so. That client's next turn
 // goes on from there. A request that comes stops it after the piece in flight.
+// Disk store (option kv_disk_dir, lever 65, disk_store.h): the engine's end writes the idle conversations to files, a
+// later engine reads one back into a slot when a request goes on from it further than from anything the slots hold.
 #pragma once
 
 #include <cstdint>
@@ -160,6 +162,14 @@ struct EngineOptions {
     // back (least recently used first), and a reply that finds none left ends with finish reason length. The same
     // tokens otherwise. Option, default off.
     bool kv_pool = false;
+    // Lever 65 (README "Conversations kept across a restart"; server --kv-disk-dir, --kv-disk-gib): a folder where the
+    // engine's end writes the conversations its slots hold and the next engine reads one back from when a request goes
+    // on from it; the same tokens as without the restart. Empty: off, the default (it stores what users wrote). With
+    // cache only. kv_disk_gib: the most the folder holds, the most recently used first. version: the program's version,
+    // part of what a file must match (the kernels' bits may change with it).
+    std::string kv_disk_dir;
+    double kv_disk_gib = 8;
+    std::string version;
     uint64_t test_kv_pool = 0;           // tests, with kv_pool: the pool's bytes (0: what the fit leaves)
     uint64_t test_gpu_free = 0;          // tests: the free GPU memory to fit into (0: measured)
     // Tests: called on the launch thread with each request's drafts of a round (generated: its tokens so far, so draft

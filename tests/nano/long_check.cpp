@@ -57,7 +57,10 @@
 // prompt launches in the score budget's pieces on its own scratch, as before lever 26: Forward::dsa_big false) + 8192
 // (the routed branch of a prompt chunk after the mixer and the shared expert instead of beside them, as before lever
 // 57b: Forward::prompt_side false) + 16384 (with prompt_t4x2: lin()'s A4 pass in front of DSA wo instead of the attention
-// writing the A4 rows, lever 47: Forward::qcore4 false), e.g. 0,1,3,3,1,0 or 3,35,35,3; the mean per form.
+// writing the A4 rows, lever 47: Forward::qcore4 false) + 32768 (with prompt_t4x2: lin()'s A4 pass in front of GDP wo
+// instead of the follower beside the GDP core, lever 47's GDP half: Forward::qgdp4 false) + 65536 (no prompt chunk
+// as a graph, lever 94: Forward::prompt_graph_rows 0) + 131072 (every chunk as a graph), e.g. 0,1,3,3,1,0 or
+// 3,35,35,3; the mean per form.
 // --speed-lens L,L,..: read i is L[i mod count] tokens long instead of N - K (at most N - K), e.g. 4096,8192 with
 // --speed-forms 6,6,6,6: 4K and 8K reads in turns in one process (with NIBBLER_NANO_PROF_ROWS=1 each label's GPU time
 // per chunk size, src/nano README "Fixed costs of short reads"). --speed-pause S: S seconds idle before reads 1, 3,
@@ -66,7 +69,8 @@
 // first read follows its writing tests (what decode steps cost the next read).
 // --speed-split 1: each read of --speed-forms as one run() per chunk (the same chunks, logits only in the last), each
 // chunk timed on its own: the mean time per form of the chunk at positions 0, chunk, 2 chunk, .. (lever 57b).
-// --drift-form F: sections A to D with that form (bits 1, 2, 4, 16 and 16384 as above; default: the options as given).
+// --drift-form F: sections A to D with that form (bits 1, 2, 4, 16, 16384 and 32768 as above; default: the options as
+// given).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -398,6 +402,7 @@ int run(int argc, char** argv) {
         F.w2a4 = (drift_form & 4) != 0;
         F.qfuse = (drift_form & 16) == 0;
         F.qcore4 = (drift_form & 16384) == 0;
+        F.qgdp4 = (drift_form & 32768) == 0;
         std::printf("sections A to D: NVFP4 linears on %s rows, %s experts%s (--drift-form %d)\n", F.t4x2 && fo.prompt_t4x2 ? "A4" : "f16",
                     F.moe4 && fo.prompt_moe4 ? "A4" : "A16", F.moe4 && fo.prompt_moe4 && fo.moe_sparse ? F.w2a4 ? ", h A4" : ", h f16" : "",
                     drift_form);
@@ -675,6 +680,9 @@ int run(int argc, char** argv) {
         std::map<long long, std::vector<std::vector<double>>> tchunk;   // --speed-split: per form, per chunk index, its times
         std::map<long long, int> len_of;   // --speed-lens: the read length of each form's reads (the same for all of its reads)
         const int pf_keep = kern::place::prefetch();
+        const int pg_keep = F.prompt_graph_rows;
+        size_t free0 = 0, free1 = 0, total = 0;
+        (void)cudaMemGetInfo(&free0, &total);
         for (size_t fi = 0; fi < forms.size(); ++fi) {
             const int f = forms[fi];
             const int len = lens.empty() ? N - K : std::clamp(lens[fi % lens.size()], 2, N - K);
@@ -693,8 +701,10 @@ int run(int argc, char** argv) {
             F.dsa_big = (f & 4096) == 0;
             F.prompt_side = (f & 8192) == 0;
             F.qcore4 = (f & 16384) == 0;
-            // --speed-lens: a form's reads all have one length (the form's key carries it: form + 100,000 x length)
-            const long long key = lens.empty() ? f : f + 100000ll * len;
+            F.qgdp4 = (f & 32768) == 0;
+            F.prompt_graph_rows = (f & 65536) ? 0 : (f & 131072) ? chunk : pg_keep;
+            // --speed-lens: a form's reads all have one length (the form's key carries it: form + 100,000,000 x length)
+            const long long key = lens.empty() ? f : f + 100000000ll * len;
             len_of[key] = len;
             if (auto r = F.reset(); !r) return std::printf("FAIL reset: %s\n", r.error().message.c_str()), 1;
             if (pause_s > 0 && fi % 2 == 1) std::this_thread::sleep_for(std::chrono::duration<double>(pause_s));
@@ -719,25 +729,30 @@ int run(int argc, char** argv) {
                 if (auto r = F.run(std::span<const int32_t>(&ids[static_cast<size_t>(len + d)], 1), 1); !r)
                     return std::printf("FAIL decode: %s\n", r.error().message.c_str()), 1;
         }
-        F.t4x2 = F.moe4 = F.w2a4 = F.w1wide = F.qfuse = F.qread8 = F.dead_end = F.w1defer = F.qcore8 = F.dsa_cap = F.dsa_big = F.prompt_side = F.qcore4 = true;
+        F.t4x2 = F.moe4 = F.w2a4 = F.w1wide = F.qfuse = F.qread8 = F.dead_end = F.w1defer = F.qcore8 = F.dsa_cap = F.dsa_big = F.prompt_side = F.qcore4 =
+            F.qgdp4 = true;
+        F.prompt_graph_rows = pg_keep;
+        (void)cudaMemGetInfo(&free1, &total);
+        std::printf("E: prompt chunks as graphs so far: %lld updated, %lld built; GPU memory taken by these reads %.1f MiB\n",
+                    F.prompt_graph_updates, F.prompt_graph_builds, (static_cast<double>(free0) - static_cast<double>(free1)) / 1048576.0);
         kern::place::set_prefetch(pf_keep);
         kern::prod8g_tma_select(-1);
         std::map<long long, double> mean;
         for (const auto& [key, v] : t) {
-            const int f = static_cast<int>(key % 100000), len = len_of[key];
+            const int f = static_cast<int>(key % 100000000), len = len_of[key];
             double sum = 0;
             for (double x : v) sum += x;
             mean[key] = sum / static_cast<double>(v.size());
             std::string all;
             for (double x : v) all += std::format(" {:.0f}", len / x * 1000.0);
-            std::printf("E: form %d (%s, %s experts%s%s%s%s%s%s%s%s%s%s%s%s), %zu reads of %d tokens: mean %.0f ms (%.0f tok/s); tok/s%s\n", f,
+            std::printf("E: form %d (%s, %s experts%s%s%s%s%s%s%s%s%s%s%s%s%s), %zu reads of %d tokens: mean %.0f ms (%.0f tok/s); tok/s%s\n", f,
                         f & 1 ? "NVFP4 linears on A4 rows" : "NVFP4 linears on f16 rows", f & 2 ? "A4" : "A16",
                         (f & 2) && fo.moe_sparse ? (f & 4) ? (f & 8) ? ", h A4, w1 128 x 32" : ", h A4" : ", h f16" : "",
                         f & 16 ? ", quantization passes" : "", f & 32 ? ", no L2 prefetch" : "", f & 64 ? ", no TMA tiles" : "",
                         f & 128 ? ", int8 passes" : "", f & 256 ? ", no dead ends" : "", f & 512 ? ", w1 requantized at job end" : "",
                         f & 1024 ? ", wo int8 passes" : "", f & 2048 ? ", dsa ctx_cap whole context" : "",
                         f & 4096 ? ", dsa score-budget pieces" : "", f & 8192 ? ", routed after the mixer" : "",
-                        f & 16384 ? ", DSA wo A4 pass" : "", v.size(), len, mean[key],
+                        f & 16384 ? ", DSA wo A4 pass" : "", f & 32768 ? ", GDP wo A4 pass" : f & 65536 ? ", no graph" : f & 131072 ? ", graph at any size" : "", v.size(), len, mean[key],
                         len / mean[key] * 1000.0, all.c_str());
             if (auto it = tchunk.find(key); it != tchunk.end()) {
                 std::string per;

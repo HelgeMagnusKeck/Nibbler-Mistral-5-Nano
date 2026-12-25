@@ -7,7 +7,8 @@ Library target `fp4_chat` (standard library only; links `fp4_json` and `fp4_text
   tokenized on its own, control tokens by id), with the token range of every turn.
 - **Parser** (`parser.h`): the model's reply, fed one token id at a time, becomes events: reasoning text, answer text,
   tool calls (start, argument pieces, end) and the end of the reply. Markers are single control tokens, recognised by
-  id: `[THINK]` 34, `[/THINK]` 35, `[TOOL_CALLS]` 9, `[ARGS]` 32, `</s>` 2.
+  id: `[THINK]` 34, `[/THINK]` 35, `[TOOL_CALLS]` 9, `[ARGS]` 32, `</s>` 2. `mend.h` is its last step for a call whose
+  arguments a misplaced backslash broke.
 
 The rules are `docs/nano/11-chat.md`; this file says what is built, what was chosen where the rules leave room, and
 what the server must change. Tests: `tests/chat` (target `chat_tests`). Build: `build.cmd nanotext
@@ -33,10 +34,10 @@ for that reason and do nothing now; they are marked.
 
 | What | Meaning |
 |---|---|
-| `Parser(tok)`, `reset(thinking, tools, unknown, think_calls)` | One per generation, reused. `thinking` is ignored (a reply always starts as answer text), and calls are read without the tools' schemas (arguments are JSON as the model writes them). `unknown` says which calls are text: `call` (the default) none; `name_like` one to a name not in `tools` that is no tool name at all (`tool_name_like`: letters, digits, `_`, `-`, `.`, at most 128); `text` every one to a name not in `tools`. A text call comes out as the text the model wrote, where it stood (answer or thinking), and is no call (the indices of later calls skip it). `think_calls` false: a `[TOOL_CALLS]` in the thinking is thinking text (tool_choice required or named: the call comes after it); so it is when no call could be one (no tools, `unknown` text). |
+| `Parser(tok)`, `reset(thinking, tools, unknown, think_calls)` | One per generation, reused. `thinking` is ignored (a reply always starts as answer text). `tools` must outlive the reply: their names decide what is a call, their schemas which broken arguments can be mended (below); valid arguments are JSON as the model writes them, whatever the schema says. `unknown` says which calls are text: `call` (the default) none; `name_like` one to a name not in `tools` that is no tool name at all (`tool_name_like`: letters, digits, `_`, `-`, `.`, at most 128); `text` every one to a name not in `tools`. A text call comes out as the text the model wrote, where it stood (answer or thinking), and is no call (the indices of later calls skip it). `think_calls` false: a `[TOOL_CALLS]` in the thinking is thinking text (tool_choice required or named: the call comes after it); so it is when no call could be one (no tools, `unknown` text). |
 | `push(id, events)` | `events` is cleared and gets what the token produced; the views stay valid until the next call. Returns true on `</s>`. |
 | `finish(reason, events)` | The reply ends without `</s>` (`length`, `cancelled`): flushes held bytes, closes an open call, sends `end`. |
-| `Event` | `reasoning` / `content` (text), `tool_start` (text = the stripped name, sent when `[ARGS]` arrives), `tool_args` (the next piece of the arguments as written; all pieces joined equal `tool_end`'s text), `tool_end` (text = the arguments: the first complete JSON value, `{}` when empty, the stripped text when it is no JSON; sent as soon as the value is complete; `complete` false for a call cut by the cap, then `raw` = `"[TOOL_CALLS]name[ARGS]"` + the text written), `end` (`reason`). |
+| `Event` | `reasoning` / `content` (text), `tool_start` (text = the stripped name, sent when `[ARGS]` arrives), `tool_args` (the next piece of the arguments; all pieces joined equal `tool_end`'s text), `tool_end` (text = the arguments: the first complete JSON value as written, `{}` when empty; when they are no JSON, the mended text or the stripped text as written; sent as soon as the value is complete; `complete` false for a call cut by the cap, then `raw` = `"[TOOL_CALLS]name[ARGS]"` + the text written), `end` (`reason`). |
 | `finish_reason()` | `"length"` when cut by the cap (even with calls); `"tool_calls"` when it ended on `</s>` after a call (a text call is none); else `"stop"`. Also `ended()`, `in_thinking()`, `calls_complete()`, `call_cut()`, `call_open()` (a call's arguments have begun and hold no complete JSON value yet). |
 | `call_is_text(tok, tools, unknown, name)` | Lever 70: whether a call is text under `reset`'s `tools` and `unknown`, given the ids between its `[TOOL_CALLS]` and its `[ARGS]` (a parser of its own reads them); for the engine's call tracking (`RequestSpec::text_call`). |
 
@@ -72,13 +73,42 @@ no transition is its name as text; other control tokens are dropped without cutt
 unfinished character (U+FFFD). Trailing white space of reasoning and content is held until more text follows;
 reasoning's is dropped at its end, content's when a call starts. Arguments: leading white space skipped, strings and
 nesting tracked, the value checked with `src/json` when its last bracket closes; numbers and literals are held to the
-end and cut as Python's `raw_decode` cuts them. A quote inside an object member's string that the model wrote without
-its backslash gets one, and a backslash before the quote that ends such a string is dropped: what follows the quote
-decides (JSON has `,` `:` `}` or `]` there), so valid JSON is never changed; `raw` keeps the call as written. Linear in
-the reply (hostile cases in the tests). A call that is text
+end and cut as Python's `raw_decode` cuts them. Linear in the reply (hostile cases in the tests). A call that is text
 (reset's `unknown`) is decided when its name is complete (at `[ARGS]`, at a `{` without it, or at the call's end): the
 `[TOOL_CALLS]`, the name as written and its opener go out as text with the white space held before them, and the reply
 goes on in the state it had before the `[TOOL_CALLS]` (the arguments are text there, a later `[TOOL_CALLS]` a new call).
+
+**A misplaced backslash in the arguments** (`mend.h`, GitHub pull request #17). In a long string, a whole file say, the
+model now and then writes a quote without its backslash, or a backslash before the quote that ends the string or a key.
+The arguments are no JSON then, and the client has to refuse the call. A wrong mend would be worse: a call the client
+runs with a cut or changed text. So the rule is: one possible reading, or the text as the model wrote it.
+
+- *While the call streams.* The parser follows the quotes of a call to a tool that names its parameters
+  (`parameters.properties` not empty). A quote that ends a member's string must have a `,` or `}` behind it, one that
+  ends a key a `:`. At the first one that has neither, nothing more is sent (what went out before it is right in any
+  case), and the call waits for its end. An escaped quote is held back only where the string could be meant to end at it
+  (it would open a pair and stands behind a word) and only until the next character that is not white space shows that
+  it goes on; an escaped quote in a key until the key's end.
+- *At the call's end* (the next `[TOOL_CALLS]`, `</s>`, the server's cut after one call; not the cap or a cancel)
+  `mend_quotes` reads the whole text once, as the tool's schema describes it. A quote ends its string before the last
+  `}` of the call or before `, "name":` of a parameter the object may still get. If everything behind it is well-formed
+  as written, that settles it; if not, the parameter must be a required one whose `, "name":` comes no second time.
+  Every other quote is text and gets its backslash. The result goes out in one piece if it is JSON, has no parameter
+  twice and has all the required ones.
+- *In doubt, as written*: `"path": "say \"hi\", "text"` (a backslash too much, or the string's own quote missing?), a
+  number before the quote (`27\"`: inches), a folder's last backslash (`C:\\tmp\"`), a parameter the tool does not have,
+  a name of the tool's in a JSON text inside a string, quotes that do not pair up before the end, by their number or
+  because the last one looks like an opening one (`"a 5\" pipe, \"new\", "path"`: the quote behind `new` is the
+  partner of the one before it, and the string's own is missing).
+- *Not mended*: strings in lists, tools without named parameters, tools the request does not offer, anything else that
+  is wrong with the JSON, and a quote right before a `}` that closes the arguments' first bracket (`print("}")`): that
+  is a complete JSON value for the parser, which ends the call there and drops the rest, as before.
+
+Valid arguments go out byte for byte, complete at the same token; pieces that end in an escaped quote which could be the
+last may come a few tokens later (of source files as arguments 0.3 % of the tokens, at most 8 bytes). The memory it
+takes is the arguments' own (kept for `tool_end` anyway); nothing is allocated for a valid call. The look-ahead at the
+end is limited to 32 bytes per byte of text (and 1 MB for any), so no text makes it slow. The conversation cache holds
+what the model wrote: the next turn, which carries the mended call, is read again from the first mended quote on.
 
 ## Choices where Nibbler differs from mistral-common / vLLM
 
@@ -113,11 +143,13 @@ This machine, one pinned core, 2026-12-18 (`chat_tests speed`):
 | A 2 MB coding-agent conversation, 556,080 tokens, 2,223 segments | tokenizing the segments alone 22.1 ms; encode without cache 21.3 ms (no cost beyond tokenizing within noise); every segment cached 1.0 ms; resent with one more message 1.15 ms |
 | 20,000 calls, results in reverse order | 7.4 ms |
 | Parser | 5.9 M tokens/s on answer text, thinking and inside a call's JSON |
+| Parser, a call that could be mended (2026-12-25) | as fast as any other: 5.2 M tokens/s inside its JSON, 5.2 M in a call to a tool without named parameters, 5.2 M before there was a mend (means of 8 runs each, the builds in turn, other programs running) |
+| Broken arguments, 11 kinds built to make the look for a mend slow (quotes, names of parameters, brackets, keys and objects by the ten thousand) | linear: the reply and its mend together 0.02-0.2 us per token |
 | Hostile replies (8 kinds: an object left open then white space, nesting never closed, escapes in an open string, no JSON then text, a name without `[ARGS]`, empty calls, white-space runs) | linear: 4x the tokens took 4x the time in every kind |
 
 ## Tests
 
-`build\nanotext\bin\chat_tests.exe [model dir] [goldens] [encoder] [cases] [parser] [speed]` (about 2.5 s; model
+`build\nanotext\bin\chat_tests.exe [model dir] [goldens] [encoder] [cases] [parser] [mend] [speed]` (about 9 s; model
 dir default `NIBBLER_MODEL_DIR`, else `D:/Models/Mistral-5-Nano-95B-A7B-Preview`):
 
 - **goldens**: the six worked examples of 11-chat.md section 7 (`tools/nano/chat_examples.json`): text, ids and every
@@ -131,10 +163,20 @@ dir default `NIBBLER_MODEL_DIR`, else `D:/Models/Mistral-5-Nano-95B-A7B-Preview`
   characters, broken and partial JSON, `name{`, text after `</s>`, cut by the cap) must stream to its parsed values,
   with every call's streamed pieces equal to its final arguments.
 - **parser**: when tool_start and tool_end come, cut calls and `raw`, scalars as `raw_decode` reads them, held white
-  space, misplaced quotes, characters and markers, the forced opening, reset; text calls (each `unknown` mode, white space before and
+  space, characters and markers, the forced opening, reset; text calls (each `unknown` mode, white space before and
   after them, one in the thinking, the indices of the calls after one) and `think_calls`.
+- **mend** (`mend_tests.cpp`): a table of arguments and what must come of them, with and without `[ARGS]`; what is sent
+  when; the ends of a call (next call, server's cut, cap, cancel, every token); 20,000 random valid calls, byte for
+  byte; 30,000 of random pieces, where what comes out must be the text as written, or JSON that differs from it in
+  backslashes only; and about 5,000 calls per kind of mistake with this repository's sources as arguments, to four
+  tools (`SEED=n`: other places). A result that is JSON with another content than the model meant fails the test; 25
+  seeds had none. Of the calls with one backslash lost about 76 % come out right and 23 % as written, with every
+  backslash of a string lost 80 and 19 %, with one too many before a string's last quote 74 and 26 %, in a key 87 and
+  13 %; about 1 % of the first kind is cut at a `"}` as without the mend. For the tool with a path and a text, both
+  required, 88 % of the calls with one backslash lost come out right, and more of most other kinds. A call whose string
+  has lost its own last quote, alone or with a backslash, stays as written.
 - **speed**: the table above; fails if encoding costs 10 ms beyond tokenizing, the parser falls below 2 M tokens/s,
-  20,000 results take 0.5 s, or a hostile kind grows faster than linear.
+  20,000 results take 0.5 s, or a hostile kind (broken arguments among them) grows faster than linear.
 
 ## What the server must change (src/server, not edited here)
 

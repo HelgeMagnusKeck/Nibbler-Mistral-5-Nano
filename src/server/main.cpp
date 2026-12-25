@@ -3,7 +3,9 @@
 // Images: the image encoder (src/vision's Pixtral) before the engine, or the CPU fake with --fake; --no-vision leaves
 // it out. Video is refused. The Qwen engine's options (the Nibbler app passes them) are
 // accepted and ignored with one note line. On Linux the program is `nibbler`; SIGINT (Ctrl+C), SIGTERM (systemd, kill)
-// and SIGHUP (the terminal went away) stop it as Ctrl+C and a closed console do on Windows.
+// and SIGHUP (the terminal went away) stop it as Ctrl+C and a closed console do on Windows. Windows has no SIGTERM: a
+// program without the server's console (the App, the stop script) asks for the clean stop by setting the named event
+// Local\nibbler-stop-<pid>.
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -55,6 +57,14 @@ HANDLE g_quit = nullptr;
 BOOL WINAPI on_ctrl(DWORD) {
     SetEvent(g_quit);
     return TRUE;
+}
+
+// The clean stop asked for from outside (Windows' stand-in for SIGTERM): the requests end, the engine closes, and
+// with --kv-disk-dir the cached conversations are written first. A session-local name, so only programs of this
+// logon session can set it; null when it cannot be made (then only Ctrl+C and killing the process stop it).
+HANDLE make_stop_event() {
+    const std::wstring name = L"Local\\nibbler-stop-" + std::to_wstring(GetCurrentProcessId());
+    return CreateEventW(nullptr, TRUE, FALSE, name.c_str());
 }
 
 // The folder of nibbler.exe: an installed server finds its models in <exe dir>\..\models.
@@ -404,6 +414,12 @@ void usage() {
         "  --kv-pool              Nano engine: the attention caches as one pool shared by all slots (the same tokens): a\n"
         "                         long request takes what short ones leave, one request up to all of it; idle conversations\n"
         "                         give theirs back when it runs full (option, default off)\n"
+        "  --kv-disk-dir DIR      Nano engine: keep the cached conversations across a restart: a clean stop (Ctrl+C,\n"
+        "                         SIGTERM, the stop event) writes them to DIR, a later start reads one back when a request\n"
+        "                         continues it, instead of reading the whole prompt again; the same tokens. It stores\n"
+        "                         what users wrote: off by default; DIR is made readable by you alone (a folder in your\n"
+        "                         own profile). A file of another model, side file, option or version is deleted\n"
+        "  --kv-disk-gib G        the most DIR holds, newest conversations first (default 8)\n"
         "  --moe-sparse           Nano engine: the routed experts' w2 read only the hidden units in use (about 12 %%;\n"
         "                         w2 re-laid at load; faster decode, numbers change slightly)\n"
         "  --no-expert-s2         Nano engine, with --moe-sparse: the routed experts' block scales as E4M3 bytes instead of\n"
@@ -496,6 +512,8 @@ int main(int argc, char** argv) {
     bool prompt_t4x2 = false;             // the Nano engine's two-term FP4 prompt rows of its NVFP4 trunk (option, default off)
     bool kv8 = false;                     // the Nano engine's FP8 K|V caches (option, default off)
     bool kv_pool = false;                 // the Nano engine's caches as one pool for all slots (option, default off)
+    std::string kv_disk_dir;              // conversations kept across a restart: their folder (option, default off)
+    double kv_disk_gib = 8;               // the most it holds
     bool moe_sparse = false;              // the Nano engine's sparse expert w2 (option, default off)
     bool expert_s2 = true;                // with moe_sparse: its experts' 2-bit scales (--no-expert-s2: E4M3; the same bits)
     double experts_host_gib = 0;          // with moe_sparse: its cold experts in pinned host memory (lever 58; option, 0 off)
@@ -547,6 +565,8 @@ int main(int argc, char** argv) {
         else if (a == "--kv8") kv8 = true;
         else if (a == "--kv-pool") kv_pool = true;
         else if (a == "--no-kv-pool") kv_pool = false;
+        else if (a == "--kv-disk-dir" && has) kv_disk_dir = next();
+        else if (a == "--kv-disk-gib" && has) kv_disk_gib = std::clamp(std::atof(next().c_str()), 0.0, 65536.0);
         else if (a == "--no-kv8") kv8 = false;   // the Qwen server's form (its default is on); Nano's default stays off
         else if (a == "--moe-sparse") moe_sparse = true;
         else if (a == "--expert-s2") expert_s2 = true;
@@ -679,6 +699,9 @@ int main(int argc, char** argv) {
     es.prompt_t4x2 = prompt_t4x2;
     es.kv8 = kv8;
     es.kv_pool = kv_pool;
+    es.kv_disk_dir = kv_disk_dir;
+    es.kv_disk_gib = kv_disk_gib;
+    es.version = fp4::server::kVersion;
     es.moe_sparse = moe_sparse;
     es.expert_s2 = expert_s2;
     if (experts_host_gib >= 0 && experts_host_gib <= 1024)
@@ -801,6 +824,7 @@ int main(int argc, char** argv) {
     (void)prompt_t4x2;
     (void)kv8;
     (void)kv_pool;
+    (void)kv_disk_gib;
     (void)moe_sparse;
     (void)expert_s2;
     (void)experts_host_gib;
@@ -836,7 +860,12 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     g_quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     SetConsoleCtrlHandler(on_ctrl, TRUE);
-    WaitForSingleObject(g_quit, INFINITE);
+    if (HANDLE stop = make_stop_event()) {
+        const HANDLE both[2] = {g_quit, stop};
+        WaitForMultipleObjects(2, both, FALSE, INFINITE);
+    } else {
+        WaitForSingleObject(g_quit, INFINITE);
+    }
 #else
     if (!wait_for_stop_signal()) {
         std::fprintf(stderr, "nibbler: the wait for a stop signal could not be set up (%s)\n", std::strerror(errno));

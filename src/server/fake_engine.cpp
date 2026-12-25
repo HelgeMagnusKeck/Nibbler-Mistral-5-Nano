@@ -314,11 +314,13 @@ struct FakeEngine::Impl {
             for (size_t i = ct + 12; i < text.size() && (std::isalnum(static_cast<unsigned char>(text[i])) || text[i] == '_' ||
                                                          text[i] == '-' || text[i] == '.'); ++i)
                 call_to += text[i];
-        // fake:args=scalar | broken: the first call's arguments are no complete JSON value (42, or JSON with a trailing
-        // comma): the parser ends such a call only at the next [TOOL_CALLS] or at the reply's end.
+        // fake:args=scalar | broken | quotes: the first call's arguments are no complete JSON value (42, JSON with a
+        // trailing comma, quotes without their backslashes): the parser ends such a call only at the next [TOOL_CALLS]
+        // or at the reply's end.
         std::string first_args;
         if (text.find("fake:args=scalar") != std::string::npos) first_args = "42";
         else if (text.find("fake:args=broken") != std::string::npos) first_args = R"({"product": "fake",})";
+        else if (text.find("fake:args=quotes") != std::string::npos) first_args = R"({"product": "a "fake" one"})";
         const bool stray = text.find("fake:strayargs") != std::string::npos;   // an [ARGS] in the text before the call
         const bool noargs = text.find("fake:noargs") != std::string::npos;     // the first call as name{...}, no [ARGS]
         std::string think_call;   // fake:thinkcall=NAME: a call to NAME written at the start of the thinking

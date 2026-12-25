@@ -48,7 +48,16 @@ if (-not $Force) {
 }
 
 Write-Host "Stopping Mistral 5 Nano on port $Port (PID $($server.Id), $($server.Path)) ..."
-Stop-Process -Id $server.Id -Force
+# The clean stop first: the server's named event, its stand-in for Linux's SIGTERM (it ends the requests, and with
+# --kv-disk-dir writes the cached conversations, a few seconds); killed if it has not ended in 30 s, and at once for a
+# server older than the event or still loading
+$asked = $false
+try {
+    $ev = [System.Threading.EventWaitHandle]::OpenExisting("Local\nibbler-stop-$($server.Id)")
+    $asked = $ev.Set()
+    $ev.Dispose()
+} catch { }
+if (-not $asked -or -not $server.WaitForExit(30000)) { Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue }
 [void]$server.WaitForExit(15000)
 if ($window -and -not $window.HasExited) { Stop-Process -Id $window.Id -Force -ErrorAction SilentlyContinue }
 if (Get-Process -Id $server.Id -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq 'nibbler' }) {

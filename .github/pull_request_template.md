@@ -1,4 +1,4 @@
-<!-- Pull requests go against `development`, not `main`. The rules: CONTRIBUTING.md -->
+<!-- Pull requests go against `main`. The rules: CONTRIBUTING.md -->
 
 ## What and why
 
@@ -15,7 +15,7 @@
 
 ## Checklist
 
-- [ ] The pull request goes against `development`, and it holds one change
+- [ ] The pull request goes against `main`, and it holds one change
 - [ ] Built and tested on: [ ] Windows (`build.cmd`) [ ] Linux (`build.sh`)
 - [ ] The tests in `tests/` for the parts I touched pass; output unchanged, or the change and its quality cost are described above
 - [ ] New behaviour has a test (about a minute at most, exits 0 or 1)

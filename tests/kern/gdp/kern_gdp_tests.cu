@@ -3,12 +3,15 @@
 // a row -> state table, input and output formats, the window form (the state after every row, for speculative
 // rollback), the W8A8 group codes of the output (q8) against kern/prod's quantizer, the lazy commit (pending rows
 // replayed from staged rows: windows of 1..33 rows, every kept count, several slots, flushes, decode launches, both
-// lazy forms and form switches), then the decode, window and prompt timings.
+// lazy forms and form switches), a4_follow's A4 rows beside the prompt launch against kern/prod's pass, then the decode,
+// window, prompt and a4_follow timings.
 // Exit 0 only if every check passed.
-//   kern_gdp_tests [check] [speed] [prof]      (none named: check + speed; prof: two launches for Nsight Compute)
+//   kern_gdp_tests [check] [speed] [prof] [follow]   (none named: check + speed; prof: two launches for Nsight Compute;
+//   follow: only speed's a4_follow part)
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +21,7 @@
 
 #include "src/kern/gdp/gdp.h"
 #include "src/kern/prod/k8.h"
+#include "src/kern/prod/prod.h"
 
 using namespace fp4::gdp;
 
@@ -459,6 +463,142 @@ void lazy_checks(Dev& D) {
     CK(cudaFree(stage));
 }
 
+// Section 10 (src/nano README "GDP wo's A4 rows beside the GDP core", lever 47's GDP half): a4_follow launched right
+// after each prompt launch (Layer::done set) writes the A4 rows and units of the launch's out16 rows that kern/prod's
+// prod_a4_quantize writes, in the forms src/nano launches: one sequence (a plain chunk), several sequences in one launch
+// and in two launches cut at a point (lever 78's packed chunks), one sequence in several launches (run_snap's pieces,
+// short ones among them). Each form runs twice on the same rows and states (the second pass continues the sequences:
+// other values in the same rows, as the next GDP layer of a chunk reuses the row words its follower set back to 0),
+// with both prompt kernels, with PDL and without, launched on the stream (the follower then runs after the launch: no
+// overlap without a graph on this machine), and split + PDL as a graph per launch, as src/nano launches it (one exec
+// updated with each capture while earlier launches are still queued: beside the launch). Checked: the second pass's
+// A4 rows == prod_a4_quantize of its out16 (all 1,728 bytes of every launch row, units bit for bit), the gap behind
+// each row and rows outside the launches untouched, out16 and the states == a run without the follower, every row word
+// 0 at the end.
+void follow_checks(Dev& D) {
+    std::printf("10. a4_follow beside the prompt launch: A4 rows and units == kern/prod prod_a4_quantize of out16, in 4 forms\n"
+                "    (one sequence; 4 sequences in one launch; 2 sequences in 2 launches; one sequence in 4 launches), each run\n"
+                "    twice on the same rows, split and one-CTA kernels, PDL and none, and split + follower as a graph per launch\n"
+                "    (one exec updated while earlier launches are queued); out16, states as without it; row words 0\n");
+    constexpr int kRowB = fp4::kern::a4_row_bytes(kOut), kLdq = kRowB + 32;   // and a gap the follower must not write
+    const int rows = D.rows;
+    const size_t nq = (size_t)rows * kLdq, sbytes = kStateFloats * 4;
+    uint8_t *q_ref = dalloc<uint8_t>(nq), *q_got = dalloc<uint8_t>(nq);
+    float *u_ref = dalloc<float>(rows), *u_got = dalloc<float>(rows);
+    unsigned* done = dalloc<unsigned>(rows);
+    CK(cudaMemset(done, 0, (size_t)rows * 4));
+    const int base = 64;   // states 64..67
+    struct Form {
+        const char* name;
+        std::vector<std::vector<Seq>> launches;
+    };
+    const std::vector<Form> forms = {
+        {"one sequence, 1000 rows", {{{0, 1000, base, 0}}}},
+        {"4 sequences in one launch (1000, 13, idle, 11 rows)",
+         {{{0, 1000, base, 0}, {1000, 13, base + 1, 0}, {0, 0, base + 2, 0}, {1013, 11, base + 3, 0}}}},
+        {"2 sequences in 2 launches (400 + 13, then 600 + idle)",
+         {{{0, 400, base, 0}, {1000, 13, base + 1, 0}}, {{400, 600, base, 0}, {1013, 0, base + 1, 0}}}},
+        {"one sequence in 4 launches (301, 5, 600, 117 rows)",
+         {{{0, 301, base, 0}}, {{301, 5, base, 0}}, {{306, 600, base, 0}}, {{906, 117, base, 0}}}},
+    };
+    const Layer L0 = make_layer(D, 0, true, true);   // f32 rows in, as src/nano's
+    cudaStream_t gs;
+    CK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+    cudaGraphExec_t gx = nullptr;
+    // Every launch's table at its own place in the mapped table (the launches are queued before any runs).
+    auto put_tables = [&](const Form& f) {
+        std::vector<const Seq*> tabs;
+        size_t at = 0;
+        for (const auto& l : f.launches) {
+            std::memcpy(D.table + 4 * at, l.data(), l.size() * sizeof(Seq));
+            tabs.push_back(reinterpret_cast<const Seq*>(D.table + 4 * at));
+            at += l.size();
+        }
+        return tabs;
+    };
+    for (const Form& f : forms) {
+        const auto tabs = put_tables(f);
+        std::vector<char> in(rows, 0);   // rows some launch writes
+        for (const auto& l : f.launches)
+            for (const Seq& s : l)
+                for (int r = 0; r < s.nrows; ++r) in[s.row0 + r] = 1;
+        // the reference: the same launches without the follower, then the pass over every row of out16
+        CK(cudaMemset(D.state + (size_t)base * kStateFloats, 0, sbytes * 4));
+        CK(cudaMemset(D.out16, 0, (size_t)rows * kOut * 2));
+        for (int pass = 0; pass < 2; ++pass)
+            for (size_t x = 0; x < f.launches.size(); ++x) CK(prompt_split(L0, tabs[x], (int)f.launches[x].size(), 0, true));
+        CK(cudaDeviceSynchronize());
+        const auto o16_ref = down(D.out16, (size_t)rows * kOut);
+        std::vector<std::vector<float>> st_ref;
+        for (int k = 0; k < 4; ++k) st_ref.push_back(get_state(D, base + k));
+        CK(fp4::kern::prod_a4_quantize(false, D.out16, kOut, kOut, q_ref, kLdq, u_ref, rows, nullptr, 0, false));
+        CK(cudaDeviceSynchronize());
+        const auto qr = down(q_ref, nq);
+        const auto ur = down(u_ref, (size_t)rows);
+        std::vector<uint8_t> q_want(nq, 0x5A);
+        std::vector<float> u_want(rows);
+        std::memset(u_want.data(), 0xFF, (size_t)rows * 4);
+        for (int r = 0; r < rows; ++r)
+            if (in[r]) std::memcpy(&q_want[(size_t)r * kLdq], &qr[(size_t)r * kLdq], kRowB), u_want[r] = ur[r];
+        // forms 0..3: split / one-CTA kernel, PDL / none, eager launches; 4: split with PDL, each pair captured into a
+        // graph that updates one exec, launched with the earlier ones still queued (src/nano's form)
+        for (int form = 0; form < 5; ++form) {
+            const bool split = form < 2 || form == 4, pdl = (form & 1) == 0, graph = form == 4;
+            Layer L = L0;
+            L.done = done;
+            CK(cudaMemset(D.state + (size_t)base * kStateFloats, 0, sbytes * 4));
+            CK(cudaMemset(D.out16, 0, (size_t)rows * kOut * 2));
+            CK(cudaMemset(q_got, 0x5A, nq));
+            CK(cudaMemset(u_got, 0xFF, (size_t)rows * 4));   // NaN: a unit left unwritten differs
+            CK(cudaDeviceSynchronize());
+            for (int pass = 0; pass < 2; ++pass)
+                for (size_t x = 0; x < f.launches.size(); ++x) {
+                    const int ns = (int)f.launches[x].size();
+                    if (graph) CK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal));
+                    cudaStream_t st = graph ? gs : 0;
+                    CK(split ? prompt_split(L, tabs[x], ns, st, true) : prompt_cta(L, tabs[x], ns, st, true));
+                    CK(a4_follow(D.out16, kOut, q_got, kLdq, u_got, done, tabs[x], ns, st, pdl));
+                    if (graph) {
+                        cudaGraph_t g;
+                        CK(cudaStreamEndCapture(gs, &g));
+                        cudaGraphExecUpdateResultInfo info{};
+                        if (gx && cudaGraphExecUpdate(gx, g, &info) != cudaSuccess) {
+                            cudaGetLastError();
+                            CK(cudaGraphExecDestroy(gx));
+                            gx = nullptr;
+                        }
+                        if (!gx) CK(cudaGraphInstantiate(&gx, g, 0));
+                        CK(cudaGraphDestroy(g));
+                        CK(cudaGraphLaunch(gx, gs));
+                    }
+                }
+            CK(cudaDeviceSynchronize());
+            char what[160];
+            const char* kf = graph ? "split, a graph per launch" : split ? "split" : "one-CTA";
+            const char* pf = pdl ? "PDL" : "no PDL";
+            std::snprintf(what, sizeof what, "%s, %s, %s: A4 rows == prod_a4_quantize(out16), the rest untouched", f.name, kf, pf);
+            same(down(q_got, nq), q_want, what);
+            std::snprintf(what, sizeof what, "%s, %s, %s: units == prod_a4_quantize(out16), the rest untouched", f.name, kf, pf);
+            same(down(u_got, (size_t)rows), u_want, what);
+            std::snprintf(what, sizeof what, "%s, %s, %s: out16 == without the follower", f.name, kf, pf);
+            same(down(D.out16, (size_t)rows * kOut), o16_ref, what);
+            for (int k = 0; k < 4; ++k) {
+                std::snprintf(what, sizeof what, "%s, %s, %s: state %d == without the follower", f.name, kf, pf, k);
+                same(get_state(D, base + k), st_ref[(size_t)k], what);
+            }
+            std::snprintf(what, sizeof what, "%s, %s, %s: every row word back at 0", f.name, kf, pf);
+            same(down(done, (size_t)rows), std::vector<unsigned>(rows, 0u), what);
+        }
+    }
+    if (gx) CK(cudaGraphExecDestroy(gx));
+    CK(cudaStreamDestroy(gs));
+    CK(cudaFree(q_ref));
+    CK(cudaFree(q_got));
+    CK(cudaFree(u_ref));
+    CK(cudaFree(u_got));
+    CK(cudaFree(done));
+}
+
 void checks(Dev& D, const HostW& W, const Rows& R) {
     const int T = 48;
     const size_t sbytes = kStateFloats * 4;
@@ -756,12 +896,152 @@ void checks(Dev& D, const HostW& W, const Rows& R) {
 
     // ---- 9. the lazy commit: pending rows replayed from staged rows ----
     lazy_checks(D);
+
+    // ---- 10. a4_follow: the A4 rows of GDP wo beside the prompt launch ----
+    follow_checks(D);
 }
 
 // ---- timing ----
 __global__ void flush_kernel(float* p, size_t n, float v) {
     for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
         p[i] = p[i] * 0.5f + v;
+}
+
+// (e) a4_follow (src/nano lever 47's GDP half) at a chunk's 8,192 rows (the inputs repeat the 1,024 random rows), one
+// sequence, f32 rows in: the split prompt alone, with Layer::done (row words zeroed before, outside the time), with the
+// follower beside it (PDL) in a few launch shapes, the follower after it (no PDL), and kern/prod's pass behind it (PDL,
+// as lin() runs it outside profiles). Every form once per round, in turn, 12 rounds after a warm-up; medians.
+void follow_speed(Dev& D, cudaStream_t s) {
+    const int T = 8192, R = D.rows;
+    constexpr int kLdq = fp4::kern::a4_row_bytes(4096);   // src/nano's A4 row stride (kA4Ld)
+    float *mf = nullptr, *zf = nullptr, *abf = nullptr, *u = nullptr;
+    uint16_t* o16 = nullptr;
+    uint8_t* q = nullptr;
+    unsigned* done = nullptr;
+    if (cudaMalloc(&mf, (size_t)T * kM * 4) != cudaSuccess || cudaMalloc(&zf, (size_t)T * kZ * 4) != cudaSuccess ||
+        cudaMalloc(&abf, (size_t)T * kAB * 4) != cudaSuccess || cudaMalloc(&o16, (size_t)T * kOut * 2) != cudaSuccess ||
+        cudaMalloc(&q, (size_t)T * kLdq) != cudaSuccess || cudaMalloc(&u, (size_t)T * 4) != cudaSuccess ||
+        cudaMalloc(&done, (size_t)T * 4) != cudaSuccess) {
+        std::printf("  a4_follow at %d rows: skipped (no room for its 0.65 GB of rows)\n", T);
+        cudaGetLastError();
+        cudaFree(mf), cudaFree(zf), cudaFree(abf), cudaFree(o16), cudaFree(q), cudaFree(u), cudaFree(done);
+        return;
+    }
+    for (int k = 0; k < T / R; ++k) {
+        CK(cudaMemcpy(mf + (size_t)k * R * kM, D.mf, (size_t)R * kM * 4, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(zf + (size_t)k * R * kZ, D.zf, (size_t)R * kZ * 4, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(abf + (size_t)k * R * kAB, D.abf, (size_t)R * kAB * 4, cudaMemcpyDeviceToDevice));
+    }
+    CK(cudaMemset(done, 0, (size_t)T * 4));
+    Dev D8 = D;
+    D8.mf = mf, D8.zf = zf, D8.abf = abf, D8.out16 = o16;
+    Layer L = make_layer(D8, 0, true, true);
+    L.o_debug = nullptr;
+    const Seq sq{0, T, 0, 0};
+    std::memcpy(D.table, &sq, sizeof(Seq));
+    const Seq* tab = reinterpret_cast<const Seq*>(D.table);
+    struct V {
+        const char* name;
+        int kind;          // 0 alone, 1 with done, 2 follower, 3 the pass
+        bool pdl;
+        int ctas, smem;
+        bool cta = false;     // the one-CTA prompt kernel instead of the split one
+        bool graph = false;   // both launches captured in a CUDA graph
+        int reps = 1;         // the launches this many times in a row (as a chunk's layers queue them); time per rep
+        bool recap = false;   // each time captured into a graph, one graph exec updated with it, launched
+    };
+    const V vs[] = {{"eager: prompt alone", 0, true, 0, -1, false, false, 8},
+                    {"eager: prompt with Layer::done", 1, true, 0, -1, false, false, 8},
+                    {"eager: + kern/prod's pass (PDL)", 3, true, 0, -1, false, false, 8},
+                    {"eager: + follower (PDL), 48 CTAs, 4 KB", 2, true, 0, -1, false, false, 8},
+                    {"eager: + follower (PDL), 96 CTAs, no smem", 2, true, 96, 0, false, false, 8},
+                    {"graph per launch: prompt alone", 0, true, 0, -1, false, false, 8, true},
+                    {"graph per launch: + kern/prod's pass", 3, true, 0, -1, false, false, 8, true},
+                    {"graph per launch: + follower, 48, 4 KB", 2, true, 0, -1, false, false, 8, true},
+                    {"graph per launch: + follower, 48, no smem", 2, true, 48, 0, false, false, 8, true},
+                    {"graph per launch: + follower, 24, 4 KB", 2, true, 24, -1, false, false, 8, true},
+                    {"one graph x 8: prompt alone", 0, true, 0, -1, false, true, 8},
+                    {"one graph x 8: + follower, 48, 4 KB", 2, true, 0, -1, false, true, 8},
+                    {"one graph x 8: + kern/prod's pass", 3, true, 0, -1, false, true, 8}};
+    constexpr int kV = sizeof(vs) / sizeof(vs[0]);
+    auto enqueue = [&](const V& v) {
+        Layer Lv = L;
+        if (v.kind == 1 || v.kind == 2) Lv.done = done;
+        CK(v.cta ? prompt_cta(Lv, tab, 1, s, true) : prompt_split(Lv, tab, 1, s, true));
+        if (v.kind == 2) CK(a4_follow(o16, kOut, q, kLdq, u, done, tab, 1, s, v.pdl, v.ctas, v.smem));
+        if (v.kind == 3) CK(fp4::kern::prod_a4_quantize(false, o16, kOut, kOut, q, kLdq, u, T, nullptr, s, true));
+    };
+    cudaGraphExec_t ge[kV] = {};
+    for (int v = 0; v < kV; ++v) {
+        if (!vs[v].graph) continue;
+        cudaGraph_t g;
+        CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+        enqueue(vs[v]);
+        CK(cudaStreamEndCapture(s, &g));
+        CK(cudaGraphInstantiate(&ge[v], g, 0));
+        CK(cudaGraphDestroy(g));
+        CK(cudaGraphUpload(ge[v], s));
+    }
+    cudaGraphExec_t rex = nullptr;
+    double host_us = 0;
+    int host_n = 0;
+    auto recap = [&](const V& v) {
+        const auto h0 = std::chrono::steady_clock::now();
+        cudaGraph_t g;
+        CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+        enqueue(v);
+        CK(cudaStreamEndCapture(s, &g));
+        if (rex) {
+            cudaGraphExecUpdateResultInfo info{};
+            if (cudaGraphExecUpdate(rex, g, &info) != cudaSuccess) {
+                cudaGetLastError();
+                CK(cudaGraphExecDestroy(rex));
+                rex = nullptr;
+            }
+        }
+        if (!rex) CK(cudaGraphInstantiate(&rex, g, 0));
+        CK(cudaGraphDestroy(g));
+        CK(cudaGraphLaunch(rex, s));
+        host_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - h0).count(), ++host_n;
+    };
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    std::vector<float> t[kV];
+    for (int it = 0; it < 13; ++it)
+        for (int v = 0; v < kV; ++v) {
+            CK(cudaMemsetAsync(done, 0, (size_t)T * 4, s));   // kind 1 leaves them counted
+            CK(cudaEventRecord(e0, s));
+            for (int r = 0; r < vs[v].reps; ++r) {
+                if (vs[v].graph) CK(cudaGraphLaunch(ge[v], s));
+                else if (vs[v].recap) recap(vs[v]);
+                else enqueue(vs[v]);
+            }
+            CK(cudaEventRecord(e1, s));
+            CK(cudaEventSynchronize(e1));
+            float ms;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            if (it >= 1) t[v].push_back(ms * 1000.0f / vs[v].reps);
+        }
+    for (int v = 0; v < kV; ++v)
+        if (ge[v]) CK(cudaGraphExecDestroy(ge[v]));
+    if (rex) CK(cudaGraphExecDestroy(rex));
+    auto med = [](std::vector<float> x) {
+        std::sort(x.begin(), x.end());
+        return x[x.size() / 2];
+    };
+    const float a = med(t[0]);
+    cudaDeviceProp pr{};
+    CK(cudaGetDeviceProperties(&pr, 0));
+    std::printf("  SM: %zu B shared memory (%zu reserved per CTA), %d registers, %d threads\n", pr.sharedMemPerMultiprocessor,
+                pr.reservedSharedMemPerBlock, pr.regsPerMultiprocessor, pr.maxThreadsPerMultiProcessor);
+    std::printf("  a4_follow, prompt of %d rows, one sequence, split kernel, chains of 8 launches between two events (us per\n"
+                "  launch, medians of %zu rounds; against the first):\n", T, t[0].size());
+    for (int v = 0; v < kV; ++v) std::printf("    %-46s %7.1f  %+7.1f\n", vs[v].name, med(t[v]), med(t[v]) - a);
+    if (host_n) std::printf("    host time of a re-capture + exec update + launch: %.1f us (mean of %d)\n", host_us / host_n, host_n);
+    CK(cudaEventDestroy(e0));
+    CK(cudaEventDestroy(e1));
+    for (void* p : {(void*)mf, (void*)zf, (void*)abf, (void*)o16, (void*)q, (void*)u, (void*)done}) CK(cudaFree(p));
 }
 
 void speed(Dev& D) {
@@ -970,6 +1250,7 @@ void speed(Dev& D) {
         CK(cudaFree(q8));
         CK(cudaFree(xs8));
     }
+    follow_speed(D, s);
     CK(cudaFree(flush));
     CK(cudaEventDestroy(e0));
     CK(cudaEventDestroy(e1));
@@ -979,17 +1260,18 @@ void speed(Dev& D) {
 }   // namespace
 
 int main(int argc, char** argv) {
-    bool do_check = false, do_speed = false, do_prof = false;
+    bool do_check = false, do_speed = false, do_prof = false, do_follow = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "check")) do_check = true;
         else if (!std::strcmp(argv[i], "speed")) do_speed = true;
         else if (!std::strcmp(argv[i], "prof")) do_prof = true;
+        else if (!std::strcmp(argv[i], "follow")) do_follow = true;
         else {
-            std::printf("usage: kern_gdp_tests [check] [speed] [prof]\n");
+            std::printf("usage: kern_gdp_tests [check] [speed] [prof] [follow]\n");
             return 1;
         }
     }
-    if (!do_check && !do_speed && !do_prof) do_check = do_speed = true;
+    if (!do_check && !do_speed && !do_prof && !do_follow) do_check = do_speed = true;
 
     // Random weights in the checkpoint's ranges (spec 00 [C3]: A_log -4.47..7.84, dt_bias -10.2..3.8), inputs ~ N(0, 1).
     std::mt19937 rng(20261218);
@@ -1041,6 +1323,12 @@ int main(int argc, char** argv) {
 
     if (do_check) checks(D, W, R);
     if (do_speed) speed(D);
+    if (do_follow && !do_speed) {   // only section (e) of speed
+        cudaStream_t s;
+        CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+        follow_speed(D, s);
+        CK(cudaStreamDestroy(s));
+    }
     if (do_prof) {   // one prompt launch of all rows and one 1-row decode, nothing checked: for Nsight Compute
         const Seq q{0, D.rows, 0, 0};
         std::memcpy(D.table, &q, sizeof(Seq));

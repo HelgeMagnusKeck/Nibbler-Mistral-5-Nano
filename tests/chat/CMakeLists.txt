@@ -6,6 +6,7 @@ add_executable(chat_tests
     golden.cpp
     encoder_tests.cpp
     cases.cpp
+    mend_tests.cpp
     parser_tests.cpp
     speed.cpp
     check.h

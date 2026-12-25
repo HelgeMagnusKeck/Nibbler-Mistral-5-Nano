@@ -46,6 +46,21 @@ the read, the gated RMSNorm `rmsnorm(o * silu(z)) * o_norm`. Library `fp4_kern_g
   are staged at `put ..` (each CTA writes its head's columns of rows it has read, so `put` may equal `row0`: the
   replay has read them by then). A `window` sequence with `nrows = 0` own rows and pending rows is a flush. Without
   `pend` (null) the launch is as before.
+- Row arrivals (src/nano lever 47's GDP half, 2026-12-24; prompt forms with `out16`): `Layer::done`, a word per launch
+  row, 0 at the launch's start. Once a gated-norm warp has stored a head's 64 values of a row, it adds 1 to the row's
+  word (warp barrier, then lane 0: `fence.acq_rel.gpu` and `red.relaxed.gpu.add`), so the row is complete at 24. The
+  split kernel counts a tile's rows at the top of its next step (the stores have landed by then), the last tile's after
+  the loop; the one-CTA kernel right behind the store. `decode` and `window` refuse it; null: nothing runs.
+- `a4_follow(out16, ld_out16, q, ldq, u, done, seqs, max_seqs, s, pdl, ctas, smem)`: launched right after a prompt
+  launch with `done` set (same seqs, nothing between), it writes the A4 rows and units of the launch's out16 rows that
+  kern/prod's `prod_a4_quantize` writes (prod.h `a4_row_bytes(1536)` = 1,728 bytes at `q + r * ldq`, unit `u[r]`), each
+  row once its word reads 24, and sets the word back to 0. 48 CTAs of one warp (CTA c: rows c, c + 48, .. over the
+  sequences in table order), 4 KB of unused dynamic shared memory so that exactly one fits beside a split CTA per SM.
+  Per row: relaxed polls with a growing `__nanosleep`, an acquire fence, the row by `ld.global.cg`, its exact maximum,
+  then a4.cuh's `put()` with prod_a4_quantize's lane layout (lane l: chunks 32 j + l), so the same bytes. PDL: trigger
+  at its start, `griddepcontrol.wait` before it exits (it completes after the prompt launch). The overlap needs a CUDA
+  graph: on a stream the follower starts only when the prompt launch has ended, PDL or not (nsys, 2026-12-24), so
+  src/nano captures the two into a graph per launch (`Forward::core_a4`).
 
 ## The kernel
 
@@ -89,7 +104,7 @@ producers alone 0.34, no cross-CTA waits 0.47), the waits on the sibling cost mo
 sibling's half of q/k. Computing all four vectors in both CTAs (inputs read twice, from L2) and moving the gated norm
 behind the tile's FULL arrival: 0.54 (A B B A in one run: one-CTA 0.990 / split 0.546, 0.542 / one-CTA 0.987).
 
-## Tests (`kern_gdp_tests [check] [speed] [prof]`, 2026-12-18; 2026-12-23 1670 checks with section 9, PASS)
+## Tests (`kern_gdp_tests [check] [speed] [prof] [follow]`, 2026-12-18; 2026-12-24 1830 checks with section 10, PASS)
 
 Random weights in the checkpoint's ranges (A_log -4.47..7.84 including one head whose exp(g) underflows to 0,
 dt_bias -10.2..3.8 and one at 25 for the linear softplus), inputs N(0, 1), against an FP64 CPU reference written from
@@ -123,6 +138,12 @@ one src/nano uses), windows of 1..33 rows with every kept count in random order,
 1-row decode launches with pending rows, slots left out of a launch, 1-row windows, `early` with PDL, random switches
 between the forms, flushes of one slot and of all slots in one launch: every kept row's output and every flushed state
 (S + hist) bit for bit equal to a reference fed only the true rows by `prompt_cta`.
+Section 10 (`a4_follow`, 2026-12-24, 160 checks, Windows and WSL): one sequence of 1,000 rows, 4 sequences in one launch
+(1,000, 13, idle, 11), 2 sequences in 2 launches, one sequence in 4 launches (301, 5, 600, 117), each twice on the same
+rows and states (the second pass reuses the row words the first set back to 0); split and one-CTA kernels with PDL and
+without on the stream, and split + PDL as a graph per launch with one exec updated while earlier launches are queued:
+A4 rows == `prod_a4_quantize` of out16 (all 1,728 bytes of every row) and units bit for bit, the gap behind each row
+and rows outside the launches untouched, out16 and the states as without the follower, every row word 0 at the end.
 
 ## Measured (2026-12-18, battery, eco mode, `kern_gdp_tests speed`, best of 12-15)
 
@@ -145,6 +166,12 @@ Lazy commit (2026-12-23, plugged in, `kern_gdp_tests speed` section b2: the GDP 
 | last row stored; keep 2 / keep 1 (replay + 2 stores next) | 8.4 / 8.6, 12.1 / 12.2 | 64.2 / 65.4, 102.5 / 103.1 |
 | nothing stored; keep 2 / keep 1 (replay before the wait) | 9.2 / 9.5, 8.8 / 9.0 | 68.9 / 69.5, 65.5 / 67.3 |
 | eager again | 11.3 / 11.4 | 94.5 / 95.6 |
+
+`a4_follow` (2026-12-24, `kern_gdp_tests follow` under nsys, one 8,192-row sequence, chains of 8 launches): in a graph
+per launch it starts 0.4 us after the split core and ends 2.0-4.4 us after it; the core takes the same time with it as
+alone (4,828-4,852 against 4,833-5,002 us in the steady rounds). kern/prod's pass ends 128-145 us after the core. On the
+stream the follower runs after the core: 500 us with 48 CTAs, 262 with 96. Re-capture + exec update + launch: 15-18 us
+of host time on Windows, 9 in WSL. src/nano README "GDP wo's A4 rows beside the GDP core" has the engine's numbers.
 
 Decode is at the state's bytes (S read + written, 1.78 MB per row and layer; 272 GB/s would be 6.5 us). The prompt is
 the serial form: 31 us per token for 32 layers. Profile (Nsight Compute, clock64 phases per block of 8 rows):

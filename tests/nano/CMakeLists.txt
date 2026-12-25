@@ -15,6 +15,9 @@
 #                     a writer the full pool leaves no room ends with length
 #   nano_ahead_test   lever 53, the read ahead: the replies it reads and their form (CPU), then a dropping client's next
 #                     turns from it, stopped by a request and gone on with: the bits of a cold read, the counters
+#   nano_diskcache_test lever 65, conversations kept across a restart: an engine closes, the next one goes on from its
+#                     files with the tokens, logprob bits, drafts and cached counts of one that never closed; damaged and
+#                     foreign files, the size limit, private files
 #   nano_ctx_fit_test the start's context fit (src/nano/ctx_fit.h) with made-up figures: free memory on Windows / WSL
 #                     and on unified memory (DGX Spark), pinned memory, the context chosen with and without --ctx-strict
 #   nano_snap_test    Forward::run_snap (snapshots inside a chunk) and copy_rows / copy_snap on blocks 0-3 and the head:
@@ -75,6 +78,10 @@ target_link_libraries(nano_cache_test PRIVATE fp4_nano)
 # nano_ahead_test: lever 53, the read ahead (read_ahead.h on the CPU, then engines on a truncated model)
 add_executable(nano_ahead_test ahead_test.cpp)
 target_link_libraries(nano_ahead_test PRIVATE fp4_nano fp4_text)
+
+# nano_diskcache_test: lever 65, the disk store through restarts of the engine on a truncated model
+add_executable(nano_diskcache_test diskcache_test.cpp)
+target_link_libraries(nano_diskcache_test PRIVATE fp4_nano fp4_text)
 
 add_executable(nano_snap_test snap_test.cpp)
 target_link_libraries(nano_snap_test PRIVATE fp4_nano)

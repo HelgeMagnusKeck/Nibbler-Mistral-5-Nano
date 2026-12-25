@@ -131,30 +131,12 @@ void test_parser(const text::Tokenizer& tok) {
         const Reply two = run(parser, ids("[TOOL_CALLS]f[ARGS]{\"a\": 1}[TOOL_CALLS]g[ARGS]{}</s>"));
         expect(two.calls.size() == 2 && two.calls[1].name == "g" && two.calls[1].args == "{}", "parser: two calls");
     }
-    // a quote without its backslash inside a member's string, and a backslash before the quote that ends one: mended,
-    // and the pieces still join to the final text; correct JSON with the same look stays as it is
-    {
-        const struct {
-            const char* args;
-            const char* want;
-        } cases[] = {
-            {R"({"path": "a.md", "text": "tag `"refund"` at 5\n", "n": 1})", R"({"path": "a.md", "text": "tag `\"refund\"` at 5\n", "n": 1})"},
-            {R"({"path": "x\\sky.glsl\", "content": "// a\n"})", R"({"path": "x\\sky.glsl", "content": "// a\n"})"},
-            {R"({"t": "say "hi" now"})", R"({"t": "say \"hi\" now"})"},
-            {R"({"t": "{\"a\": 1, \"b\", \"c\"}", "u": "end\\"})", nullptr},
-            {R"({"t": "x \", ", "u": ["a", "b \""], "v": "\""})", nullptr},
-            {R"({"t": "x \", " , "u": {"k": "\\\", \"y"} })", nullptr},
-            {R"({"t": "\", \""})", nullptr}};
-        for (const auto& c : cases) {
-            const std::string want = c.want ? c.want : c.args;
-            const Reply r = run(parser, ids(std::string("[TOOL_CALLS]f[ARGS]") + c.args + "</s>"));
-            expect(r.calls.size() == 1 && r.calls[0].complete && r.calls[0].args == want && r.calls[0].streamed == want,
-                   "parser: %s gives arguments '%s'", c.args, r.calls.empty() ? "-" : r.calls[0].args.c_str());
-        }
-        const Reply cut = run(parser, ids(R"([TOOL_CALLS]f[ARGS]{"t": "say ")"), true);   // the end comes while a quote is held
-        expect(cut.calls.size() == 1 && !cut.calls[0].complete && cut.calls[0].streamed == cut.calls[0].args &&
-                   cut.calls[0].args == R"({"t": "say ")",
-               "parser: a held quote is sent at the end ('%s')", cut.calls.empty() ? "-" : cut.calls[0].streamed.c_str());
+    // a quote without its backslash, a backslash before the quote that ends a string: without a tool that names the
+    // parameters the call goes out as written, piece by piece as it came (mend_tests.cpp has the calls that are mended)
+    for (const char* args : {R"({"path": "a.md", "text": "tag `"refund"` at 5\n", "n": 1})", R"({"path": "x\\sky.glsl\", "content": "// a\n"})"}) {
+        const Reply r = run(parser, ids(std::string("[TOOL_CALLS]f[ARGS]") + args + "</s>"));
+        expect(r.calls.size() == 1 && r.calls[0].complete && r.calls[0].args == args && r.calls[0].streamed == args && r.pieces.size() > 10,
+               "parser: %s gives arguments '%s' in %zu pieces", args, r.calls.empty() ? "-" : r.calls[0].args.c_str(), r.pieces.size());
     }
     // white space: content held before a call and dropped; reasoning's trailing white space dropped; content's sent
     {
@@ -168,7 +150,7 @@ void test_parser(const text::Tokenizer& tok) {
         r = run(parser, ids("x [ARGS] y</s>"));
         expect(r.content == "x [ARGS] y", "parser: [ARGS] outside a call is text");
         r = run(parser, ids("[TOOL_CALLS]f[ARGS]{\"a\": \"[THINK]\"[THINK]}</s>"));
-        expect(r.calls.size() == 1 && r.calls[0].args == "{\"a\": \"[THINK]\\\"[THINK]}",   // the stray quote is mended (quote)
+        expect(r.calls.size() == 1 && r.calls[0].args == "{\"a\": \"[THINK]\"[THINK]}",
                "parser: markers inside arguments are text ('%s')", r.calls.empty() ? "" : r.calls[0].args.c_str());
         r = run(parser, ids("[TOOL_CALLS]get_weather{\"city\": \"Nice\"} x</s>"));
         expect(r.calls.size() == 1 && r.calls[0].name == "get_weather" && r.calls[0].args == "{\"city\": \"Nice\"}",

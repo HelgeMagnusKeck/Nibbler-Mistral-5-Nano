@@ -65,6 +65,10 @@
 #include "src/nano/moe_prompt.h"
 #include "src/nano/weights.h"
 
+namespace fp4::gdp {
+struct Layer;
+}
+
 namespace fp4::nano {
 
 struct ForwardOptions {
@@ -284,6 +288,19 @@ public:
     // A windowed step dst never accepted is dropped.
     Result<void> copy_rows(int src, int dst, int n);
     Result<void> copy_snap(int src, int ks, int dst, int kd);
+    // A slot's conversation to and from pinned host memory (the disk store, lever 65; not inside a windowed step). They
+    // start copies on the pass's stream; sync() ends them, and the host memory stays as it is until then. settle: the
+    // slot's pending GDP rows and, but for the last, its pending MTP rows into the state and the head's cache (as
+    // snapshot() does first), so the rows below pos() and the slot's own state are complete. rows_*: the cache rows of
+    // positions from .. from + n - 1 of every attention layer, a layer after the other, each K|V, indexer keys, key
+    // scales with room for `stride` rows (cache_bytes_per_token x stride in all; saving zeroes the rest). state_*:
+    // snapshot_bytes, of entry k or (k < 0) of the slot itself, which stands at `pos` afterwards.
+    Result<void> settle(int slot);
+    Result<void> rows_to_host(int slot, int from, int n, int stride, uint8_t* host) { return rows_host(slot, from, n, stride, host, true); }
+    Result<void> rows_from_host(int slot, int from, int n, int stride, uint8_t* host) { return rows_host(slot, from, n, stride, host, false); }
+    Result<void> state_to_host(int slot, int k, uint8_t* host);
+    Result<void> state_from_host(int slot, int k, int pos, const uint8_t* host);
+    Result<void> sync();
     int snapshots() const noexcept { return o_.snapshots; }
     int snap_pos(int slot, int k) const noexcept { return snap_pos_[static_cast<size_t>(slot * o_.snapshots + k)]; }
     // The entry's bytes on the device (snapshot_bytes(): the 32 GDP states, then the MTP head's h), for tests.
@@ -405,6 +422,17 @@ public:
     // one CTA per row (the same codes, units and scales as lin()'s pass); false: lin()'s pass for DSA wo (also
     // NIBBLER_NANO_QCORE4=0 at create, for A B runs)
     bool qcore4 = true;
+    // with qfuse under prompt_t4x2 (lever 47's GDP half): GDP wo's A4 rows by kern/gdp's follower beside the GDP core
+    // (a4_follow: the same codes and units as lin()'s pass), core and follower captured into a graph per core launch
+    // (README "GDP wo's A4 rows beside the GDP core"); not in the dead end's block; false: lin()'s pass for GDP wo
+    // (also NIBBLER_NANO_QGDP4=0 at create, for A B runs)
+    bool qgdp4 = true;
+    // Lever 94 (README "Prompt chunks as CUDA graphs"): the blocks of a prompt chunk of at most this many rows captured
+    // into one graph and launched as that (the same kernels, the same bits): launched one by one on a stream, a kernel
+    // starts only when the one before it has ended, and in a short chunk those gaps count. Above it nothing was gained.
+    // 0: every kernel on its own. Not with a probe, the profile or moe_host. Also NIBBLER_NANO_PGRAPH=<rows> at create.
+    int prompt_graph_rows = 512;
+    long long prompt_graph_builds = 0, prompt_graph_updates = 0;   // for tests
     // Lever 66 (README "Dead ends of prompt reads"): what no reader needs is not computed, the same bits for everything
     // read. A prompt chunk of a model with the head, without MTP and without probes: the last block runs its mixer's
     // state part for every row (GDP input product and core; DSA's K, V and indexer key caches), the rest (wo, the
@@ -617,6 +645,7 @@ private:
     // The pending rows of `slot` (< 0: of every slot) replayed and stored in place: one window launch per GDP layer
     // with no rows of its own, then a sync. Before anything reads or replaces the GDP state other than a decode pass.
     Result<void> gdp_flush(int slot);
+    Result<void> rows_host(int slot, int from, int n, int stride, uint8_t* host, bool save);
     // MTP per slot: the head's cache holds positions < mpos_; pend_ trunk rows (positions mpos_ ..) wait in mh_ rows
     // slot x wmax_ + j with the tokens after them in ptok_ (the last one's comes with the next pass)
     std::vector<int> mpos_, pend_;
@@ -628,6 +657,23 @@ private:
     bool t4_ = false;          // pass() is running a prompt chunk with prompt_t4x2 (and t4x2)
     uint8_t* a4q_ = nullptr;   // prompt_t4x2: A4 rows [rows][kern::a4_row_bytes(4096)] (a w2's rows go to bmid_)
     float* a4u_ = nullptr;     // their units [rows]
+    unsigned* a4c_ = nullptr;  // qgdp4: per row the heads the GDP core has finished (kern/gdp Layer::done; 0 between launches)
+    // prompt_graph_rows: one exec per shape of a chunk's graph (its node count: snapshots inside the chunk, the
+    // attention's rounds and the dead end change it), updated with each chunk's capture; pcap_: capturing on s_
+    static constexpr size_t kPromptGraphs = 8;
+    struct PromptGraph {
+        size_t nodes = 0;
+        uint64_t used = 0;
+        cudaGraphExec_t x = nullptr;
+    };
+    std::array<PromptGraph, kPromptGraphs> pgraphs_{};
+    uint64_t pgraph_use_ = 0;
+    bool pcap_ = false;
+    Result<void> prompt_graph_launch();
+    cudaGraphExec_t a4g_ = nullptr;   // qgdp4: the last core + follower graph, updated with each launch's capture
+    // qgdp4: one GDP core launch (L with done = a4c_, P sequences at seqs) and kern/gdp's a4_follow beside it writing
+    // GDP wo's A4 rows of bmid_'s rows into a4q_ / a4u_, as one graph on s_ (`label`: its profile mark)
+    Result<void> core_a4(const gdp::Layer& L, const int32_t* seqs, int P, const char* label);
     // qfuse: the bf16 rows whose A4 rows (a4q_, a4u_) / int8 rows (q8_, xs8_, prompt_a8 2) a producer wrote; lin() on
     // those rows skips its quantization. Cleared by every other write of those buffers.
     const uint16_t* a4_src_ = nullptr;

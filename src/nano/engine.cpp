@@ -19,6 +19,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <format>
 #include <future>
@@ -35,6 +36,7 @@
 #include "src/nano/copy_index.h"
 #include "src/nano/copy_views.h"
 #include "src/nano/ctx_fit.h"
+#include "src/nano/disk_store.h"
 #include "src/nano/forward.h"
 #include "src/nano/read_ahead.h"
 #include "src/nano/sample.h"
@@ -415,7 +417,19 @@ struct Pick {
     // own_r: where the request would have started from the slot's own state (the cache's counters)
     int copy_src = -1, copy_k = -1, copy_m = 0, own_r = 0;
     bool end = false;   // an exact repeat of the slot's last read (r = the whole prompt): its kept end (end_ok)
+    int disk = -1;      // lever 65: r comes from this stored conversation, read into the slot first (disk_take)
 };
+
+// Lever 65: where a request would go on in a stored conversation (disk_pick): its index, the position, the state there
+// (the last one, the conversation's own end, when the prompt goes on from all of it).
+struct DiskPick {
+    int c = -1, q = 0, state = -1;
+};
+// A stored conversation is read back only when it saves this many tokens over what the slots hold (reading a tail that
+// short costs less than the file).
+constexpr int kDiskMin = 256;
+// The disk store's staging buffer (pinned; made when a conversation is first written or read back).
+constexpr size_t kDiskStage = 64u << 20;
 
 // Exact repeats: what slot's last read kept (Forward::end_at / end_rows) as the engine knows it is still valid. T: the
 // read's end (-1: nothing valid); k: the snapshot entry at T - kTailRest the kept rows go on from, with its generation
@@ -1595,7 +1609,16 @@ private:
         std::array<SlotCand, 32> c{};
         std::array<Pick, 32> p{};
         const size_t S = slots_.size();
-        const CopyFrom cp = slot_keep_ > 0 ? best_copy(j) : CopyFrom{};
+        CopyFrom cp = slot_keep_ > 0 ? best_copy(j) : CopyFrom{};
+        DiskPick dk;
+        if (disk_ && !disk_->convs().empty()) {   // lever 65: a stored conversation takes the copy's place in the choice
+            int mem = cp.q;
+            for (size_t i = 0; i < S; ++i)
+                if (!slots_[i].job) mem = std::max(mem, pick_for(static_cast<int>(i), j).r);
+            dk = disk_pick(j);
+            if (dk.q < mem + (mem > 0 ? kDiskMin : 1)) dk = DiskPick{};
+            if (dk.c >= 0) cp = CopyFrom{}, cp.q = dk.q;
+        }
         for (size_t i = 0; i < S; ++i) {
             if (slots_[i].job) continue;
             p[i] = pick_for(static_cast<int>(i), j);
@@ -1611,8 +1634,239 @@ private:
             out.own_r = out.r;
             out.r = cp.q, out.snap = -1, out.live = false;
             out.copy_src = cp.src, out.copy_k = cp.k, out.copy_m = cp.m;
+        } else if (dk.c >= 0 && dk.q > out.r) {
+            out = Pick{};
+            out.r = dk.q, out.disk = dk.c;
         }
         return best;
+    }
+
+    // ---- Lever 65: the disk store (disk_store.h, README "Conversations kept across a restart") ----
+
+    // Where job j could go on in a stored conversation: at its end when the prompt goes on from all of it (as from a
+    // slot's own state), else from the latest state inside the shared part with kTailRest tokens left (as pick_for).
+    DiskPick disk_pick(const Job& j) const {
+        DiskPick best;
+        if (!o_.cache || !j.cache) return best;
+        const int T = static_cast<int>(j.ids.size());
+        for (size_t c = 0; c < disk_->convs().size(); ++c) {
+            const DiskConv& d = disk_->convs()[c];
+            if (d.salt != j.salt || static_cast<int>(d.tokens.size()) <= best.q) continue;
+            const int L = static_cast<int>(d.tokens.size()), m = static_cast<int>(shared_prefix(d.tokens, j.ids));
+            for (size_t s = 0; s < d.states.size(); ++s) {
+                const DiskState& st = d.states[s];
+                const bool end = st.kind == kDiskLive && m == L && T > L;
+                if ((end || (st.pos <= m && st.pos <= T - kTailRest)) && st.pos > best.q)
+                    best = {static_cast<int>(c), st.pos, static_cast<int>(s)};
+            }
+        }
+        return best;
+    }
+
+    // The staging buffer, on first use. Empty: no pinned memory.
+    std::span<uint8_t> disk_stage() {
+        if (!stage_) {
+            void* p = nullptr;
+            if (cudaHostAlloc(&p, kDiskStage, cudaHostAllocDefault) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return {};
+            }
+            stage_ = static_cast<uint8_t*>(p);
+            gpu::note_held(0, static_cast<int64_t>(kDiskStage));
+        }
+        return {stage_, kDiskStage};
+    }
+    void disk_close() {
+        if (stage_) cudaFreeHost(stage_), stage_ = nullptr, gpu::note_held(0, -static_cast<int64_t>(kDiskStage));
+        disk_.reset();
+    }
+
+    // What the stored bytes depend on: the server's version (its kernels), the checkpoint, the calibrated side file and
+    // every option that changes a cache row's or a state's bits or form. Not in it: what gives the same bits (slots,
+    // context, prompt chunk, expert_s2, experts_host, kv_pool, copy, the head's form) - a restart may change those.
+    std::string disk_fingerprint(const ForwardOptions& fo, int end_block) const {
+        const char* w2a4 = std::getenv("NIBBLER_NANO_W2A4");
+        std::string s = std::format("nano {}; blocks {}; trunk8 {}; trunk4 {} skip {:x}; prompt a8 {} moe4 {} t4x2 {} w2a4 {}; kv8 {}; moe_sparse {}; mtp {}; ",
+                                    o_.version.empty() ? "dev" : o_.version, end_block, o_.trunk8, o_.trunk4, o_.trunk4 ? o_.trunk4_skip : 0,
+                                    fo.prompt_a8, fo.prompt_moe4, fo.prompt_t4x2, w2a4 && *w2a4 ? w2a4 : "1", fo.kv8, fo.moe_sparse, fo.mtp > 0);
+        s += "model " + model_identity(o_.model_dir);
+        if (o_.trunk4 && !o_.trunk4_file.empty()) s += "trunk4 " + file_identity(o_.trunk4_file);
+        return s;
+    }
+
+    void disk_open(const ForwardOptions& fo, int end_block) {
+        if (o_.kv_disk_dir.empty()) return;
+        if (!o_.cache) {
+            std::printf("nano engine: disk store: off, it keeps the conversation cache, which is off\n");
+            return;
+        }
+        const Clock::time_point t0 = Clock::now();
+        state_b_ = Forward::snapshot_bytes(fo);
+        const DiskLayout lay{Forward::cache_bytes_per_token(fo) * kDiskRows, (state_b_ + 4095) / 4096 * 4096};
+        std::string err;
+        disk_ = DiskStore::open(o_.kv_disk_dir, disk_fingerprint(fo, end_block), lay,
+                                static_cast<uint64_t>(std::max(0.0, o_.kv_disk_gib) * 1073741824.0), &err);
+        if (!disk_) {
+            std::printf("nano engine: disk store: off: %s\n", err.c_str());
+            return;
+        }
+        std::printf("nano engine: disk store %s: %s, up to %g GiB (%.2f s)\n", o_.kv_disk_dir.c_str(), disk_->note().c_str(), o_.kv_disk_gib,
+                    ms_between(t0, Clock::now()) / 1000.0);
+    }
+
+    // Free slot i with nothing in it: no conversation, no snapshots, position 0 (its cache memory stays).
+    bool slot_clear(int i) {
+        cached_[static_cast<size_t>(i)] = Cached{};
+        for (int k = 0; k < F_->snapshots(); ++k) F_->drop_snap(i, k);
+        end_[static_cast<size_t>(i)] = KeptEnd{};
+        return static_cast<bool>(F_->reset(i));
+    }
+
+    // Slot i (just given to job j, its cache memory there) takes the stored conversation p.disk up to where the prompt
+    // goes on from it: the cache rows below, the state there as the slot's own, and the states up to there into the
+    // slot's snapshot entries. The slot is then as if that conversation had just ended in it, and p is chosen anew. A
+    // conversation taken whole leaves the store (the slot's goes back at the stop), one taken in part stays for its own
+    // next turn. A damaged file is deleted, and the request reads what the slots do not hold, as without the store.
+    void disk_take(int i, const Job& j, Pick& p) {
+        const Clock::time_point t0 = Clock::now();
+        const size_t ci = static_cast<size_t>(p.disk);
+        const DiskConv& d = disk_->convs()[ci];
+        const DiskPick at = disk_pick(j);   // the same choice as choose_slot's, with its state
+        Cached& c = cached_[static_cast<size_t>(i)];
+        if (c.valid && !c.ids.empty() && !c.spare) ++cstats_.evictions;
+        const size_t B = d.blocks(), need = static_cast<size_t>((at.q + kDiskRows - 1) / kDiskRows);
+        const int K = F_->snapshots(), n = static_cast<int>(d.tokens.size()), q = at.q;
+        const bool whole = q == n;
+        // the entries: the snapshots up to q, the lowest first (a new conversation comes back to it), then from the highest down
+        std::vector<int> entry(d.states.size(), -1);
+        std::vector<size_t> pieces;
+        for (size_t b = 0; b < need; ++b) pieces.push_back(b);
+        {
+            std::vector<size_t> can;
+            for (size_t s = 0; s < d.states.size(); ++s)
+                if (d.states[s].kind != kDiskLive && d.states[s].pos <= q) can.push_back(s);
+            if (static_cast<int>(can.size()) > K) can.erase(can.begin() + (K > 0 ? 1 : 0), can.end() - std::max(0, K - 1));
+            for (size_t k = 0; k < can.size() && k < static_cast<size_t>(K); ++k) entry[can[k]] = static_cast<int>(k);
+            for (size_t s = 0; s < d.states.size(); ++s)
+                if (entry[s] >= 0 || static_cast<int>(s) == at.state) pieces.push_back(B + s);
+        }
+        const auto ok = [](const Result<void>& r, std::string* e) { return r ? true : (*e = r.error().message, false); };
+        DiskMover to;
+        to.move = [&](size_t piece, uint8_t* host, std::string* e) {
+            if (piece < B) {
+                const int from = static_cast<int>(piece) * kDiskRows;
+                return ok(F_->rows_from_host(i, from, std::min(kDiskRows, q - from), kDiskRows, host), e);
+            }
+            const size_t s = piece - B;
+            if (entry[s] >= 0) {
+                if (!ok(F_->state_from_host(i, entry[s], d.states[s].pos, host), e)) return false;
+                kind_[static_cast<size_t>(i * K + entry[s])] = static_cast<uint8_t>(d.states[s].kind);
+            }
+            return static_cast<int>(s) != at.state || ok(F_->state_from_host(i, -1, q, host), e);
+        };
+        to.wait = [&](std::string* e) { return ok(F_->sync(), e); };
+        std::string err;
+        const std::span<uint8_t> stage = disk_stage();
+        const bool cleared = slot_clear(i);
+        if (stage.empty()) {   // the file is not at fault: it stays
+            std::printf("nano engine: disk store: off, no pinned memory for its buffer\n");
+            disk_.reset();
+        } else if (cleared && disk_->read(ci, pieces, stage, to, &err)) {
+            c.ids.assign(d.tokens.begin(), d.tokens.begin() + q);
+            c.salt = d.salt;
+            c.prompt = std::min(d.prompt, q);
+            c.used = round_;
+            c.valid = true;
+            size_t bytes = need * disk_->layout().block + (pieces.size() - need) * disk_->layout().state;
+            std::printf("nano engine: disk store: a conversation read back (%s, %d of %d tokens, %.1f MB) in %.1f ms\n", whole ? "whole" : "part",
+                        q, n, static_cast<double>(bytes) / 1e6, ms_between(t0, Clock::now()));
+            if (whole) disk_->remove(ci);
+        } else {
+            std::printf("nano engine: disk store: a conversation could not be read back, its file is deleted: %s\n", err.c_str());
+            disk_->remove(ci);
+            (void)slot_clear(i);
+        }
+        std::fflush(stdout);
+        p = repick(i, j);
+    }
+
+    // The clean stop: every slot's idle conversation to its file, the most recently used first while the cap has room;
+    // earlier files no request has read stay while there is room after those.
+    void disk_save() {
+        if (!disk_) return;
+        const Clock::time_point t0 = Clock::now();
+        struct Item {
+            int slot;
+            DiskConv c;
+            std::vector<int> entry;   // per state: its snapshot entry, -1: the slot's own
+        };
+        std::vector<int> idle;
+        for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
+            const Cached& c = cached_[static_cast<size_t>(i)];
+            // not a reply nobody goes on from (lever 53: its client went on from a read ahead without the thinking)
+            if (!slots_[static_cast<size_t>(i)].job && c.valid && !c.ids.empty() && !(c.spare && !c.ahead)) idle.push_back(i);
+        }
+        std::ranges::stable_sort(idle, [&](int a, int b) { return cached_[static_cast<size_t>(a)].used > cached_[static_cast<size_t>(b)].used; });
+        uint64_t room = disk_->cap();
+        std::vector<Item> items;
+        for (const int i : idle) {
+            const Cached& c = cached_[static_cast<size_t>(i)];
+            Item it{i, {}, {}};
+            const int n = static_cast<int>(c.ids.size());
+            for (int k = 0; k < F_->snapshots(); ++k)
+                if (const int at = F_->snap_pos(i, k); at >= 1 && at <= n) it.entry.push_back(k);
+            std::ranges::sort(it.entry, [&](int a, int b) { return F_->snap_pos(i, a) < F_->snap_pos(i, b); });
+            for (const int k : it.entry) it.c.states.push_back({F_->snap_pos(i, k), kind_[static_cast<size_t>(i * F_->snapshots() + k)], 0});
+            if (F_->pos(i) == n) {
+                if (auto r = F_->settle(i); r) it.entry.push_back(-1), it.c.states.push_back({n, kDiskLive, 0});
+                else std::printf("nano engine: disk store: slot %d's end is not stored: %s\n", i, r.error().message.c_str());
+            }
+            if (it.c.states.empty()) continue;   // nothing to go on from
+            it.c.tokens.assign(c.ids.begin(), c.ids.begin() + it.c.states.back().pos);
+            it.c.salt = c.salt;
+            it.c.prompt = std::min(c.prompt, it.c.states.back().pos);
+            it.c.name = disk_name(it.c.salt, it.c.tokens);
+            const uint64_t b = disk_->file_bytes(it.c.tokens.size(), it.c.salt.size(), it.c.states.size());
+            if (b > room || std::ranges::any_of(items, [&](const Item& o) { return o.c.name == it.c.name; })) continue;
+            room -= b;
+            items.push_back(std::move(it));
+        }
+        // the earlier files first: those that must go make room on the disk before anything is written
+        const uint64_t base = disk_->newest_stamp();
+        int kept = 0, deleted = 0;
+        for (size_t c = 0; c < disk_->convs().size();) {
+            const DiskConv& d = disk_->convs()[c];
+            if (std::ranges::any_of(items, [&](const Item& o) { return o.c.name == d.name; })) ++c;   // written anew
+            else if (d.bytes <= room) room -= d.bytes, ++kept, ++c;
+            else disk_->remove(c), ++deleted;
+        }
+        int wrote = 0;
+        uint64_t bytes = 0;
+        const std::span<uint8_t> stage = items.empty() ? std::span<uint8_t>{} : disk_stage();
+        if (!items.empty() && stage.empty()) std::printf("nano engine: disk store: no pinned memory for its buffer, nothing written\n"), items.clear();
+        const auto ok = [](const Result<void>& r, std::string* e) { return r ? true : (*e = r.error().message, false); };
+        for (size_t k = 0; k < items.size(); ++k) {
+            Item& it = items[k];
+            const size_t B = it.c.blocks();
+            const int n = static_cast<int>(it.c.tokens.size());
+            it.c.stamp = base + (items.size() - k);
+            DiskMover from;
+            from.move = [&](size_t piece, uint8_t* host, std::string* e) {
+                if (piece >= B) {
+                    std::memset(host + state_b_, 0, disk_->layout().state - state_b_);
+                    return ok(F_->state_to_host(it.slot, it.entry[piece - B], host), e);
+                }
+                const int at = static_cast<int>(piece) * kDiskRows;
+                return ok(F_->rows_to_host(it.slot, at, std::min(kDiskRows, n - at), kDiskRows, host), e);
+            };
+            from.wait = [&](std::string* e) { return ok(F_->sync(), e); };
+            std::string err;
+            if (disk_->write(it.c, stage, from, &err)) ++wrote, bytes += it.c.bytes;
+            else std::printf("nano engine: disk store: a conversation was not stored: %s\n", err.c_str());
+        }
+        std::printf("nano engine: disk store: wrote %d conversations (%.2f GB), kept %d older files, deleted %d, in %.2f s\n", wrote,
+                    static_cast<double>(bytes) / 1e9, kept, deleted, ms_between(t0, Clock::now()) / 1000.0);
+        std::fflush(stdout);
     }
 
     // The fork point is taken only this far past where the read starts (an eighth of the stride, at least 16: 1,024
@@ -2420,6 +2674,7 @@ private:
             std::printf("nano engine: copy corpus %d MiB (%.1f MiB of host memory, up to %zu tokens of earlier requests' replies and prompt tails as "
                         "copy drafts for the others; requests with a cache_salt neither add nor read)\n",
                         o_.copy_corpus_mib, corpus_->bytes() / 1048576.0, corpus_->capacity());
+        disk_open(fo, (*w)->end_block());
         std::fflush(stdout);
         publish();   // before ready: the server reads n_ctx from the first status
         if (graph_mem_) graph_mem(0, 0);
@@ -2503,6 +2758,7 @@ private:
                     for (size_t k = got.size(); k-- > g;) incoming_.push_front(got[k]);
                     break;
                 }
+                if (p.disk >= 0) disk_take(i, *j, p);
                 slots_[static_cast<size_t>(i)].wait_from = read_total_;
                 if (!follow(i, p)) start_slot(i, p);   // lever 54: or it waits for a read it shares a long prefix with
             }
@@ -2786,6 +3042,8 @@ private:
             fin.clocks = false;
             j->sink->done(fin);
         }
+        disk_save();   // lever 65: after the last callback, so nobody waits for it but the stop
+        disk_close();
         cand_.release();
         F_ = nullptr;
     }
@@ -2807,6 +3065,9 @@ private:
     std::vector<Cached> cached_;
     std::vector<uint8_t> kind_;   // [slots][snapshots]: what the entry holds (kPoint, kTail, kSys), while it holds one
     std::vector<KeptEnd> end_;    // [slots]: exact repeats, the end each slot's last read kept while it is valid
+    std::unique_ptr<DiskStore> disk_;   // lever 65, with kv_disk_dir: the stored conversations
+    uint8_t* stage_ = nullptr;          // its pinned staging buffer (disk_stage)
+    size_t state_b_ = 0;                // a state's bytes (in the files padded to whole 4 KiB)
     CacheStatus cstats_;     // the cache's running counts (lookups, hits, evictions, snapshots taken)
     bool pooled_ = false;    // kv_pool: the caches are one pool (Forward::kv_grow / kv_shrink, the methods kv_*)
     // NIBBLER_GRAPH_MEM=1 (development, as src/gpu's for the Qwen engine): one stderr line whenever the driver's

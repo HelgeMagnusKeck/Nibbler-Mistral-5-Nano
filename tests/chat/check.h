@@ -181,6 +181,7 @@ void test_goldens(const text::Tokenizer& tok, const std::string& repo);
 void test_encoder(const text::Tokenizer& tok);
 void test_cases(const text::Tokenizer& tok, const std::string& repo);
 void test_parser(const text::Tokenizer& tok);
+void test_mend(const text::Tokenizer& tok, const std::string& repo);
 void test_speed(const text::Tokenizer& tok, const std::string& repo);
 
 }  // namespace fp4::chat::test

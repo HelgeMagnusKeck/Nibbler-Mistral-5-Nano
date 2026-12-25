@@ -13,9 +13,10 @@ if [ "$(cat "/proc/$pid/comm" 2>/dev/null || true)" != nibbler ]; then
     exit 1
 fi
 kill -TERM "$pid"
-for ((i = 0; i < 50; ++i)); do
+# up to 30 s: with --kv-disk-dir the stop writes the cached conversations
+for ((i = 0; i < 300; ++i)); do
     kill -0 "$pid" 2>/dev/null || { rm -f "$pidfile"; echo "stop-nano.sh: stopped (PID $pid)"; exit 0; }
     sleep 0.1
 done
-echo "stop-nano.sh: PID $pid still runs after 5 s (a second stop-nano.sh ends a hanging stop)" >&2
+echo "stop-nano.sh: PID $pid still runs after 30 s (a second stop-nano.sh ends a hanging stop)" >&2
 exit 1

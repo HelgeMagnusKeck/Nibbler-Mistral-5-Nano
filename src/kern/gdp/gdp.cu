@@ -4,12 +4,14 @@
 // parallel again. Every row gets the same arithmetic wherever it sits, so decode (a 1-row sequence) and prompts of any
 // cut give the same bits. The window form is the prompt form that also stores the state after every row (rollback).
 // Prompts run split_kernel: the same arithmetic on two CTAs per head (half the value rows each, producer warps ahead).
+// a4_follow runs beside a prompt launch and quantizes its output rows for an NVFP4 wo as they complete.
 #include "src/kern/gdp/gdp.h"
 
 #include <cuda_bf16.h>
 
 #include <cstdlib>
 
+#include "src/kern/prod/a4.cuh"
 #include "src/kern/prod/q8g.cuh"
 
 namespace fp4::gdp {
@@ -102,6 +104,19 @@ __device__ __forceinline__ void put_out(const Layer& L, size_t row, int h, int l
         *reinterpret_cast<uint32_t*>(L.out16 + row * L.ld_out16 + h * kDv + 2 * lane) = bf16x2(n0, n1);
     else if (L.out)
         *reinterpret_cast<float2*>(L.out + row * L.ld_out + h * kDv + 2 * lane) = make_float2(n0, n1);
+}
+
+// Layer::done: rows r0 + i (bit i of mask) of a gated-norm warp hold this head's values now, so each counts one more
+// finished head. Release at GPU scope: the lanes' stores before the warp barrier, then one fence and the adds by lane 0
+// (the fence is cumulative: it orders what the other lanes stored before the barrier). A fence waits for the warp's
+// outstanding memory operations, so callers put it where none is pending that they would not wait for anyway.
+__device__ __forceinline__ void rows_done(unsigned* done, size_t r0, unsigned mask, int lane) {
+    __syncwarp();
+    if (lane == 0 && mask) {
+        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+        for (int i = 0; mask; ++i, mask >>= 1)
+            if (mask & 1u) asm volatile("red.relaxed.gpu.global.add.u32 [%0], 1;" ::"l"(done + r0 + i) : "memory");
+    }
 }
 
 // Sum over the 8 lanes of a group (lane bits 0..2): every lane ends with the same bits.
@@ -462,6 +477,7 @@ __global__ void __launch_bounds__(kThreads, 1) gdp_kernel(const Layer L, const i
                 const float inv = 1.0f / sqrtf(q * (1.0f / kDv) + kNormEps);
                 const float n0 = r0 * inv * wn0, n1 = r1 * inv * wn1;
                 put_out(L, row, h, lane, n0, n1);
+                if (!kLazy && L.done) rows_done(L.done, row, 1u, lane);   // a4_follow: not the production form, no deferral
             }
             gcur = gnxt;
         }
@@ -758,7 +774,13 @@ __global__ void __launch_bounds__(kThr, 1) split_kernel(const Layer L, const int
         issue(0);
         uint32_t g_nxt = gate_raw(0);
         uint2 z_nxt0 = make_uint2(0u, 0u), z_nxt1 = make_uint2(0u, 0u);
+        // Layer::done: the rows of the last step's gated norm (from row dr0, bits dmask), counted at the top of the next
+        // step, when its stores have long landed (a fence right behind them would wait for them; that form was not
+        // measured: this one costs nothing measurable, kern_gdp_tests follow)
+        size_t dr0 = 0;
+        unsigned dmask = 0u;
         for (int t = 0; t < ntiles + kLag; ++t) {
+            if (norm_warp && L.done) rows_done(L.done, dr0, dmask, lane), dmask = 0u;
             // this step's gate inputs (tile t) and z (tile t - kLag), loaded in the last one; then the next ones
             const uint32_t graw = g_nxt;
             const uint2 zr0 = z_nxt0, zr1 = z_nxt1;
@@ -844,9 +866,12 @@ __global__ void __launch_bounds__(kThr, 1) split_kernel(const Layer L, const int
                     if (gi1 < ntt)
                         gated_norm(L, *reinterpret_cast<const float2*>(&sm.o[bo][gi1][2 * lane]), zr1, f32, wn0, wn1,
                                    (size_t)(row0 + tt * kBlk + gi1), h, lane);
+                    dr0 = (size_t)(row0 + tt * kBlk);
+                    dmask = (gi0 < ntt ? 1u << gi0 : 0u) | (gi1 < ntt ? 1u << gi1 : 0u);
                 }
             }
         }
+        if (norm_warp && L.done) rows_done(L.done, dr0, dmask, lane);   // the last tile's rows
         // The hist of this lane's channels: q and k from rank 0 only (both CTAs computed them), v from each; after the
         // cluster barrier, as rank 1 reads the q and k hist at its start (a short sequence can end here before that).
         cluster_arrive();
@@ -866,6 +891,79 @@ __global__ void __launch_bounds__(kThr, 1) split_kernel(const Layer L, const int
 }
 
 }   // namespace split
+
+// ------------------------------------------------------------------------------------------------ A4 rows beside
+// a4_follow (gdp.h): one warp per CTA; row r of the launch (sequences in table order, flat index k) belongs to CTA
+// k mod gridDim.x. A row's 1,536 values sit in the warp as kern/prod's pass holds them in its first 6 warps: lane l
+// holds the 8-value chunks 32 j + l, so chunk c is in lane c mod 32 as in the pass's thread c, and a4.cuh's put (shuffles
+// within 8-lane steps) gets the same lanes; the unit is the exact maximum, whatever the order. So the bytes are the
+// pass's. Rows of one CTA complete about every gridDim.x / 8 tiles (several us apart): it sleeps between polls.
+namespace follow {
+
+constexpr int kJ = kOut / 256;   // chunks of 8 values per lane
+static_assert(kOut % 256 == 0);
+
+__device__ __forceinline__ unsigned ld_relaxed(const unsigned* p) {
+    unsigned v;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+__device__ __forceinline__ uint4 ld_cg(const void* p) {   // L2 only: the core's rows, written from other SMs
+    uint4 v;
+    asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
+    return v;
+}
+
+__global__ void __launch_bounds__(32) a4_kernel(const uint16_t* __restrict__ x, int ldx, uint8_t* __restrict__ q, int ldq,
+                                                float* __restrict__ u, unsigned* done, const Seq* seqs, int max_seqs) {
+    pdl_trigger();   // GDP wo may be placed: it waits for this kernel's completion
+    const int G = (int)gridDim.x, c = (int)blockIdx.x, lane = (int)threadIdx.x;
+    int k0 = 0;   // flat index of the sequence's first row
+    for (int p = 0; p < max_seqs; ++p) {
+        const Seq sq = seqs[p];   // host-written before the launch (as `early` reads it)
+        if (sq.nrows <= 0) continue;
+        for (int i = ((c - k0) % G + G) % G; i < sq.nrows; i += G) {
+            const size_t row = (size_t)(sq.row0 + i);
+            unsigned* const d = done + row;
+            if (ld_relaxed(d) < (unsigned)kHeads) {
+                unsigned ns = 128;
+                do {
+                    __nanosleep(ns);
+                    ns = ns < 1024 ? 2 * ns : ns;
+                } while (ld_relaxed(d) < (unsigned)kHeads);
+            }
+            asm volatile("fence.acq_rel.gpu;" ::: "memory");   // with the poll that saw kHeads: acquire
+            const uint16_t* const xr = x + row * ldx;
+            float v[kJ][8];
+#pragma unroll
+            for (int j = 0; j < kJ; ++j) {
+                const uint4 w = ld_cg(xr + 8 * (32 * j + lane));
+                const uint32_t pw[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+                for (int e = 0; e < 4; ++e) v[j][2 * e] = __uint_as_float(pw[e] << 16), v[j][2 * e + 1] = __uint_as_float(pw[e] & 0xffff0000u);
+            }
+            float m = 0.f;
+#pragma unroll
+            for (int j = 0; j < kJ; ++j)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) m = fmaxf(m, fabsf(v[j][e]));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            const float s = m > 0.f ? __fdiv_rn(m, 2688.f) : 1.f;   // a4.cuh quantize_row's unit
+            if (lane == 0) {
+                u[row] = s;
+                *d = 0u;   // every head has counted: the next launch starts from 0
+            }
+            uint8_t* const qr = q + row * ldq;
+#pragma unroll
+            for (int j = 0; j < kJ; ++j) kern::a4::put(v[j], s, qr, kOut, (32 * j + lane) >> 3, true);
+        }
+        k0 += sq.nrows;
+    }
+    pdl_wait();   // completes after the prompt launch: whatever waits for this kernel sees all of it
+}
+
+}   // namespace follow
 
 cudaError_t launch(const void* f, dim3 grid, const Layer& L, const int32_t* row_state, const Seq* seqs,
                    cudaStream_t s, bool pdl, int threads = kThreads, size_t smem = sizeof(Smem), int cluster = 1) {
@@ -912,18 +1010,21 @@ cudaError_t smem_attr() {   // more than 48 KB of shared memory: once per kernel
 
 cudaError_t decode(const Layer& L, const int32_t* row_state, int rows_cap, cudaStream_t s, bool pdl) {
     if (rows_cap <= 0) return cudaSuccess;
+    if (L.done) return cudaErrorInvalidValue;   // prompt forms only
     if (const cudaError_t e = smem_attr(); e != cudaSuccess) return e;
     return launch((const void*)gdp_kernel<Mode::decode>, dim3(kHeads, rows_cap), L, row_state, nullptr, s, pdl);
 }
 
 cudaError_t prompt_cta(const Layer& L, const Seq* seqs, int max_seqs, cudaStream_t s, bool pdl) {
     if (max_seqs <= 0) return cudaSuccess;
+    if (L.done && !L.out16) return cudaErrorInvalidValue;
     if (const cudaError_t e = smem_attr(); e != cudaSuccess) return e;
     return launch((const void*)gdp_kernel<Mode::prompt>, dim3(kHeads, max_seqs), L, nullptr, seqs, s, pdl);
 }
 
 cudaError_t prompt_split(const Layer& L, const Seq* seqs, int max_seqs, cudaStream_t s, bool pdl) {
     if (max_seqs <= 0) return cudaSuccess;
+    if (L.done && !L.out16) return cudaErrorInvalidValue;
     if (const cudaError_t e = smem_attr(); e != cudaSuccess) return e;
     return launch((const void*)split::split_kernel, dim3(2 * kHeads, max_seqs), L, nullptr, seqs, s, pdl, split::kThr,
                   sizeof(split::Smem), 2);
@@ -940,8 +1041,28 @@ cudaError_t prompt(const Layer& L, const Seq* seqs, int max_seqs, cudaStream_t s
 
 cudaError_t window(const Layer& L, const Seq* seqs, int max_seqs, const int32_t* row_out, cudaStream_t s, bool pdl) {
     if (max_seqs <= 0) return cudaSuccess;
+    if (L.done) return cudaErrorInvalidValue;   // prompt forms only
     if (const cudaError_t e = smem_attr(); e != cudaSuccess) return e;
     return launch((const void*)gdp_kernel<Mode::window>, dim3(kHeads, max_seqs), L, row_out, seqs, s, pdl);
+}
+
+cudaError_t a4_follow(const uint16_t* out16, int ld_out16, uint8_t* q, int ldq, float* u, unsigned* done, const Seq* seqs,
+                      int max_seqs, cudaStream_t s, bool pdl, int ctas, int smem) {
+    if (max_seqs <= 0) return cudaSuccess;
+    if (!out16 || !q || !u || !done || !seqs || (reinterpret_cast<uintptr_t>(out16) & 15) || ld_out16 < kOut || ld_out16 % 8 ||
+        ldq < kOut + kOut / 8 || ldq % 16 || ctas < 0 || smem < -1 || smem > 48 * 1024)
+        return cudaErrorInvalidValue;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(ctas > 0 ? ctas : 48);
+    cfg.blockDim = dim3(32);
+    cfg.dynamicSmemBytes = smem >= 0 ? (size_t)smem : 4096;
+    cfg.stream = s;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = pdl ? at : nullptr;
+    cfg.numAttrs = pdl ? 1 : 0;
+    return cudaLaunchKernelEx(&cfg, follow::a4_kernel, out16, ld_out16, q, ldq, u, done, seqs, max_seqs);
 }
 
 }   // namespace fp4::gdp

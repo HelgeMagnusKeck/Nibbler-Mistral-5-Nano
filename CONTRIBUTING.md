@@ -1,8 +1,9 @@
 # Contributing to Nibbler
 
-Thank you for wanting to help. Nibbler does one thing: it runs Qwen4-35B-A3B in NVIDIA's NVFP4 format as fast as
-the memory of one chip allows. The chip is the NVIDIA N1X / GB10 (Blackwell, sm_121a), in the RTX Spark laptops under
-Windows 11 on Arm and in the DGX Spark under DGX OS. Most of these rules follow from that.
+Thank you for wanting to help. Nibbler does one thing, in this repository for Mistral 5 Nano 95B-A7B: it runs the model
+from Mistral's own checkpoint (routed experts in 4 bits, MXFP4) as fast as the memory of one chip allows. The chip is
+the NVIDIA N1X / GB10 (Blackwell, sm_121a), in the RTX Spark laptops under Windows 11 on Arm and in the DGX Spark under
+DGX OS. Most of these rules follow from that.
 
 ## Before you start
 
@@ -15,9 +16,7 @@ Windows 11 on Arm and in the DGX Spark under DGX OS. Most of these rules follow 
 
 ## Branches
 
-- **Pull requests go against `development`**, never `main`.
-- `main` holds what has been released. The owner merges `development` into `main` and makes the releases;
-  pre-releases come from `development`.
+- **Pull requests go against `main`.** The owner merges them there and makes the releases from it.
 - Pull requests are squash-merged: one pull request becomes one commit, with you as its author.
 
 ## What fits Nibbler
@@ -83,5 +82,5 @@ details, and the owner will get back to you.
 
 ## After you open a pull request
 
-The owner reviews it, may ask for changes or more measurements, and merges it into `development`. It ships in the
+The owner reviews it, may ask for changes or more measurements, and merges it into `main`. It ships in the
 next release.

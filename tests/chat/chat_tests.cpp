@@ -1,7 +1,8 @@
 // chat_tests: the Mistral v15 chat encoder and the reply parser against the worked examples of docs/nano/11-chat.md
 // (tools/nano/chat_examples.json), the encoder's own rules, generated requests and replies checked by
-// tools/nano/chat_ref.py (cases.json), hand-written parser cases, hostile output and speed. Exit 0 if all passed.
-//   chat_tests [model dir] [goldens] [encoder] [cases] [parser] [speed]      (no section named: all of them)
+// tools/nano/chat_ref.py (cases.json), hand-written parser cases, tool-call arguments with misplaced backslashes, hostile
+// output and speed. Exit 0 if all passed.
+//   chat_tests [model dir] [goldens] [encoder] [cases] [parser] [mend] [speed]      (no section named: all of them)
 #include <cstdio>
 #include <cstring>
 
@@ -63,10 +64,10 @@ int main(int argc, char** argv) {
     using namespace fp4;
     using namespace fp4::chat::test;
     std::string model = default_model_dir();
-    constexpr int kSections = 5;
+    constexpr int kSections = 6;
     bool sections[kSections] = {};
     bool any = false;
-    const char* names[kSections] = {"goldens", "encoder", "cases", "parser", "speed"};
+    const char* names[kSections] = {"goldens", "encoder", "cases", "parser", "mend", "speed"};
     for (int a = 1; a < argc; ++a) {
         bool known = false;
         for (int s = 0; s < kSections; ++s)
@@ -88,7 +89,8 @@ int main(int argc, char** argv) {
     if (sections[1]) test_encoder(tok);
     if (sections[2]) test_cases(tok, repo);
     if (sections[3]) test_parser(tok);
-    if (sections[4]) test_speed(tok, repo);
+    if (sections[4]) test_mend(tok, repo);
+    if (sections[5]) test_speed(tok, repo);
     std::printf("%lld checks, %lld failed, %.1f s\n", g_tally.checks, g_tally.fails, now_s() - t0);
     std::printf("%s\n", g_tally.fails == 0 ? "PASS" : "FAIL");
     return g_tally.fails == 0 ? 0 : 1;

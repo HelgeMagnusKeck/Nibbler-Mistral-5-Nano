@@ -27,7 +27,7 @@ By hand
 
      bin\nibbler.exe --models D:\Models\Mistral-5-Nano --port 8086 --slots 8 --ctx 262144 --trunk8 --head8
          --head-screen --prompt-a8 2 --prompt-moe4 --kv8 --moe-sparse --mtp 1 --mtp-hot 32768
-         --copy 32 --snapshots 3 --snap-stride 8192
+         --copy 32 --copy-wide 128 --snapshots 3 --snap-stride 8192
 
      (one line; these are the Nibbler App's settings). The server answers on http://127.0.0.1:8086 with the
      OpenAI and Anthropic APIs, and its dashboard is at that address. Loading takes 10 to 20 seconds once the
@@ -41,6 +41,11 @@ By hand
   with an error instead. The pinned host memory the server takes (the token embedding and, with --head-screen,
   the 8-bit output head) is in Windows' RAM, not in the GPU share, so it does not count here. --ctx takes 2 to
   2097152 tokens; anything else stops the start.
+  Conversations across a restart: --kv-disk-dir C:\Users\you\AppData\Local\Nibbler\kv-cache writes the cached
+  conversations to that folder when the server stops (Ctrl+C) and reads one back when a request goes on with it, so
+  the first turn after a restart does not read the whole prompt again. It stores what users wrote, so it is off by
+  default; the server makes the folder readable by you alone. --kv-disk-gib G is the most it holds (default 8).
+  Closing the console window or ending the process in the Task Manager writes nothing.
   Pictures given as http(s) URLs are downloaded by the server, from public addresses only: a URL that leads to
   this machine, the local network (10.x, 172.16-31.x, 192.168.x, 100.64-127.x), a link-local or metadata address
   (169.254.x) or other special addresses is refused, also by way of a name or a redirect. --image-fetch-private

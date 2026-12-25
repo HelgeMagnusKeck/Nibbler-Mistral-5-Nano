@@ -1,10 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="550" viewBox="0 0 1120 550" role="img" aria-label="Nibbler for Mistral 5 Nano, work in progress: Nano 95B-A7B Mistral 5 Nano Preview; RTX Spark N1X laptops, Windows on Arm; DGX Spark GB10, Linux (DGX OS); 64 GB GPU memory share it needs. Speeds: 452 tok/s rewriting a C++ file; 245 tok/s editing a file like an agent; 134 tok/s writing new code, one request; 531 tok/s 32 requests at once, in total; 6,281 tok/s prefill, reading a prompt; 186 tok/s mean speed of 15 writing tests. mistralai/NemoChonk-Nano-95B-A7B-Preview: 0.0098 KL vs BF16, nats (same top token 96.5 %); 221K context x 8 slots (221,184 tokens each)">
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="550" viewBox="0 0 1120 550" role="img" aria-label="Nibbler for Mistral 5 Nano: Nano 95B-A7B Mistral 5 Nano; RTX Spark N1X laptops, Windows on Arm; DGX Spark GB10, Linux (DGX OS); 64 GB GPU memory share it needs. Speeds: 452 tok/s rewriting a C++ file; 245 tok/s editing a file like an agent; 134 tok/s writing new code, one request; 531 tok/s 32 requests at once, in total; 6,281 tok/s prefill, reading a prompt; 186 tok/s mean speed of 15 writing tests. mistralai/NemoChonk-Nano-95B-A7B: 0.0098 KL vs BF16, nats (same top token 96.5 %); 221K context x 8 slots (221,184 tokens each)">
 <rect width="1120" height="550" rx="14" fill="#111111"/>
 <g font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif">
 <rect x="24.5" y="24.5" width="255.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
 <rect x="24.0" y="36.0" width="3" height="77.0" fill="#9c9c9c"/>
 <text x="44.0" y="70.0" font-size="30" font-weight="600" fill="#efefef">Nano<tspan font-size="18" font-weight="400" fill="#9c9c9c" dx="7">95B-A7B</tspan></text>
-<text x="44.0" y="95.0" font-size="14" fill="#efefef">Mistral 5 Nano Preview</text>
+<text x="44.0" y="95.0" font-size="14" fill="#efefef">Mistral 5 Nano</text>
 <text x="44.0" y="113.0" font-size="12" fill="#9c9c9c">6.7B active, MXFP4 experts</text>
 <rect x="296.5" y="24.5" width="255.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
 <rect x="296.0" y="36.0" width="3" height="77.0" fill="#9c9c9c"/>
@@ -53,8 +53,8 @@
 <text x="771.3" y="396.0" font-size="13" fill="#9c9c9c">prose: 145, mean of 6</text>
 <rect x="24.5" y="425.5" width="671.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
 <rect x="24.0" y="437.0" width="3" height="77.0" fill="#e5b43c"/>
-<text x="46" y="463" font-size="13" font-weight="600" letter-spacing="1.5" fill="#e5b43c">WORK IN PROGRESS · PREVIEW MODEL</text>
-<text x="46" y="492" font-size="24" font-weight="600" fill="#efefef">mistralai/NemoChonk-Nano-95B-A7B-Preview</text>
+<text x="46" y="463" font-size="13" font-weight="600" letter-spacing="1.5" fill="#e5b43c">THE MODEL IT RUNS</text>
+<text x="46" y="492" font-size="24" font-weight="600" fill="#efefef">mistralai/NemoChonk-Nano-95B-A7B</text>
 <text x="46" y="515" font-size="13" fill="#9c9c9c">Mistral 5 Ecosystem Open-Weight License · best of 0.4.8, 0.4.11, 0.4.13 and a dev build, Surface Laptop Ultra</text>
 <rect x="712.5" y="425.5" width="183.0" height="100.0" rx="8" fill="#191919" stroke="#ffffff" stroke-opacity="0.1"/>
 <rect x="712.0" y="437.0" width="3" height="77.0" fill="#9c9c9c"/>

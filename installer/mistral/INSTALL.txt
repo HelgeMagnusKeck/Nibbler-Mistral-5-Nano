@@ -1,8 +1,8 @@
-Nibbler for Mistral 5 Nano - a server for Mistral 5 Nano 95B-A7B on NVIDIA RTX Spark laptops (preview)
-=====================================================================================================
+Nibbler for Mistral 5 Nano - a server for Mistral 5 Nano 95B-A7B on NVIDIA RTX Spark laptops
+============================================================================================
 https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano
 
-The model is a preview, and so is this server. It is tested on one RTX Spark laptop with a 64 GB GPU share.
+This server is tested on one RTX Spark laptop with a 64 GB GPU share.
 
 What it needs
   - A Windows 11 on Arm laptop with the NVIDIA N1X (RTX Spark) GPU and 128 GB of memory

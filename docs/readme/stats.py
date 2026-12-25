@@ -16,7 +16,7 @@ from xml.sax.saxutils import escape
 
 out = sys.argv[1]
 INFO = [  # big text, small text after it, what, detail
-    ("Nano", "95B-A7B", "Mistral 5 Nano Preview", "6.7B active, MXFP4 experts"),
+    ("Nano", "95B-A7B", "Mistral 5 Nano", "6.7B active, MXFP4 experts"),
     ("RTX Spark", "", "N1X laptops, Windows on Arm", "where it is tested"),
     ("DGX Spark", "", "GB10, Linux (DGX OS)", "works in a user's tests"),
     ("64", "GB", "GPU memory share it needs", "61.4 GiB in use with -Best"),
@@ -29,11 +29,11 @@ TILES = [  # big number, unit, what, detail, series
     ("6,281", "tok/s", "prefill, reading a prompt", "5,102 tok/s at 128K tokens", "read"),
     ("186", "tok/s", "mean speed of 15 writing tests", "prose: 145, mean of 6", "write"),
 ]
-MODEL = ("WORK IN PROGRESS · PREVIEW MODEL", "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+MODEL = ("THE MODEL IT RUNS", "mistralai/NemoChonk-Nano-95B-A7B",   # its Hugging Face name ends in -Preview
          "Mistral 5 Ecosystem Open-Weight License · best of 0.4.8, 0.4.11, 0.4.13 and a dev build, Surface Laptop Ultra")
 SCORES = [("0.0098", "KL vs BF16, nats", "same top token 96.5 %"), ("221K", "context x 8 slots", "221,184 tokens each")]
 SERIES = {"write": "#338ced", "read": "#e76624"}   # src/server/dashboard.html --write, --read
-WIP, NEUTRAL = "#e5b43c", "#9c9c9c"
+ACCENT, NEUTRAL = "#e5b43c", "#9c9c9c"
 BAND, SURFACE, INK, INK2 = "#111111", "#191919", "#efefef", "#9c9c9c"
 W, PAD, GAP = 1120, 24, 16
 INFO_H, TILE_H, CP_H = 101, 126, 101
@@ -47,7 +47,7 @@ def card(s, x, y, w, h, accent):
     s.append(f'<rect x="{x:.1f}" y="{y + 12:.1f}" width="3" height="{h - 24:.1f}" fill="{accent}"/>')
 
 
-label = ("Nibbler for Mistral 5 Nano, work in progress: "
+label = ("Nibbler for Mistral 5 Nano: "
          + "; ".join(" ".join(p for p in (a, b, c) if p) for a, b, c, _ in INFO)
          + ". Speeds: " + "; ".join(f"{n} {u} {w}" for n, u, w, _, _ in TILES) + f". {MODEL[1]}: "
          + "; ".join(f"{n} {w} ({d})" for n, w, d in SCORES))
@@ -83,9 +83,9 @@ for i, (num, unit, what, detail, series) in enumerate(TILES):
 y = y0 + 2 * (TILE_H + GAP)
 sw = 184
 cw = W - 2 * PAD - 2 * (sw + GAP)
-card(s, PAD, y, cw, CP_H, WIP)
+card(s, PAD, y, cw, CP_H, ACCENT)
 kicker, name, note = MODEL
-s.append(f'<text x="{PAD + 22}" y="{y + 38}" font-size="13" font-weight="600" letter-spacing="1.5" fill="{WIP}">{escape(kicker)}</text>')
+s.append(f'<text x="{PAD + 22}" y="{y + 38}" font-size="13" font-weight="600" letter-spacing="1.5" fill="{ACCENT}">{escape(kicker)}</text>')
 s.append(f'<text x="{PAD + 22}" y="{y + 67}" font-size="24" font-weight="600" fill="{INK}">{escape(name)}</text>')
 s.append(f'<text x="{PAD + 22}" y="{y + 90}" font-size="13" fill="{INK2}">{escape(note)}</text>')
 for i, (num, what, detail) in enumerate(SCORES):

@@ -1,9 +1,9 @@
-Nibbler for Mistral 5 Nano - a server for Mistral 5 Nano 95B-A7B on the NVIDIA DGX Spark (preview, untested)
-=========================================================================================================
+Nibbler for Mistral 5 Nano - a server for Mistral 5 Nano 95B-A7B on the NVIDIA DGX Spark (untested)
+===================================================================================================
 https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano
 
-The model is a preview, and so is this server. The Linux version is built for the DGX Spark (GB10) but has NOT
-been run on one yet: it is tested on Windows (RTX Spark laptop) only. Reports are welcome as GitHub issues.
+The Linux version is built for the DGX Spark (GB10) but has NOT been run on one yet: it is tested on Windows (RTX
+Spark laptop) only. Reports are welcome as GitHub issues.
 
 What it needs
   - An NVIDIA DGX Spark (or another GB10 machine) with DGX OS and the stock NVIDIA driver (580 or newer)

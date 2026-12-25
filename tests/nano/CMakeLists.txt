@@ -20,6 +20,7 @@
 #                     foreign files, the size limit, private files
 #   nano_ctx_fit_test the start's context fit (src/nano/ctx_fit.h) with made-up figures: free memory on Windows / WSL
 #                     and on unified memory (DGX Spark), pinned memory, the context chosen with and without --ctx-strict
+#   nano_row_price_test a verify row's price for mtp_auto (src/nano/row_price.h, lever 86) from made-up rounds (no GPU)
 #   nano_snap_test    Forward::run_snap (snapshots inside a chunk) and copy_rows / copy_snap on blocks 0-3 and the head:
 #                     the bytes of a snapshot() between two runs, the logits and drafts of a plain run after a restore
 #                     and after a copy into another slot
@@ -107,6 +108,9 @@ target_link_libraries(nano_views_test PRIVATE fp4_text)
 
 # nano_ctx_fit_test: the context fit (src/nano/ctx_fit.h: free memory, unified or not, --ctx-strict) on the CPU, no GPU
 add_executable(nano_ctx_fit_test ctx_fit_test.cpp)
+
+# nano_row_price_test: a verify row's price for mtp_auto (src/nano/row_price.h, lever 86) on the CPU, no GPU
+add_executable(nano_row_price_test row_price_test.cpp)
 
 add_executable(nano_slots slots.cpp)
 target_link_libraries(nano_slots PRIVATE fp4_nano fp4_text)

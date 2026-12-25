@@ -58,27 +58,39 @@ void test_parser(const text::Tokenizer& tok) {
     std::vector<Event> ev;
     const auto ids = [&](std::string_view s) { return reply_ids(tok, s); };
 
-    // tool_start comes with [ARGS] and the stripped name; tool_end as soon as the JSON value is complete
-    {
-        parser.reset(false, {});
-        bool start_at_args = false, end_at_brace = false;
-        std::string name;
-        for (TokenId id : ids("[TOOL_CALLS] get_weather \n[ARGS]  {\"city\": \"Paris\"}")) {
-            parser.push(id, ev);
-            for (const Event& e : ev) {
-                if (e.kind == EventKind::tool_start) {
-                    start_at_args = id == tk::kArgs;
-                    name = e.text;
+    // tool_start comes with [ARGS] and the stripped name; tool_end as soon as the JSON value is complete, or, when it has a
+    // text in it (whose last "} may be its own), with the next token: </s>, a second call's [TOOL_CALLS]
+    for (const std::string args : {"{\"days\": 3, \"at\": [\"x\"]}", "{\"city\": \"Paris\"}", "{\"a\": [{\"b\": \"\"}]}"}) {
+        const bool text = args[2] != 'd';
+        for (const TokenId next : {tk::kEos, tk::kToolCalls}) {
+            parser.reset(false, {});
+            bool start_at_args = false, end_at_brace = false, end_next = false;
+            std::string name, sent;
+            for (TokenId id : ids("[TOOL_CALLS] get_weather \n[ARGS]  " + args)) {
+                parser.push(id, ev);
+                for (const Event& e : ev) {
+                    if (e.kind == EventKind::tool_start) {
+                        start_at_args = id == tk::kArgs;
+                        name = e.text;
+                    }
+                    if (e.kind == EventKind::tool_args) sent += e.text;
+                    if (e.kind == EventKind::tool_end) end_at_brace = e.complete && e.text == args;
                 }
-                if (e.kind == EventKind::tool_end) end_at_brace = e.complete && e.text == "{\"city\": \"Paris\"}";
             }
+            expect(start_at_args && name == "get_weather", "parser: tool_start at [ARGS] with the stripped name ('%s')", name.c_str());
+            expect(sent == (text ? args.substr(0, args.rfind('"')) : args) && end_at_brace != text && parser.call_open() == text,
+                   "parser: %s when its value closes: '%s' was sent, tool_end %s", args.c_str(), sent.c_str(), end_at_brace ? "came" : "did not come");
+            parser.push(next, ev);
+            for (const Event& e : ev) {
+                if (e.kind == EventKind::tool_args) sent += e.text;
+                if (e.kind == EventKind::tool_end) end_next = e.complete && e.text == args;
+            }
+            expect(end_next == text && sent == args && parser.calls_complete() == 1, "parser: %s, the token behind it: '%s' was sent, tool_end %s",
+                   args.c_str(), sent.c_str(), end_next ? "came" : "did not come");
+            if (next != tk::kEos) continue;
+            expect(parser.ended() && parser.finish_reason() == "tool_calls", "parser: finish_reason tool_calls");
+            expect(!parser.push(1200, ev) && ev.empty(), "parser: nothing after the end");
         }
-        expect(start_at_args && name == "get_weather", "parser: tool_start at [ARGS] with the stripped name ('%s')",
-               name.c_str());
-        expect(end_at_brace && parser.calls_complete() == 1, "parser: tool_end when the value closes, before </s>");
-        parser.push(tk::kEos, ev);
-        expect(parser.ended() && parser.finish_reason() == "tool_calls", "parser: finish_reason tool_calls");
-        expect(!parser.push(1200, ev) && ev.empty(), "parser: nothing after the end");
     }
     // in_thinking follows the markers
     {
@@ -100,9 +112,18 @@ void test_parser(const text::Tokenizer& tok) {
                    r.calls[0].streamed == r.calls[0].args && r.finish == "length" && parser.call_cut(),
                "parser: a cut call (args '%s', raw '%s')", r.calls.empty() ? "" : r.calls[0].args.c_str(),
                r.calls.empty() ? "" : r.calls[0].raw.c_str());
-        const Reply done = run(parser, ids("[TOOL_CALLS]write[ARGS]{\"a\": 1} and more"), true);
-        expect(done.calls.size() == 1 && done.calls[0].complete && done.finish == "length" && !parser.call_cut(),
-               "parser: a call whose value was complete is not cut by the cap");
+        for (const char* whole : {"{\"a\": 1}", "{\"a\": \"b\"}"})
+            for (const char* more : {"", " and more"}) {
+                const Reply done = run(parser, ids(std::string("[TOOL_CALLS]write[ARGS]") + whole + more), true);
+                expect(done.calls.size() == 1 && done.calls[0].complete && done.calls[0].args == whole && done.calls[0].streamed == whole &&
+                           done.finish == "length" && !parser.call_cut(),
+                       "parser: a call whose value was complete is not cut by the cap (%s%s)", whole, more);
+            }
+        const std::string open = "{\"a\": \"print(\"}\") and";   // the cap came inside the text, not behind the value
+        const Reply inside = run(parser, ids("[TOOL_CALLS]write[ARGS]" + open), true);
+        expect(inside.calls.size() == 1 && !inside.calls[0].complete && inside.calls[0].args == open && inside.calls[0].streamed == open &&
+                   parser.call_cut(),
+               "parser: a call cut behind a quote and a } in its text ('%s')", inside.calls.empty() ? "" : inside.calls[0].args.c_str());
         const Reply stop = run(parser, ids("[TOOL_CALLS]write[ARGS]{\"a\": [1, 2</s>"));
         expect(stop.calls.size() == 1 && stop.calls[0].complete && stop.calls[0].args == "{\"a\": [1, 2" &&
                    stop.finish == "tool_calls",
@@ -122,6 +143,9 @@ void test_parser(const text::Tokenizer& tok) {
                      {"[TOOL_CALLS]f[ARGS]\"s\\\"}\" tail</s>", "\"s\\\"}\""},
                      {"[TOOL_CALLS]f[ARGS]{\"a\" 1} {\"b\": 2}</s>", "{\"a\" 1} {\"b\": 2}"},
                      {"[TOOL_CALLS]f[ARGS][[1], {\"x\": \"]\"}]]]</s>", "[[1], {\"x\": \"]\"}]"},
+                     {"[TOOL_CALLS]f[ARGS]{\"a\": \"b\"} and more</s>", "{\"a\": \"b\"}"},
+                     {"[TOOL_CALLS]f[ARGS]{\"a\": \"b\"} {\"a\": \"b\"}\n{\"c\": \"d\"}</s>", "{\"a\": \"b\"}"},
+                     {"[TOOL_CALLS]f[ARGS]{\"a\": \"b\"}\"}</s>", "{\"a\": \"b\"}\"}"},
                      {"[TOOL_CALLS]f[ARGS]{\"a\": 1}[TOOL_CALLS]g[ARGS]{}</s>", "{\"a\": 1}"}};
         for (const auto& c : cases) {
             const Reply r = run(parser, ids(c.reply));
@@ -131,12 +155,17 @@ void test_parser(const text::Tokenizer& tok) {
         const Reply two = run(parser, ids("[TOOL_CALLS]f[ARGS]{\"a\": 1}[TOOL_CALLS]g[ARGS]{}</s>"));
         expect(two.calls.size() == 2 && two.calls[1].name == "g" && two.calls[1].args == "{}", "parser: two calls");
     }
-    // a quote without its backslash, a backslash before the quote that ends a string: without a tool that names the
-    // parameters the call goes out as written, piece by piece as it came (mend_tests.cpp has the calls that are mended)
-    for (const char* args : {R"({"path": "a.md", "text": "tag `"refund"` at 5\n", "n": 1})", R"({"path": "x\\sky.glsl\", "content": "// a\n"})"}) {
-        const Reply r = run(parser, ids(std::string("[TOOL_CALLS]f[ARGS]") + args + "</s>"));
-        expect(r.calls.size() == 1 && r.calls[0].complete && r.calls[0].args == args && r.calls[0].streamed == args && r.pieces.size() > 10,
-               "parser: %s gives arguments '%s' in %zu pieces", args, r.calls.empty() ? "-" : r.calls[0].args.c_str(), r.pieces.size());
+    // a quote without its backslash, a backslash before the quote that ends a string, and one that could be either: what
+    // comes before it goes out piece by piece, the rest when the call is over (mend_tests.cpp has many more)
+    const struct {
+        const char *args, *want;
+    } quotes[] = {{R"({"path": "docs/a.md", "text": "tag `"refund"` at 5\n", "n": 1})", R"({"path": "docs/a.md", "text": "tag `\"refund\"` at 5\n", "n": 1})"},
+                  {R"({"text": "// a first line\n", "path": "x\\sky.glsl\"})", R"({"text": "// a first line\n", "path": "x\\sky.glsl"})"},
+                  {R"({"text": "// a first line\n", "path": "27\"})", R"({"text": "// a first line\n", "path": "27\"})"}};
+    for (const auto& c : quotes) {
+        const Reply r = run(parser, ids(std::string("[TOOL_CALLS]f[ARGS]") + c.args + "</s>"));
+        expect(r.calls.size() == 1 && r.calls[0].complete && r.calls[0].args == c.want && r.calls[0].streamed == c.want && r.pieces.size() > 8,
+               "parser: %s gives arguments '%s' in %zu pieces", c.args, r.calls.empty() ? "-" : r.calls[0].args.c_str(), r.pieces.size());
     }
     // white space: content held before a call and dropped; reasoning's trailing white space dropped; content's sent
     {

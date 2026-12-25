@@ -250,11 +250,19 @@ void test_speed(const text::Tokenizer& tok, const std::string& repo) {
                 {"objects in a string", R"({"o": {"a": ")", R"(x", "k#": {"b": [1, )", R"("}})"},
                 {"a parameter's name again and again", R"({"content": "a "b" ", "path": )", R"("path )", R"("})"},
                 {"thousands of keys", R"({"path": "a "b" c", )", R"("k#": 1, )", R"("content": "x"})"},
-                {"thousands of objects", R"({"path": "a "b" c", "o": {"l": [)", R"({"k": "x"}, )", R"(1]}, "content": "x"})"}};
-    for (const auto& k : ends) {
-        const std::vector<TokenId> small = broken(k.head, k.unit, k.tail, 10000), big = broken(k.head, k.unit, k.tail, 40000);
-        linear("broken arguments", k.name, small, big, tools, EndReason::stop);
-    }
+                {"thousands of objects", R"({"path": "a "b" c", "o": {"l": [)", R"({"k": "x"}, )", R"(1]}, "content": "x"})"},
+                {"places where a text could end", R"({"content": ")", R"({"k": f("x", "o": 1} )", R"("})"},
+                {"braces in a line", R"({"content": "a "b" )", R"({ {k )", R"("})"},
+                {"a text that seems over again and again", R"({"content": ")", R"(f("}") )", R"("})"},
+                {"the arguments again and again", R"({"content": "x"})", R"({"content": "x"} )", ""},
+                {"arguments and then half ones", R"({"content": "x"})", R"({"content": "x)", R"("})"}};
+    // both with the tool's schema and without one: there any name can be a member's
+    for (const bool schema : {true, false})
+        for (const auto& k : ends) {
+            const std::vector<TokenId> small = broken(k.head, k.unit, k.tail, 10000), big = broken(k.head, k.unit, k.tail, 40000);
+            linear(schema ? "broken arguments" : "broken arguments, no schema", k.name, small, big,
+                   schema ? std::span<const ToolSpec>(tools) : std::span<const ToolSpec>(), EndReason::stop);
+        }
     std::printf("speed: %.1f s\n", now_s() - t0);
 }
 

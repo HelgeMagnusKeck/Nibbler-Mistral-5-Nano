@@ -55,9 +55,10 @@ The server cuts the reply at the first call's end either way; the engine-side st
 which the engine would write until it saw the cancel, out of the conversation cache, so the client's next turn
 continues the cached conversation instead of re-reading the prompt's last chunk. The server follows the same reading
 (generate.cpp) and decides what that `[TOOL_CALLS]` means; it never reaches the parser as a call of its own:
-- While a call the client gets is open (`Parser::call_open`: its arguments no complete JSON value yet, a bare value,
-  broken JSON, `name{...}` without `[ARGS]`), the call ends there, its arguments as written or mended where only
-  backslashes are misplaced (`src/chat/README.md`); after a complete one the reply has already ended.
+- While a call the client gets is open (`Parser::call_open`: its arguments no complete JSON value yet, or one with a
+  string in it, whose end only the next token confirms; a bare value, broken JSON, `name{...}` without `[ARGS]`), the
+  call ends there, its arguments as written or mended where only backslashes are misplaced (`src/chat/README.md`); after
+  any other complete one the reply has already ended.
 - After calls that went out as text (`--unknown-calls-as-text`, a name no client could offer), it opens the first call
   the client gets, and the engine writes on through it (lever 70; until then the engine stopped there and one more pass
   went on from it). It is held until the next id comes.

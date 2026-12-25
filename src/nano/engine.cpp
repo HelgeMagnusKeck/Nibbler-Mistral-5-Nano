@@ -39,6 +39,7 @@
 #include "src/nano/disk_store.h"
 #include "src/nano/forward.h"
 #include "src/nano/read_ahead.h"
+#include "src/nano/row_price.h"
 #include "src/nano/sample.h"
 #include "src/nano/sample_dev.h"
 #include "src/nano/slot_pick.h"
@@ -1426,10 +1427,10 @@ private:
     // Lever 56 (mtp_auto). A round's drafts are chosen pass by pass inside Forward::draft (depth_more is its `more`),
     // then the windows (depth_windows). Draft j of a slot is fed when the chance that it and the drafts before it are
     // kept (dt_ by their probabilities) beats the recent rate of tokens per ms times the verify row it adds
-    // (step_cost_); a deeper pass runs for a slot when the look-ahead chance of its next draft beats the rate times that
-    // pass's share (pass_cost_) and the row. The rate is that of rounds without a copy window: what a drafted token saves
-    // where no copy runs. The copy windows are chosen after the first pass as with mtp 1 (choose_widths with windows
-    // of 2 rows; their slots draft no deeper).
+    // (row_price_, by the slots writing); a deeper pass runs for a slot when the look-ahead chance of its next draft
+    // beats the rate times that pass's share (pass_price_) and the row. The rate is that of rounds without a copy window:
+    // what a drafted token saves where no copy runs. The copy windows are chosen after the first pass as with mtp 1
+    // (choose_widths with windows of 2 rows; their slots draft no deeper).
     void depth_start(std::span<const int> who, int N) {
         const size_t ns = who.size();
         dprob_.assign(ns * static_cast<size_t>(N), 0.f);
@@ -1442,20 +1443,16 @@ private:
             dforced_[q] = l.forced_left() > 0;
             if (o_.test_depth) dtest_[q] = std::min(N, o_.test_depth(l.job->id, l.generated));
         }
-        dpass_k_ = -1, dpass_n_ = 0, drows_ = 0;
+        dpass_k_ = -1, dpass_n_ = 0;
+        drow_ms_ = row_price_[ns].per_row();
     }
     template <class PlanCopies>
     bool depth_more(std::span<const int> who, int s, int k, float p, PlanCopies& plan_copies) {
         const Clock::time_point now = Clock::now();
-        const size_t ns = who.size();
         if (k != dpass_k_) {   // the first call after a pass
             // that pass ran dpass_n_ rows; not when it captured its graph (lever 86, measured())
-            if (k > 0 && dpass_n_ > 0 && measured(dcap_)) pass_cost_.add(dpass_n_, ms_between(dcb_, now));
-            if (k == 0) {
-                plan_copies(1, 2);
-                drows_ = 0;
-                for (size_t q = 0; q < ns; ++q) drows_ += copy_d_[q] > 0 ? copy_d_[q] + 1 : 1;
-            }
+            if (k > 0 && dpass_n_ > 0 && measured(dcap_)) pass_price_.add(dpass_n_, ms_between(dcb_, now));
+            if (k == 0) plan_copies(1, 2);
             dpass_k_ = k, dpass_n_ = 0;
         }
         const size_t si = static_cast<size_t>(s);
@@ -1470,11 +1467,10 @@ private:
         } else {
             const double R = rate_tok_ / rate_ms_;
             const double c = dchain_[si] * dt_.a(k, p);   // draft k and those before it kept
-            if (c > R * (step_cost_.at(drows_ + 1) - step_cost_.at(drows_))) {
-                ++drows_;
+            if (c > R * drow_ms_) {
                 dchain_[si] = c;
-                const double pass = dpass_n_ == 0 ? pass_cost_.at(1) : pass_cost_.at(dpass_n_ + 1) - pass_cost_.at(dpass_n_);
-                go = c * dt_.ahead(k + 1, p) > R * (pass + step_cost_.at(drows_ + 1) - step_cost_.at(drows_));
+                const double pass = dpass_n_ == 0 ? pass_price_.at(1) : pass_price_.per_row();
+                go = c * dt_.ahead(k + 1, p) > R * (pass + drow_ms_);
             }
         }
         if (go) ++dpass_n_;
@@ -1484,10 +1480,10 @@ private:
     }
     // Lever 86: whether the time since the graph capture count was `before` measures the rows that ran. A step or MTP
     // pass of a shape not seen yet (rows, slots, window form) captures its graph first, about 3 ms of host time that
-    // comes once per shape. The cost tables (cost_, step_cost_, pass_cost_) keep a shape's first time until it is
-    // measured again, and a row count that looks that dear is not chosen again: one capture in the first rounds kept 2
-    // at once from feeding MTP drafts in 87 % of its slot rounds and 8 at once in 99 % (README "Cost tables without
-    // graph captures"). NIBBLER_NANO_CAPTURE_SKIP=0: such times counted as before.
+    // comes once per shape. A cost table (cost_; then also one of the steps and one of the passes) keeps a shape's first
+    // time until it is measured again, and a row count that looks that dear is not chosen again: one capture in the
+    // first rounds kept 2 at once from feeding MTP drafts in 87 % of its slot rounds and 8 at once in 99 % (README "Cost
+    // tables without graph captures"). NIBBLER_NANO_CAPTURE_SKIP=0: such times counted as before.
     bool measured(long long before) const { return !skip_capture_ || F_->graph_stats().captures == before; }
     // The drafts each slot's MTP window feeds (wins_): by chance of being kept, all slots together, while a draft beats
     // the rate times the row it adds; ThinkControl's own ids all.
@@ -1522,7 +1518,7 @@ private:
         std::sort(dcand_.begin(), dcand_.end(), [](const DCand& a, const DCand& b) { return a.c > b.c; });
         for (const DCand& d : dcand_) {
             if (fed[static_cast<size_t>(d.s)] != d.j || rows + 1 > step_rows_) continue;
-            if (d.c > R * (step_cost_.at(rows + 1) - step_cost_.at(rows))) ++fed[static_cast<size_t>(d.s)], ++rows;
+            if (d.c > R * drow_ms_) ++fed[static_cast<size_t>(d.s)], ++rows;
         }
         for (size_t q = 0; q < ns; ++q)
             if (copy_d_[q] == 0) wins_[q] = 1 + fed[q];
@@ -2681,7 +2677,7 @@ private:
         ready.set_value(std::string());
         const int S = static_cast<int>(slots_.size());
         int rr = 0;   // round robin over the slots that read
-        cost_.slope_cap = step_cost_.slope_cap = pass_cost_.slope_cap = skip_capture_;   // lever 86 (RoundCost::at)
+        cost_.slope_cap = skip_capture_;   // lever 86 (RoundCost::at)
         // NIBBLER_NANO_STEPLOG=<file>: one line per round with its parts' times (diagnostics; off by default)
         FILE* steplog = nullptr;
         if (const char* path = std::getenv("NIBBLER_NANO_STEPLOG"); path && *path) {
@@ -2972,8 +2968,7 @@ private:
                     // lever 86: a round whose draft or step captured a graph is no measure of its rows (measured())
                     const bool clean = measured(cap0);
                     if (clean) cost_.add(static_cast<int>(rows_.size()), ms_between(d0, Clock::now()));
-                    if (aut) {   // the verify step by its rows; the rate of rounds without a copy window
-                        if (measured(cap1)) step_cost_.add(static_cast<int>(rows_.size()), lg_step_ms);
+                    if (aut) {   // the verify step's rows and the rate, from rounds without a copy window
                         bool copied = false;
                         int64_t gained = 0;
                         for (size_t k = 0; k < ns; ++k) {
@@ -2981,6 +2976,7 @@ private:
                             const Slot& l = slots_[static_cast<size_t>(who[k])];
                             gained += l.job ? l.generated - before[k] : 1;
                         }
+                        if (!copied && measured(cap1)) row_price_[ns].add(static_cast<int>(rows_.size()), lg_step_ms);
                         if (!copied && clean) rate_tok_ = 0.98 * rate_tok_ + static_cast<double>(gained), rate_ms_ = 0.98 * rate_ms_ + ms_between(t0, Clock::now());
                     }
                     if (rounds_log_) {
@@ -3115,24 +3111,22 @@ private:
     std::vector<int32_t> rows_, fed_, copy_buf_;      // its rows' ids, the drafts fed, the slots' copy proposals (copy each)
     std::vector<int> avail_;                          // drafts in each slot's copy proposal (0: none)
     RoundCost cost_;                                  // round time by total rows (choose_widths)
-    // lever 56 (mtp_auto): acceptance tables, verify step time by total rows, a deeper draft pass by its rows (a prior
-    // for one row until measured), the rate of rounds without copy windows (tokens, ms, decayed); a round's draft
-    // probabilities [slots][mtp], drafts made, chance kept so far, ThinkControl slots, the pass being chosen and its
-    // rows so far, the planned rows, when the last choice ended; probabilities of the drafts fed (as fed_)
+    // lever 56 (mtp_auto): acceptance tables, a verify row's price by the slots writing (this round's: drow_ms_), a
+    // deeper draft pass by its rows (0.8 ms for one row until measured), the rate of rounds without copy windows
+    // (tokens, ms, decayed); a round's draft probabilities [slots][mtp], drafts made, chance kept so far, ThinkControl
+    // slots, the pass being chosen and its rows so far, when the last choice ended; probabilities of the drafts fed (as
+    // fed_)
     DepthTables dt_;
-    RoundCost step_cost_;
-    RoundCost pass_cost_ = [] {
-        RoundCost c;
-        c.add(1, 0.8);
-        return c;
-    }();
+    std::array<RowPrice, 33> row_price_;   // [slots writing], 32 at most
+    double drow_ms_ = 0;
+    RowPrice pass_price_{0.05, 0.8};
     double rate_tok_ = 1.7, rate_ms_ = 18.0;
     std::vector<float> dprob_, fedp_;
     std::vector<int> dmade_;
     std::vector<double> dchain_;
     std::vector<uint8_t> dforced_;
     std::vector<int> dtest_;   // EngineOptions::test_depth's depth per slot of the round (-1: the policy's)
-    int dpass_k_ = -1, dpass_n_ = 0, drows_ = 0;
+    int dpass_k_ = -1, dpass_n_ = 0;
     Clock::time_point dcb_;
     long long dcap_ = 0;   // lever 86: graph captures when dcb_ was taken
     // lever 86: cost tables without the rounds and passes that captured a graph (measured(); NIBBLER_NANO_CAPTURE_SKIP=0 off)

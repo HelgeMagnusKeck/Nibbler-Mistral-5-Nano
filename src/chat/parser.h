@@ -20,11 +20,13 @@ enum class EventKind : uint8_t {
     content,      // text: a piece of the answer (trailing white space held back; dropped when a call follows)
     tool_start,   // a call opens: text is the function's name (white space stripped), final once [ARGS] arrived
     tool_args,    // text: the next piece of the call's arguments as the model writes them (JSON text); all pieces
-                  // joined equal tool_end's text. Behind a quote that cannot be right none comes until the call is over
+                  // joined equal tool_end's text. A quote that may end a member's text waits for what shows that it
+                  // does (the next key, the call's end); behind one that cannot be right none comes until the call is over
     tool_end,     // the call is over: text is its arguments, the first complete JSON value as written ("{}" when
-                  // empty). Sent as soon as that value is complete. Arguments that are no JSON because of misplaced
+                  // empty). Sent as soon as that value is complete; one with a text in a member (whose last "} may be
+                  // the text's own) waits for the next token. Arguments that are no JSON because of misplaced
                   // backslashes: mended (mend.h) if there is one way to read them; else, and whatever else is wrong,
-                  // the stripped text as written.
+                  // the stripped text as written, what may be the rest of a text behind the first value included.
     end,          // the reply is over: `reason` says why
 };
 

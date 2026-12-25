@@ -1,7 +1,8 @@
 // cases.cpp - the generated cases (cases.json, written by gen_cases.py from tools/nano/chat_ref.py): random requests
 // with merged runs, past thinking, calls with every kind of arguments, results out of order and a continued last
 // message must give chat_ref's prompt exactly; random replies with stray markers, cut characters and broken JSON must
-// stream to chat_ref's parsed values.
+// stream to chat_ref's parsed values, but for calls that go on behind a complete value with what may be the rest of a
+// text in it (README, "Choices"): these come as written.
 #include <cstdio>
 #include <string>
 
@@ -53,7 +54,7 @@ void test_cases(const text::Tokenizer& tok, const std::string& repo) {
     }
 
     Parser parser(tok);
-    long long replies = 0, replies_ok = 0, with_calls = 0, lead = 0;
+    long long replies = 0, replies_ok = 0, with_calls = 0, lead = 0, whole = 0;
     index = 0;
     for (const json::Value& c : f.root()["replies"].items()) {
         ++replies;
@@ -63,14 +64,27 @@ void test_cases(const text::Tokenizer& tok, const std::string& repo) {
         parser.reset(false, {});
         Reply got;
         feed(parser, ids, got, c["cap"].as_bool());
+        // chat_ref takes the first JSON value of a call and drops what follows. We do not where a quote or a backslash in
+        // that says the value may have ended inside a text: checked here, and then the reference's text compared.
+        const json::Value& calls = c["parsed"]["tool_calls"];
+        for (size_t k = 0; k < std::min(got.calls.size(), calls.size()); ++k) {
+            Reply::Call& call = got.calls[k];
+            const std::string_view first = calls[k]["arguments"].as_string();
+            if (call.args.size() <= first.size() || !call.args.starts_with(first) || !first.ends_with('}')) continue;
+            if (call.args.find_first_of("\"\\", first.size()) == std::string::npos || first.find('"') == std::string_view::npos) continue;
+            ++whole;
+            expect(call.args == call.streamed, "cases: reply %d: the pieces do not join to the arguments", index);
+            call.args = call.streamed = first;
+        }
         with_calls += c["parsed"]["tool_calls"].size() > 0;
         replies_ok += compare_parsed(got, c["parsed"], "cases: reply " + std::to_string(index), &lead);
     }
     std::printf("cases: %lld/%lld generated prompts exact (%lld tokens; text, ids, segments, turns), %lld/%lld replies "
-                "parsed as chat_ref parses them (%lld with calls; %lld streamed leading white space before calls), "
-                "%.1f s\n",
-                prompts_ok, prompts, tokens, replies_ok, replies, with_calls, lead, now_s() - t0);
+                "parsed as chat_ref parses them (%lld with calls; %lld streamed leading white space before calls; %lld "
+                "calls not cut to their first value), %.1f s\n",
+                prompts_ok, prompts, tokens, replies_ok, replies, with_calls, lead, whole, now_s() - t0);
     expect(prompts >= 100 && replies >= 1000, "cases: too few cases in %s", path.c_str());
+    expect(whole * 100 < with_calls * 3, "cases: %lld calls were not cut to their first value", whole);
 }
 
 }  // namespace fp4::chat::test

@@ -1,14 +1,15 @@
 // mend_tests.cpp - tool-call arguments with misplaced backslashes (src/chat/mend.h) through the reply parser, token by
-// token: a table of texts and what must come of them, valid JSON that must not change by a byte or be complete a token
-// later, the ends of a call (next call, cap, cancel, name{...}), and our own source files as arguments with backslashes
-// lost at random (the environment variable SEED: other ones). There every call must come out right or as written; a
-// call that is valid JSON with another content is a failure, but for the ones the parser cuts without any mending (a
-// quote right before a }, which looks like the end).
+// token: a table of texts and what must come of them, valid JSON that must not change by a byte or come later than
+// parser.h says, the ends of a call (next call, cap, cancel, name{...}), and our own source files as arguments with
+// backslashes lost at random (the environment variable SEED: other ones), to tools that name their parameters and to the
+// same tools without a schema. There every call must come out right or as written; one that is valid JSON with another
+// content is a failure, and so is one that ends at a quote inside its text.
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <filesystem>
 #include <random>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -145,12 +146,60 @@ void table(Ctx& c) {
         {"note", R"x({"n\": 5, "text": "x"})x", R"x({"n": 5, "text": "x"})x"},
         {"note", R"x({"text": "x", "n\": 5})x", R"x({"text": "x", "n": 5})x"},
         {"write", R"x({"path": "a.txt\", "content\": "say "hi"\n"})x", R"x({"path": "a.txt", "content": "say \"hi\"\n"})x"},
+        {"write", R"x({"path": "a.txt\", "content": ""})x", R"x({"path": "a.txt", "content": ""})x"},
+        {"edit", R"x({"path": "a.txt\", "old": "f("a")", "new": ""})x", R"x({"path": "a.txt", "old": "f(\"a\")", "new": ""})x"},
         // objects in a list
         {"edits", R"x({"path": "p", "edits": [{"old": "a "b" c", "new": "d"}]})x", R"x({"path": "p", "edits": [{"old": "a \"b\" c", "new": "d"}]})x"},
         {"edits", R"x({"edits": [{"old": "f({k: "v"})", "new": "d"}, {"old": "x", "new": "y"}], "path": "p"})x", R"x({"edits": [{"old": "f({k: \"v\"})", "new": "d"}, {"old": "x", "new": "y"}], "path": "p"})x"},
         {"edits", R"x({"edits": [{"old": "x", "new": "y"}, {"old": "a", "new": "b "c""}], "path": "p"})x", R"x({"edits": [{"old": "x", "new": "y"}, {"old": "a", "new": "b \"c\""}], "path": "p"})x"},
         {"loose", R"x({"o": {"a": "b "c" d", "e": 1}, "path": "p"})x", R"x({"o": {"a": "b \"c\" d", "e": 1}, "path": "p"})x"},
+        // a quote before the } that would end the call: text goes on behind it
+        {"note", R"x({"text": "print("}")\n"})x", R"x({"text": "print(\"}\")\n"})x"},
+        {"write", R"x({"path": "a.h", "content": "if (c == "}") --depth;\n"})x", R"x({"path": "a.h", "content": "if (c == \"}\") --depth;\n"})x"},
+        {"write", R"x({"path": "a.py", "content": "s += "}"\n\nx = [\"a\"]\n"})x", R"x({"path": "a.py", "content": "s += \"}\"\n\nx = [\"a\"]\n"})x"},
+        {"write", R"x({"path": "a.js", "content": "a = {k: "v"} // b\n"})x", R"x({"path": "a.js", "content": "a = {k: \"v\"} // b\n"})x"},
+        {"write", R"x({"content": "f("}", 1)\n", "path": "a.c"})x", R"x({"content": "f(\"}\", 1)\n", "path": "a.c"})x"},
+        {"edits", R"x({"path": "p", "edits": [{"old": "f("}")", "new": "g("}]")"}]})x", R"x({"path": "p", "edits": [{"old": "f(\"}\")", "new": "g(\"}]\")"}]})x"},
+        // the quote that could be the string's end waits for all of the key behind it
+        {"write", R"x({"content": "f(\"a", b)\n", "path": "a"})x", R"x({"content": "f(\"a\", b)\n", "path": "a"})x"},
+        {"write", R"x({"content": "f(\"a", "b", c)\n", "path": "a"})x", R"x({"content": "f(\"a\", \"b\", c)\n", "path": "a"})x"},
+        // a parameter the tool does not have, everything behind it as it should be
+        {"write", R"x({"path": "a", "content": "say "hi"", "mode": "w"})x", R"x({"path": "a", "content": "say \"hi\"", "mode": "w"})x"},
+        // tools that name no parameters, one the request does not offer, a free object: any name may be a member's
+        {"free", R"x({"text": "a "b" c"})x", R"x({"text": "a \"b\" c"})x"},
+        {"free", R"x({"file": "a.py", "code": "print("x", "y")\n", "run": true})x", R"x({"file": "a.py", "code": "print(\"x\", \"y\")\n", "run": true})x"},
+        {"free", R"x({"code": "print("}")\n"})x", R"x({"code": "print(\"}\")\n"})x"},
+        {"free", R"x({"file": "a.txt\", "code": "x"})x", R"x({"file": "a.txt", "code": "x"})x"},
+        {"free", R"x({"file\": "a.txt", "code": "x"})x", R"x({"file": "a.txt", "code": "x"})x"},
+        {"unknown", R"x({"text": "a "b" c"})x", R"x({"text": "a \"b\" c"})x"},
+        {"unknown", R"x({"a": {"text": "a "b" c", "n": 1}, "l": [{"t": "f({k: "v"})"}]})x", R"x({"a": {"text": "a \"b\" c", "n": 1}, "l": [{"t": "f({k: \"v\"})"}]})x"},
+        // a complete call and a stray last quote in prose behind it, or the arguments once more
+        {"note", R"x({"text": "a"} {"text": "a"})x", R"x({"text": "a"})x"},
+        {"note", R"x({"text": "a"} Done, see "a".)x", R"x({"text": "a"})x"},
+        {"note", R"x({"path": "p", "text": "a\n"}"})x", R"x({"path": "p", "text": "a\n"})x"},
+        {"edits", R"x({"path": "p", "edits": [{"old": "a", "new": "b\n"}]}"}]})x", R"x({"path": "p", "edits": [{"old": "a", "new": "b\n"}]})x"},
         // in doubt: as written
+        {"note", R"x({"text": "a"}"})x", nullptr},                                    // the end once more, or the text's
+        {"note", R"x({"text": "a\\n"}"})x", nullptr},                                 // (no new line: a backslash and an n)
+        {"note", R"x({"text": "print("}{"b": 1}")\n"})x", nullptr},                   // a second object, or the text's
+        {"note", R"x({"text": "a "b" c"} {"text": "d"})x", nullptr},
+        {"note", R"x({"text": "print("}")\n)x", nullptr},                             // no end at all
+        {"write", R"x({"path": "p", "content": "say "word"})x", nullptr},             // a string that lost its own quote
+        {"write", R"x({"content": "a "b" and "word", "path": "p"})x", nullptr},
+        {"write", R"x({"content": "x = \"word\", "path": "p"})x", nullptr},
+        {"note", R"x({"text": "plain text, "path": "p"})x", nullptr},
+        {"note", R"x({"text": "{"k": "v", "path": "a"}"})x", nullptr},                // path: the tool's, or the text's
+        {"note", R"x({"text": "{"k": "v", "path": "a"}", "path": "b"})x", nullptr},
+        {"edits", R"x({"path": "p", "edits": [{"old": "a word, "new": "b"}]})x", nullptr},
+        {"edits", R"x({"path": "p", "edits": [{"old": "x", "new": "a word}, {"old": "y", "new": "b"}]})x", nullptr},
+        {"free", R"x({"text": "He said "yes", "path": "p"})x", nullptr},
+        {"free", R"x({"text": "plain text, "path": "p"})x", nullptr},
+        {"free", R"x({"old": "t", "path": "p" and "q" on", "new": "x"})x", nullptr},  // members, or the text of one
+        {"free", R"x({"old": "edit", "description": "edit a file\", \"k\": {"t\": \"s\"}"})x", nullptr},
+        {"free", R"x({"old": "l", "id\": "c1\", \"content\": \"ok\"}"})x", nullptr},
+        {"edit", R"x({"path": "a", "old": "request.\"", "new": "\"\"\nx = "a"\n"})x", nullptr},   // cut in a line of quotes
+        {"edit", R"x({"path": "a", "old": "README.md\", "new": ". then \"no\""})x", nullptr},       // one text cut in two at its quote
+        {"note", R"x({"text": "6' 2\" tall, then \"no\"fine"}"})x", nullptr},
         {"note", R"x({"path": "say \"hi\", "text": "x"})x", nullptr},                 // the backslash too much, or a quote missing
         {"note", R"x({"text": "He said "yes", "path": "p"})x", nullptr},              // one quote for two
         {"note", R"x({"text": "tag "refund"})x", nullptr},
@@ -162,9 +211,6 @@ void table(Ctx& c) {
         {"write", R"x({"path": "p.txt\", "content": "a 5\" pipe, \"new\" and on"})x", nullptr},
         {"write", R"x({"path": "C:\\tmp\", "content": "x"})x", nullptr},              // a folder: one backslash too few?
         {"note", R"x({"path": "\", "text": "x"})x", nullptr},
-        {"note", R"x({"text": "{"k": "v", "path": "a"}"})x", nullptr},                // path: the tool's, or the text's
-        {"note", R"x({"text": "{"k": "v", "path": "a"}", "path": "b"})x", nullptr},
-        {"write", R"x({"path": "a", "content": "say "hi"", "mode": "w"})x", nullptr}, // a parameter the tool does not have
         {"write", R"x({"path": "a.txt\", "mode": "w", "content": "x"})x", nullptr},
         {"write", R"x({"content": "say "hi" now"})x", nullptr},                       // no path: is it in the content?
         {"write", R"x({"path": "a", "content": "say "hi" now"} Done.)x", nullptr},
@@ -174,9 +220,6 @@ void table(Ctx& c) {
         {"note", R"x({"text": "a "b" c", "n": 01})x", nullptr},
         {"note", R"x({"text": "x", "tags": ["a "b" c", "d"]})x", nullptr},            // strings in a list
         {"write", R"x({"pa"th": "x", "content": "y"})x", nullptr},
-        {"free", R"x({"text": "a "b" c"})x", nullptr},                                // a tool that does not name its parameters
-        {"unknown", R"x({"text": "a "b" c"})x", nullptr},
-        {"write", R"x({"content": "f(\"a", b)\n", "path": "a"})x", nullptr},          // the quote was sent with its comma
         // valid JSON that looks like the mistakes
         {"note", R"x({"text": "{\"a\": 1, \"b\", \"c\"}", "title": "end\\"})x", nullptr},
         {"note", R"x({"text": "x \", ", "tags": ["a", "b \""], "path": "\""})x", nullptr},
@@ -195,9 +238,6 @@ void table(Ctx& c) {
                    one ? r.reply.calls[0].streamed.c_str() : "-");
         }
     }
-    // cut without any mending, as before: the quote right before the } ends the string and the } the call
-    const Run cut = run(c.parser, c.tools.specs, c.call("note", R"({"text": "print("}")\n"})"));
-    expect(cut.reply.calls.size() == 1 && cut.reply.calls[0].args == R"({"text": "print("})", "mend: a quote before a } ends the call");
 }
 
 // ---- how a call ends, and what is sent when ----
@@ -213,6 +253,27 @@ void ends(Ctx& c) {
         for (size_t i = 0; i + 1 < r.sent.size(); ++i) most = std::max(most, r.sent[i]);
         expect(most == before && r.sent.back() == good.size() && r.end_at + 1 == ids.size(),
                "mend: %zu of %zu bytes went out before the call's end, want %zu", most, r.sent.back(), before);
+    }
+    // a quote and a } that end valid JSON: the call goes on until the reply does, and ends as any other
+    {
+        const std::string early = R"({"path": "a.md", "text": "code in ("}") and on"})", whole = R"({"path": "a.md", "text": "code in (\"}\") and on"})";
+        const std::vector<TokenId> ids = c.call("note", early);
+        const Run r = run(c.parser, c.tools.specs, ids);
+        size_t most = 0;
+        for (size_t i = 0; i + 1 < r.sent.size(); ++i) most = std::max(most, r.sent[i]);
+        expect(most == early.find(R"("}")") && r.reply.calls.at(0).args == whole && r.reply.calls[0].streamed == whole && r.end_at + 1 == ids.size(),
+               "mend: %zu bytes went out before a call's end whose text has a \"} in it, then '%s'", most, r.reply.calls.at(0).args.c_str());
+        // cut by the cap behind the }: the value is complete as far as anyone can tell; a few tokens on it is not
+        for (const auto& [cut, complete] : {std::pair<std::string, bool>{early.substr(0, early.find(") and")), false}, {early.substr(0, early.find(R"(") and)")), true}}) {
+            const Run at = run(c.parser, c.tools.specs, c.call("note", cut, false), EndReason::length);
+            const Reply::Call& call = at.reply.calls.at(0);
+            expect(call.args == cut && call.streamed == cut && call.complete == complete && call.raw.empty() == complete,
+                   "mend: a call cut by the cap to '%s' is %s", call.args.c_str(), call.complete ? "complete" : "cut");
+        }
+        // the server ends it at the [TOOL_CALLS] of a second call
+        const Run stop = run(c.parser, c.tools.specs, c.call("note", early, false), EndReason::stop);
+        expect(stop.reply.calls.at(0).args == whole && stop.reply.calls[0].streamed == whole && stop.reply.calls[0].complete,
+               "mend: ended by the server: '%s'", stop.reply.calls.at(0).args.c_str());
     }
     // the next call in the reply ends it, and is a call of its own
     {
@@ -233,7 +294,8 @@ void ends(Ctx& c) {
                "mend: a call ended by %s", stop ? "the server" : end == EndReason::length ? "the cap" : "a cancel");
     }
     // cut at every token: what went out is the start of the text as written, and all of it at the end
-    for (const std::string& text : {bad, std::string(R"({"path": "a\", "text": "{\"a\": \"b\"}"})"), std::string(R"({"text\": "x"})")}) {
+    for (const std::string& text : {bad, std::string(R"({"path": "a\", "text": "{\"a\": \"b\"}"})"), std::string(R"({"text\": "x"})"),
+                                    std::string(R"({"text": "print("}")\n", "path": "p"})")}) {
         const std::vector<TokenId> ids = c.call("note", text, false);
         for (size_t n = 3; n <= ids.size(); ++n) {
             const std::vector<TokenId> part(ids.begin(), ids.begin() + static_cast<ptrdiff_t>(n));
@@ -284,31 +346,52 @@ std::string value_text(Rng& r, int depth) {
     return s + (kind < 6 ? "]" : "}");
 }
 
-// The same call to the same parser, with the tools (may be mended) and without them (never is): the same bytes, the call
-// complete at the same token, and how far the pieces lag behind.
+// Whether a value has a member with a string in it: such a call is over when the next token shows that no more text
+// follows, all others when their value is complete (parser.h).
+bool has_text(const Value& v) {
+    if (v.is_array()) return std::any_of(v.items().begin(), v.items().end(), has_text);
+    if (!v.is_object()) return false;
+    for (const auto& m : v.members())
+        if (m.value.is_string() || has_text(m.value)) return true;
+    return false;
+}
+
+// Valid calls: the same bytes, the call complete when it has to be, and how far the pieces lag behind what the model
+// has written before the last token (white space at its end does not count, nor a character or an escape that is not
+// whole yet: these always wait).
 struct Lag {
-    size_t calls = 0, same = 0, tokens = 0, late = 0, bytes = 0, longest = 0;   // late: tokens whose piece was held back
-    void add(Ctx& c, std::string_view tool, const std::string& args) {
+    size_t calls = 0, tokens = 0, late = 0, bytes = 0, longest = 0;   // late: tokens whose piece was held back
+    json::Document doc;
+    void add(Ctx& c, std::string_view tool, const std::string& args, std::span<const ToolSpec> tools) {
         const std::vector<TokenId> ids = c.call(tool, args);
-        const Run with = run(c.parser, c.tools.specs, ids), without = run(c.parser, {}, ids);
-        ++calls;
-        const Reply::Call &a = with.reply.calls.at(0), &b = without.reply.calls.at(0);
-        expect(a.args == args && a.streamed == args && b.args == args && with.end_at == without.end_at,
-               "mend: valid JSON came out as '%.300s', not '%.300s'", a.args.c_str(), args.c_str());
-        size_t row = 0, n = 0;
-        for (size_t i = 0; i < with.sent.size(); ++i) {
-            const size_t back = without.sent[i] - with.sent[i];
-            if (back != 0) ++n, bytes = std::max(bytes, back);
+        const Run r = run(c.parser, tools, ids);
+        const Reply::Call& a = r.reply.calls.at(0);
+        const bool text = doc.parse(args) && has_text(doc.root());
+        // The arguments start behind [ARGS] and end with the token before </s>.
+        expect(a.args == args && a.streamed == args && a.complete && r.end_at + (text ? 1 : 2) == ids.size(),
+               "mend: valid JSON came out as '%.300s', not '%.300s', over at token %zu of %zu", a.args.c_str(), args.c_str(), r.end_at,
+               ids.size());
+        size_t from = 0, row = 0, there = 0, solid = 0, half = 0;   // half: a backslash whose escape is not whole
+        while (ids[from] != text::tekken::kArgs) ++from;
+        for (size_t i = from + 1; i + 2 < ids.size(); ++i) {
+            for (size_t k = c.tok.token_bytes(ids[i]).size(); k > 0; --k, ++there) {
+                if (args[there] != ' ' && args[there] != '\n' && args[there] != '\r' && args[there] != '\t') solid = there + 1;
+                half = args[there] == '\\' && half == 0 ? 1 : 0;
+            }
+            size_t whole = there - half;
+            while (whole > 0 && (static_cast<unsigned char>(args[whole]) & 0xC0) == 0x80) --whole;
+            whole = std::min(whole, solid);
+            const size_t back = whole > r.sent[i] ? whole - r.sent[i] : 0;
+            if (back != 0) ++late, bytes = std::max(bytes, back);
             row = back != 0 ? row + 1 : 0;
             longest = std::max(longest, row);
         }
-        tokens += with.sent.size();
-        late += n;
-        same += n == 0;
+        ++calls;
+        tokens += ids.size() - from - 3;
     }
     void print(const char* what) const {
-        std::printf("mend: valid JSON, %s: %zu calls, byte for byte; pieces the same in %zu, held back at %zu of %zu tokens "
-                    "(at most %zu bytes, for %zu tokens)\n", what, calls, same, late, tokens, bytes, longest);
+        std::printf("mend: valid JSON, %s: %zu calls, byte for byte; pieces held back at %zu of %zu tokens (at most %zu bytes, for %zu "
+                    "tokens)\n", what, calls, late, tokens, bytes, longest);
     }
 };
 
@@ -320,15 +403,16 @@ void valid(Ctx& c) {
         static constexpr const char* kNames[] = {"text", "path", "n", "edits", "zz"};
         for (size_t n = 1 + r.below(4), i = 0; i < n; ++i)
             s += (i > 0 ? ", " : "") + jstr(r.one_in(3) ? odd_text(r) + std::to_string(i) : kNames[i]) + ": " + value_text(r, 0);
-        random.add(c, r.one_in(2) ? "note" : "loose", s + "}");
+        const std::string_view tool = r.one_in(2) ? "note" : "loose";
+        random.add(c, tool, s + "}", r.one_in(4) ? std::span<const ToolSpec>{} : c.tools.specs);
     }
     random.print("random");
 }
 
 // ---- arguments of random pieces, nearly all broken ----
 
-// Whatever they are: the pieces join to the arguments, and these are what the parser gives without the tools, or JSON
-// that differs from what the model wrote in backslashes only.
+// Whatever they are: the pieces join to the arguments, and these are what the model wrote, its first complete value, or
+// JSON that differs from it in backslashes only.
 void garbage(Ctx& c) {
     static constexpr std::string_view kBits[] = {"\"", "\"", "\"", "\\\"", "\\\"", "\\\\", "\\n", "\", ", "\"}", "\"]", "{", "}", "[", "]", ",", ":", " ", "x", "1",
                                                  "\"text\": \"", "\", \"path\": \"", "\", \"n\": 1", "\\\", \"text\": \"", "\"old\": \"", "\"}, {\"old\": \"", "{\"a\": "};
@@ -344,22 +428,26 @@ void garbage(Ctx& c) {
     };
     Rng r;
     json::Document doc;
-    size_t mended = 0;
-    constexpr int kCalls = 30000;
+    size_t mended = 0, firsts = 0;
+    constexpr int kCalls = 40000;
     for (int k = 0; k < kCalls; ++k) {
         const size_t f = r.below(std::size(kFrames));
         std::string s(kFrames[f].first);
         for (size_t n = r.below(12); n > 0; --n) s += kBits[r.below(std::size(kBits))];
         s += kFrames[f].second;
-        const std::vector<TokenId> ids = c.call(kNames[f], s);
-        const Run with = run(c.parser, c.tools.specs, ids), without = run(c.parser, {}, ids);
-        const Reply::Call &a = with.reply.calls.at(0), &b = without.reply.calls.at(0);
-        const bool same = a.args == b.args;
-        mended += !same;
-        expect(a.streamed == a.args && (same || (doc.parse(a.args) && bare(a.args) == bare(s))), "mend: '%s' became '%s'", s.c_str(),
+        const Run got = run(c.parser, k % 4 == 0 ? std::span<const ToolSpec>{} : c.tools.specs, c.call(kNames[f], s));
+        const Reply::Call& a = got.reply.calls.at(0);
+        const bool json = doc.parse(a.args), written = a.args == s, first = !written && json && s.starts_with(a.args);
+        mended += !written && !first;
+        firsts += first;
+        expect(a.streamed == a.args && (written || first || (json && bare(a.args) == bare(s))), "mend: '%s' became '%s'", s.c_str(),
+               a.args.c_str());
+        // Behind a first value with a text in it stands nothing that could be the rest of that.
+        expect(!first || !has_text(doc.root()) || s.find('\\', a.args.size()) == std::string::npos, "mend: '%s' was cut to '%s'", s.c_str(),
                a.args.c_str());
     }
-    std::printf("mend: random pieces: %d calls, %zu mended, each in its backslashes only\n", kCalls, mended);
+    std::printf("mend: random pieces: %d calls, %zu mended, each in its backslashes only, %zu ended at a complete value\n", kCalls, mended,
+                firsts);
 }
 
 // ---- our own sources with mistakes in them ----
@@ -395,16 +483,18 @@ Texts own_texts(const std::string& repo) {
     return t;
 }
 
-enum Mistake { one_quote, a_pair, one_line, every_quote, extra_backslash, key_backslash, lost_quote, two_mistakes, kMistakes };
-constexpr const char* kMistakeNames[] = {"one backslash lost",       "a pair lost",      "a line's lost",  "all lost",
-                                         "one too many at an end", "one too many in a key", "an end quote lost", "that and a backslash"};
+enum Mistake { one_quote, a_pair, one_line, every_quote, before_brace, both_strings, extra_backslash, extra_and_lost, key_backslash, lost_quote, two_mistakes,
+               text_behind, kMistakes };
+constexpr const char* kMistakeNames[] = {"one backslash lost",     "a pair lost",           "a line's lost",          "all lost",
+                                         "one lost before a }",    "one lost in both texts", "one too many at an end", "one too many, one lost",
+                                         "one too many in a key", "an end quote lost",      "end quote and one lost", "more behind the end"};
 
 // A string of the call with a mistake in it: `body` is its JSON text without the outer quotes.
 std::string with_mistake(std::string body, Mistake m, Rng& r) {
     std::vector<size_t> quotes;   // the backslash of every \" in it
     for (size_t i = 0; i < body.size(); ++i)
         if (body[i] == '\\') {
-            if (body[i + 1] == '"') quotes.push_back(i);
+            if (body[i + 1] == '"' && (m != before_brace || body[i + 2] == '}' || body[i + 2] == ']')) quotes.push_back(i);
             ++i;
         }
     if (quotes.empty()) return body;
@@ -421,7 +511,7 @@ std::string with_mistake(std::string body, Mistake m, Rng& r) {
 }
 
 struct Count {
-    size_t right = 0, left = 0, wrong = 0, cut = 0;
+    size_t right = 0, left = 0, wrong = 0;
     size_t write = 0, write_right = 0;   // of them to the tool with a path and a text, both required
 };
 
@@ -430,8 +520,8 @@ void mistakes(Ctx& c, const std::string& repo) {
     Rng r;
     if (const char* seed = std::getenv("SEED")) r.gen.seed(static_cast<unsigned>(std::atoi(seed)));
     Lag lag;
-    Count per[kMistakes], all;
-    json::Document got, truth;
+    Count per[2][kMistakes];   // with the tools' schemas, without
+    json::Document got;
     const auto args = [&](std::string_view tool, size_t order, const std::vector<std::string>& s) {
         // s: path, then the texts, JSON strings with their quotes
         std::string t = tool == "note"  ? (order % 2 ? R"({"path": )" + s[0] + R"(, "text": )" + s[1] + "}" : R"({"text": )" + s[1] + R"(, "path": )" + s[0] + "}")
@@ -440,6 +530,7 @@ void mistakes(Ctx& c, const std::string& repo) {
                                           : R"({"path": )" + s[0] + R"(, "edits": [{"old": )" + s[1] + R"(, "new": )" + s[2] + R"(}, {"old": "a\"b\"", "new": "c"}]})";
         return t;
     };
+    const auto lose = [&](const std::string& text, Mistake m) { return '"' + with_mistake(text.substr(1, text.size() - 2), m, r) + '"'; };
     for (size_t w = 0; w < texts.windows.size(); ++w) {
         const std::string& window = texts.windows[w];
         // an edit's two texts: a few lines of the window, not whole ones
@@ -449,15 +540,18 @@ void mistakes(Ctx& c, const std::string& repo) {
             return i;
         };
         const size_t x = valid_cut(third), y = valid_cut(2 * third);
-        for (int m = 0; m < kMistakes; ++m) {
+        for (int k = 0; k < kMistakes; ++k) {
+            const auto m = static_cast<Mistake>(k);
             for (const std::string_view tool : {"write", "note", "edit", "edits"}) {
+                const bool two = tool == "edit" || tool == "edits";
+                if (m == both_strings && !two) continue;
                 std::vector<std::string> good = {jstr("src/file.cpp"), jstr(window)};
-                if (tool == "edit" || tool == "edits") good = {jstr("src/file.cpp"), jstr(window.substr(x, y - x)), jstr(window.substr(y))};
+                if (two) good = {jstr("src/file.cpp"), jstr(window.substr(x, y - x)), jstr(window.substr(y))};
                 std::vector<std::string> bad = good;
                 const size_t order = r.below(2), at = 1 + r.below(good.size() - 1);
-                std::string broken;
-                if (m == extra_backslash) {
+                if (m == extra_backslash || m == extra_and_lost) {
                     std::string& s = bad[r.one_in(2) ? 0 : at];
+                    if (m == extra_and_lost) bad[at] = lose(bad[at], one_quote);
                     s.insert(s.size() - 1, 1, '\\');
                 } else if (m == lost_quote || m == two_mistakes) {   // a text that ends in a quoted word: "word\" and no end, or "word" with its end for both
                     good[at] = jstr(window.substr(0, valid_cut(r.below(window.size()))) + " \"word\"");
@@ -465,51 +559,57 @@ void mistakes(Ctx& c, const std::string& repo) {
                     if (r.one_in(2)) bad[at].pop_back();
                     else bad[at].replace(bad[at].size() - 9, 9, "\"word\"");
                     if (m == two_mistakes) bad[at] = '"' + with_mistake(bad[at].substr(1), one_quote, r);
-                } else if (m != key_backslash) {
-                    bad[at] = '"' + with_mistake(good[at].substr(1, good[at].size() - 2), static_cast<Mistake>(m), r) + '"';
+                } else if (m == both_strings) {
+                    bad[1] = lose(bad[1], one_quote);
+                    bad[2] = lose(bad[2], one_quote);
+                } else if (m != key_backslash && m != text_behind) {
+                    bad[at] = lose(bad[at], m);
                 }
                 const std::string right = args(tool, order, good);
-                broken = args(tool, order, bad);
+                std::string broken = args(tool, order, bad);
                 if (m == key_backslash)   // in the first key or the last
                     broken.insert(r.one_in(2) ? broken.find(R"(": )") : broken.rfind(R"(": ")"), 1, '\\');
-                if (broken == right || got.parse(broken)) continue;
-                if (m == one_quote) lag.add(c, tool, right);
-                const std::vector<TokenId> ids = c.call(tool, broken);
-                const Run with = run(c.parser, c.tools.specs, ids);
-                const Reply::Call& call = with.reply.calls.at(0);
-                expect(call.streamed == call.args, "mend: the pieces do not join to the arguments");
-                Count& n = per[m];
-                n.write += tool == "write";
-                n.write_right += tool == "write" && call.args == right;
-                if (call.args == right) {
-                    ++n.right;
-                } else if (!got.parse(call.args)) {
-                    ++n.left;
-                    expect(call.args == broken, "mend: a call that stays broken is not as written: '%.200s'", call.args.c_str());
-                } else {
-                    const Run without = run(c.parser, {}, ids);
-                    if (without.reply.calls.at(0).args == call.args) ++n.cut;
-                    else {
+                if (m == text_behind) broken += r.one_in(2) ? right.substr(right.rfind('"')) : "\n" + right;
+                if (broken == right || (m != text_behind && got.parse(broken))) continue;
+                for (const bool schema : {true, false}) {
+                    const std::span<const ToolSpec> tools = schema ? c.tools.specs : std::span<const ToolSpec>{};
+                    if (m == one_quote) lag.add(c, tool, right, tools);
+                    const Run out = run(c.parser, tools, c.call(tool, broken));
+                    const Reply::Call& call = out.reply.calls.at(0);
+                    expect(call.streamed == call.args, "mend: the pieces do not join to the arguments");
+                    Count& n = per[schema ? 0 : 1][m];
+                    n.write += tool == "write";
+                    n.write_right += tool == "write" && call.args == right;
+                    if (call.args == right) {
+                        ++n.right;
+                    } else if (!got.parse(call.args)) {
+                        ++n.left;
+                        expect(call.args == broken, "mend: a call that stays broken is not as written: '%.200s'", call.args.c_str());
+                    } else {
                         ++n.wrong;
-                        expect(false, "mend: %s, %s: wrong: '%s'", kMistakeNames[m], std::string(tool).c_str(), call.args.c_str());
+                        expect(false, "mend: %s, %s, %s schema, %s: '%s'", kMistakeNames[m], std::string(tool).c_str(), schema ? "with a" : "without",
+                               broken.starts_with(call.args) ? "cut" : "wrong", call.args.c_str());
                     }
                 }
             }
         }
     }
-    for (int m = 0; m < kMistakes; ++m) {
-        const Count& n = per[m];
-        const double sum = static_cast<double>(n.right + n.left + n.wrong + n.cut) / 100;
-        std::printf("mend: %-22s %5zu calls: right %5.1f %%, as written %4.1f %%, wrong %zu, cut without mending %.1f %% (write: right %.1f %%)\n",
-                    kMistakeNames[m], n.right + n.left + n.wrong + n.cut, static_cast<double>(n.right) / sum,
-                    static_cast<double>(n.left) / sum, n.wrong, static_cast<double>(n.cut) / sum,
-                    100 * static_cast<double>(n.write_right) / static_cast<double>(std::max<size_t>(n.write, 1)));
-        all.right += n.right;
-        all.left += n.left;
-        all.wrong += n.wrong;
-        all.cut += n.cut;
+    const auto percent = [](size_t n, size_t of) { return 100 * static_cast<double>(n) / static_cast<double>(std::max<size_t>(of, 1)); };
+    for (const bool schema : {true, false}) {
+        Count all;
+        for (int m = 0; m < kMistakes; ++m) {
+            const Count& n = per[schema ? 0 : 1][m];
+            const size_t sum = n.right + n.left + n.wrong;
+            std::printf("mend: %s, %-22s %5zu calls: right %5.1f %%, as written %5.1f %%, wrong or cut %zu",
+                        schema ? "with a schema" : "without one  ", kMistakeNames[m], sum, percent(n.right, sum), percent(n.left, sum), n.wrong);
+            if (n.write != 0) std::printf(" (write: right %5.1f %%)", percent(n.write_right, n.write));
+            std::printf("\n");
+            all.right += n.right;
+            all.left += n.left;
+            all.wrong += n.wrong;
+        }
+        expect(all.wrong == 0 && all.right > all.left, "mend: %zu right, %zu as written, %zu wrong", all.right, all.left, all.wrong);
     }
-    expect(all.wrong == 0 && all.right > all.left, "mend: %zu right, %zu as written, %zu wrong", all.right, all.left, all.wrong);
     lag.print("our sources");
 }
 

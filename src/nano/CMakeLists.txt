@@ -44,6 +44,7 @@ add_library(fp4_nano STATIC
     sample_dev.h
     engine.h
     ctx_fit.h
+    row_price.h
     kv_pool.h
     disk_store.h
     generate.h

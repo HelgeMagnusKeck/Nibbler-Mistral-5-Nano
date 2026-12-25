@@ -36,7 +36,7 @@ for that reason and do nothing now; they are marked.
 | `Parser(tok)`, `reset(thinking, tools, unknown, think_calls)` | One per generation, reused. `thinking` is ignored (a reply always starts as answer text), and calls are read without the tools' schemas (arguments are JSON as the model writes them). `unknown` says which calls are text: `call` (the default) none; `name_like` one to a name not in `tools` that is no tool name at all (`tool_name_like`: letters, digits, `_`, `-`, `.`, at most 128); `text` every one to a name not in `tools`. A text call comes out as the text the model wrote, where it stood (answer or thinking), and is no call (the indices of later calls skip it). `think_calls` false: a `[TOOL_CALLS]` in the thinking is thinking text (tool_choice required or named: the call comes after it); so it is when no call could be one (no tools, `unknown` text). |
 | `push(id, events)` | `events` is cleared and gets what the token produced; the views stay valid until the next call. Returns true on `</s>`. |
 | `finish(reason, events)` | The reply ends without `</s>` (`length`, `cancelled`): flushes held bytes, closes an open call, sends `end`. |
-| `Event` | `reasoning` / `content` (text), `tool_start` (text = the stripped name, sent when `[ARGS]` arrives), `tool_args` (the next piece of the arguments as written; all pieces joined equal `tool_end`'s text), `tool_end` (text = the arguments: the first complete JSON value, `{}` when empty, the stripped text when it is no JSON; sent as soon as the value is complete; `complete` false for a call cut by the cap, then `raw` = `"[TOOL_CALLS]name[ARGS]"` + the text written), `end` (`reason`). |
+| `Event` | `reasoning` / `content` (text), `tool_start` (text = the stripped name, sent when `[ARGS]` arrives), `tool_args` (the next piece of the arguments as written, misplaced quotes mended; all pieces joined equal `tool_end`'s text), `tool_end` (text = the arguments: the first complete JSON value, `{}` when empty, the stripped text when it is no JSON; sent as soon as the value is complete; `complete` false for a call cut by the cap, then `raw` = `"[TOOL_CALLS]name[ARGS]"` + the text written), `end` (`reason`). |
 | `finish_reason()` | `"length"` when cut by the cap (even with calls); `"tool_calls"` when it ended on `</s>` after a call (a text call is none); else `"stop"`. Also `ended()`, `in_thinking()`, `calls_complete()`, `call_cut()`, `call_open()` (a call's arguments have begun and hold no complete JSON value yet). |
 | `call_is_text(tok, tools, unknown, name)` | Lever 70: whether a call is text under `reset`'s `tools` and `unknown`, given the ids between its `[TOOL_CALLS]` and its `[ARGS]` (a parser of its own reads them); for the engine's call tracking (`RequestSpec::text_call`). |
 
@@ -72,10 +72,14 @@ no transition is its name as text; other control tokens are dropped without cutt
 unfinished character (U+FFFD). Trailing white space of reasoning and content is held until more text follows;
 reasoning's is dropped at its end, content's when a call starts. Arguments: leading white space skipped, strings and
 nesting tracked, the value checked with `src/json` when its last bracket closes; numbers and literals are held to the
-end and cut as Python's `raw_decode` cuts them. A quote inside an object member's string that the model wrote without
-its backslash gets one, and a backslash before the quote that ends such a string is dropped: what follows the quote
-decides (JSON has `,` `:` `}` or `]` there), so valid JSON is never changed; `raw` keeps the call as written. Linear in
-the reply (hostile cases in the tests). A call that is text
+end and cut as Python's `raw_decode` cuts them. Misplaced quotes: at the first quote in an object member's string that
+cannot be right (after the string JSON has `}` or `, "key":`), or that ends one before a `}` with an odd number of
+quotes in it, nothing more is sent until the call ends; then the whole
+text decides. A quote inside a string gets its missing backslash, and a backslash before the quote that ends a string
+goes, if every string's end is clear: `, "key":` with a parameter of the tool that the object does not have yet, or
+brackets up to the call's end, and an even number of quotes in the string. Else the call stays as written (no JSON, the
+client refuses it), because a wrong end would cut a file without a trace. Valid JSON is never changed; a call that is
+cut stays as written too. Linear in the reply (hostile cases in the tests). A call that is text
 (reset's `unknown`) is decided when its name is complete (at `[ARGS]`, at a `{` without it, or at the call's end): the
 `[TOOL_CALLS]`, the name as written and its opener go out as text with the white space held before them, and the reply
 goes on in the state it had before the `[TOOL_CALLS]` (the arguments are text there, a later `[TOOL_CALLS]` a new call).
@@ -131,7 +135,8 @@ dir default `NIBBLER_MODEL_DIR`, else `D:/Models/Mistral-5-Nano-95B-A7B-Preview`
   characters, broken and partial JSON, `name{`, text after `</s>`, cut by the cap) must stream to its parsed values,
   with every call's streamed pieces equal to its final arguments.
 - **parser**: when tool_start and tool_end come, cut calls and `raw`, scalars as `raw_decode` reads them, held white
-  space, misplaced quotes, characters and markers, the forced opening, reset; text calls (each `unknown` mode, white space before and
+  space, misplaced quotes (mended, left as written, valid JSON that looks like them), characters and markers, the forced
+  opening, reset; text calls (each `unknown` mode, white space before and
   after them, one in the thinking, the indices of the calls after one) and `think_calls`.
 - **speed**: the table above; fails if encoding costs 10 ms beyond tokenizing, the parser falls below 2 M tokens/s,
   20,000 results take 0.5 s, or a hostile kind grows faster than linear.

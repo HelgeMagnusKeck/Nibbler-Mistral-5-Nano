@@ -168,7 +168,7 @@ void test_speed(const text::Tokenizer& tok, const std::string& repo) {
         const double t = best_of(3, [&] {
             parser.reset(false, {});
             for (TokenId id : reply) parser.push(id, ev);
-            parser.finish(EndReason::length, ev);
+            parser.finish(EndReason::stop, ev);   // as </s>: a call with a wrong quote is mended or not here
         });
         return static_cast<double>(reply.size()) / t;
     };
@@ -203,6 +203,8 @@ void test_speed(const text::Tokenizer& tok, const std::string& repo) {
                  {"escapes in a string never closed", "[TOOL_CALLS]f[ARGS]{\"a\": \"", "\\\"\\\\"},
                  {"a quote, then white space", "[TOOL_CALLS]f[ARGS]{\"a\": \"x\"", "  \n"},
                  {"quotes without a backslash", "[TOOL_CALLS]f[ARGS]{\"a\": \"", "x \"y\" "},
+                 {"members with a wrong quote before them", "[TOOL_CALLS]f[ARGS]{\"a\": \"x \"y\" z\"", ", \"b\": \"c\""},
+                 {"brackets after quotes", "[TOOL_CALLS]f[ARGS]{\"a\": \"x \"y\" ", "\"}}, \""},
                  {"no JSON, then text", "[TOOL_CALLS]f[ARGS]{\"a\" 1}", " y \n"},
                  {"a name without [ARGS]", "[TOOL_CALLS]", "abc "},
                  {"empty calls", "", "[TOOL_CALLS]f[ARGS]{}"},

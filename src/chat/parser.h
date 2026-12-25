@@ -20,9 +20,9 @@ enum class EventKind : uint8_t {
     content,      // text: a piece of the answer (trailing white space held back; dropped when a call follows)
     tool_start,   // a call opens: text is the function's name (white space stripped), final once [ARGS] arrived
     tool_args,    // text: the next piece of the call's arguments as the model writes them (JSON text); all pieces
-                  // joined equal tool_end's text
+                  // joined equal tool_end's text. From a quote on that cannot be right they are held to the call's end.
     tool_end,     // the call is over: text is its arguments, the first complete JSON value as written ("{}" when
-                  // empty; the stripped text when it is no JSON). Sent as soon as that value is complete.
+                  // empty; the stripped text when it is no JSON and its quotes cannot be mended for certain). Sent as soon as that value is complete.
     end,          // the reply is over: `reason` says why
 };
 

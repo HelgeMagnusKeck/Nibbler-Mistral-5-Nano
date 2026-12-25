@@ -1,8 +1,6 @@
-<h1><img src="docs/readme/title.svg" width="869" height="56" alt="Nibbler, NVFP4 LLM inference engine for NVIDIA Blackwell · RTX Spark and DGX Spark · mistralai/NemoChonk-Nano-95B-A7B-Preview"></h1>
+<h1><img src="docs/readme/title.svg" width="797" height="56" alt="Nibbler, NVFP4 LLM inference engine for NVIDIA Blackwell · RTX Spark and DGX Spark · mistralai/NemoChonk-Nano-95B-A7B"></h1>
 
 **Streams 4-bit weights at memory speed.** · Also: [Nibbler for Qwen4-35B-A3B](https://github.com/HelgeMagnusKeck/Nibbler)
-
-**Work in progress:** [Nibbler](https://github.com/HelgeMagnusKeck/Nibbler) with an engine core for **Mistral 5 Nano**.
 
 Nibbler is an inference engine for NVFP4 models on NVIDIA Blackwell, written from scratch in C++ and CUDA, kernel by
 kernel for the chip, with an engine core for each model it runs. Today it runs on the Blackwell chip with unified
@@ -12,13 +10,13 @@ and Anthropic APIs, the conversation cache, copy and MTP drafts, several request
 [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App). It adds the core for Mistral 5 Nano 95B-A7B
 (`src/nano`): 95.2B weights, 6.7B active per token, routed experts in MXFP4, text and pictures in (the Pixtral encoder, `src/vision/pixtral.h`), text out.
 
-<p align="center"><img src="docs/readme/stats.svg" width="100%" alt="Nibbler for Mistral 5 Nano, work in progress, the best of server 0.4.8 with start-nano.ps1 -Best, server 0.4.11, server 0.4.13 with the Nibbler App's options and its fastest options, and 0.4.14 with the App's fastest options, on an RTX Spark laptop with a 64 GB GPU share: rewriting a C++ file 452 tok/s, editing a file 245, new code with one request 134, 32 requests at once 531 in total (332 with 8), prefill 6,281 tok/s at 8K tokens (5,102 at 128K), mean of 15 writing tests 186 (prose 145). KL against the BF16 reference 0.0098 nats, same top token 96.5 %. Context 221,184 tokens for each of 8 slots."><br><sub>All figures with Ultra mode off (quality gate on).</sub></p>
+<p align="center"><img src="docs/readme/stats.svg" width="100%" alt="Nibbler for Mistral 5 Nano, the best of server 0.4.8 with start-nano.ps1 -Best, server 0.4.11, server 0.4.13 with the Nibbler App's options and its fastest options, and 0.4.14 with the App's fastest options, on an RTX Spark laptop with a 64 GB GPU share: rewriting a C++ file 452 tok/s, editing a file 245, new code with one request 134, 32 requests at once 531 in total (332 with 8), prefill 6,281 tok/s at 8K tokens (5,102 at 128K), mean of 15 writing tests 186 (prose 145). KL against the BF16 reference 0.0098 nats, same top token 96.5 %. Context 221,184 tokens for each of 8 slots."><br><sub>All figures with Ultra mode off (quality gate on).</sub></p>
 
 ## Status
 
-- The model is a **preview**, and so is this server. We test it on Windows (an RTX Spark laptop with a 64 GB GPU
-  share). The Linux build runs on a DGX Spark in a user's tests
-  ([issue #8](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano/issues/8)); we have not run it on one.
+- We test the server on Windows (an RTX Spark laptop with a 64 GB GPU share). The Linux build runs on a DGX Spark in
+  a user's tests ([issue #8](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano/issues/8)); we have not run it
+  on one.
 - **Releases** are on the [releases page](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano/releases):
   `Nibbler-Mistral-<version>-win-arm64.zip` (and an untested Linux build for the DGX Spark). The
   [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) (0.3.8 or newer) installs the server and the model:

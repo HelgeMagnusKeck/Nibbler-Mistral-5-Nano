@@ -72,7 +72,10 @@ no transition is its name as text; other control tokens are dropped without cutt
 unfinished character (U+FFFD). Trailing white space of reasoning and content is held until more text follows;
 reasoning's is dropped at its end, content's when a call starts. Arguments: leading white space skipped, strings and
 nesting tracked, the value checked with `src/json` when its last bracket closes; numbers and literals are held to the
-end and cut as Python's `raw_decode` cuts them. Linear in the reply (hostile cases in the tests). A call that is text
+end and cut as Python's `raw_decode` cuts them. A quote inside an object member's string that the model wrote without
+its backslash gets one, and a backslash before the quote that ends such a string is dropped: what follows the quote
+decides (JSON has `,` `:` `}` or `]` there), so valid JSON is never changed; `raw` keeps the call as written. Linear in
+the reply (hostile cases in the tests). A call that is text
 (reset's `unknown`) is decided when its name is complete (at `[ARGS]`, at a `{` without it, or at the call's end): the
 `[TOOL_CALLS]`, the name as written and its opener go out as text with the white space held before them, and the reply
 goes on in the state it had before the `[TOOL_CALLS]` (the arguments are text there, a later `[TOOL_CALLS]` a new call).
@@ -128,7 +131,7 @@ dir default `NIBBLER_MODEL_DIR`, else `D:/Models/Mistral-5-Nano-95B-A7B-Preview`
   characters, broken and partial JSON, `name{`, text after `</s>`, cut by the cap) must stream to its parsed values,
   with every call's streamed pieces equal to its final arguments.
 - **parser**: when tool_start and tool_end come, cut calls and `raw`, scalars as `raw_decode` reads them, held white
-  space, characters and markers, the forced opening, reset; text calls (each `unknown` mode, white space before and
+  space, misplaced quotes, characters and markers, the forced opening, reset; text calls (each `unknown` mode, white space before and
   after them, one in the thinking, the indices of the calls after one) and `think_calls`.
 - **speed**: the table above; fails if encoding costs 10 ms beyond tokenizing, the parser falls below 2 M tokens/s,
   20,000 results take 0.5 s, or a hostile kind grows faster than linear.

@@ -17,6 +17,7 @@ namespace tk = text::tekken;
 
 constexpr std::string_view kCallsText = "[TOOL_CALLS]";
 constexpr std::string_view kArgsText = "[ARGS]";
+constexpr size_t kQuoteLook = 256;   // how far quote() looks for what follows a quote
 
 // Python's json.JSONDecoder.raw_decode for a value that does not start with { [ or ": the end of the literal or
 // number at the start of s (its NUMBER_RE and the constants it knows), or 0.
@@ -85,7 +86,8 @@ struct Parser::Impl {
     bool started = false;       // tool_start sent
     std::string name_text;      // as written
     std::string name;           // stripped
-    std::string args;           // every argument byte as written
+    std::string written;        // every argument byte as written
+    std::string args;           // the same with misplaced escapes in its strings mended (quote)
     Phase phase = Phase::lead;
     size_t scanned = 0;         // bytes of args the tracker has seen
     size_t begin = 0;           // where the value starts in args
@@ -93,6 +95,8 @@ struct Parser::Impl {
     size_t solid = 0;           // end of the last character of args that is not white space
     uint32_t depth = 0;
     bool in_string = false, escape = false;
+    bool member = false;        // the string is an object member's value (a colon before it): only these are mended
+    size_t hold = std::string::npos;   // a quote in args whose meaning needs the text after it: not sent yet
     json::Document doc;
     std::string tmp;
 
@@ -203,10 +207,12 @@ struct Parser::Impl {
         started = false;
         name_text.clear();
         args.clear();
+        written.clear();
+        hold = std::string::npos;
         phase = Phase::lead;
         scanned = begin = sent = solid = 0;
         depth = 0;
-        in_string = escape = false;
+        in_string = escape = member = false;
     }
 
     // The name is complete (at [ARGS], given as `opener`; at a `{` without it; at the end): the call starts, or it is
@@ -242,6 +248,40 @@ struct Parser::Impl {
         sent = std::max(sent, upto);
     }
 
+    // The model now and then writes a quote inside a long string without its backslash, or a backslash before the quote
+    // that ends a string; the whole call is lost then and written again. What follows a quote tells: in JSON the end
+    // of a string inside an object or array is followed by , : } or ] (white space aside), so a complete call is
+    // never changed here. `at` is a quote in a string that is not escaped, or the backslash of an escaped one; the
+    // answer is false while the text after it does not decide yet; behind more than kQuoteLook bytes of white space
+    // the quote stays as written, which keeps the parser linear.
+    bool quote(size_t at) {
+        const bool far = args.size() - at > kQuoteLook;
+        const auto next = [this](size_t i) {
+            while (i < args.size() && (args[i] == ' ' || args[i] == '\n' || args[i] == '\r' || args[i] == '\t')) ++i;
+            return i;
+        };
+        const auto ends = [](char c) { return c == ',' || c == ':' || c == '}' || c == ']'; };
+        if (args[at] == '"') {
+            const size_t k = next(at + 1);
+            if (k == args.size()) return far;
+            if (!ends(args[k])) args.insert(at, 1, '\\');   // text goes on: the quote belongs to it
+            return true;
+        }
+        // \", "key": the string was to end here. An unescaped quote that text follows cannot end a string that went on
+        if (at + 1 == args.size()) return false;
+        if (args[at + 1] != '"') return true;
+        size_t k = next(at + 2);
+        if (k == args.size()) return far;
+        if (args[k] != ',') return true;
+        k = next(k + 1);
+        if (k == args.size()) return far;
+        if (args[k] != '"') return true;
+        k = next(k + 1);
+        if (k == args.size()) return far;
+        if (!ends(args[k]) && args[k] != '"' && args[k] != '\\') args.erase(at, 1);
+        return true;
+    }
+
     // Moves the tracker over the new argument text and sends what is certain: everything up to the last character
     // that is not white space (inside a value white space is followed by more of it, after it the end is stripped).
     // `t` holds whole characters (Utf8Stream), so stripping it alone finds that end without rescanning a long run of
@@ -249,7 +289,9 @@ struct Parser::Impl {
     void args_text(std::string_view t) {
         if (phase == Phase::done) return;
         args += t;
+        written += t;
         if (const size_t k = py::rstrip(t).size(); k != 0) solid = args.size() - t.size() + k;
+        hold = std::string::npos;
         while (scanned < args.size()) {
             if (phase == Phase::lead) {
                 const size_t k = py::space_at(args, scanned);
@@ -269,6 +311,14 @@ struct Parser::Impl {
                 }
             }
             if (phase == Phase::value) {
+                if (in_string && member && !escape && (args[scanned] == '"' || args[scanned] == '\\')) {
+                    const size_t size = args.size();
+                    if (!quote(scanned)) {
+                        hold = scanned;
+                        break;
+                    }
+                    solid = solid + args.size() - size;
+                }
                 const char c = args[scanned++];
                 if (in_string) {
                     if (escape) escape = false;
@@ -277,6 +327,9 @@ struct Parser::Impl {
                     if (in_string || depth > 0) continue;
                 } else if (c == '"') {
                     in_string = true;
+                    size_t k = scanned - 1;
+                    while (k > begin && py::strip(std::string_view(args).substr(k - 1, 1)).empty()) --k;
+                    member = k > begin && args[k - 1] == ':';
                     continue;
                 } else if (c == '{' || c == '[') {
                     ++depth;
@@ -302,7 +355,7 @@ struct Parser::Impl {
             }
             scanned = args.size();   // raw or scalar: nothing to track
         }
-        if (phase == Phase::value || phase == Phase::raw) send_args(solid);
+        if (phase == Phase::value || phase == Phase::raw) send_args(std::min(solid, hold));
     }
 
     // The call's tool_end; `value` is the final arguments text (already sent in pieces, unless said otherwise).
@@ -313,7 +366,7 @@ struct Parser::Impl {
             raw_text.assign(kCallsText);
             raw_text += name_text;
             raw_text += kArgsText;
-            raw_text += args;
+            raw_text += written;
             cut = true;
         } else {
             ++calls_done;
@@ -343,7 +396,8 @@ struct Parser::Impl {
             finish_call(tmp, complete);
             return;
         }
-        // an unfinished value or text that is no JSON: the stripped text, all of it sent by now
+        // an unfinished value or text that is no JSON: the stripped text, all of it sent by now but a held quote
+        send_args(solid);
         tmp.assign(rest);
         finish_call(tmp, complete);
     }

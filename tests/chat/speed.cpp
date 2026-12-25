@@ -201,6 +201,8 @@ void test_speed(const text::Tokenizer& tok, const std::string& repo) {
     } kinds[] = {{"an object left open, then white space", "[TOOL_CALLS]f[ARGS]{\"a\": ", "  \n"},
                  {"nesting never closed", "[TOOL_CALLS]f[ARGS]", "[{"},
                  {"escapes in a string never closed", "[TOOL_CALLS]f[ARGS]{\"a\": \"", "\\\"\\\\"},
+                 {"a quote, then white space", "[TOOL_CALLS]f[ARGS]{\"a\": \"x\"", "  \n"},
+                 {"quotes without a backslash", "[TOOL_CALLS]f[ARGS]{\"a\": \"", "x \"y\" "},
                  {"no JSON, then text", "[TOOL_CALLS]f[ARGS]{\"a\" 1}", " y \n"},
                  {"a name without [ARGS]", "[TOOL_CALLS]", "abc "},
                  {"empty calls", "", "[TOOL_CALLS]f[ARGS]{}"},

@@ -1471,7 +1471,7 @@ constexpr int kChunk = 32;        // keys per pipeline step; a group is two chun
 // row and group (grid z), each over its own 16 heads; K and V are read once per head group.
 constexpr int kAttHeads = 16;
 constexpr int kHeadGroups = kHeads / kAttHeads;
-static_assert(kHeads % kAttHeads == 0);
+static_assert(kHeads % kAttHeads == 0 && kRowCodes == (kHeadGroups == 1));
 constexpr int kAttThreads = 128;
 constexpr int kPStride = 40;      // bf16 per P row (80 B: conflict-free ldmatrix)
 
@@ -2251,6 +2251,7 @@ cudaError_t decode(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, c
 cudaError_t prompt(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, cudaStream_t s, bool pdl) {
     if (rows_cap <= 0) return cudaSuccess;
     if (ctx_cap > kMaxCtx) return cudaErrorInvalidValue;
+    if ((L.a4 || L.q8) && !kRowCodes) return cudaErrorInvalidValue;
     if (L.a4 && (prompt_split(rows_cap, L.sc) || L.q8 || !L.a4u || L.ld_a4 < kQ + kQ / 8 || L.ld_a4 % 16)) return cudaErrorInvalidValue;
     DSA_TRY(smem_attrs());
     int mk = 0;

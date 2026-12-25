@@ -82,6 +82,9 @@ struct Scratch {
     // prompt launches only): nothing is kept, the threshold kernel zeroes each row's counter and histogram itself.
     bool zeroed = true;
 };
+// A CTA of the prompt's attention holds 16 heads. Only where that is the whole row (Nano) can it write the row's codes
+// (Layer::q8, a4); with more heads (Flash: 32, two CTAs a row) prompt() refuses them and the caller quantizes out16.
+inline constexpr bool kRowCodes = kHeads == 16;
 inline constexpr int kPartFloats = kQ + 2 * kHeads;   // 4,128
 inline constexpr int kCandCap = 6144;   // candidates of a cut kept in shared memory (more: another pass)
 inline constexpr int kSplitRows = 64;   // decode: at most this many rows (scores, bitmap, part sized for it)

@@ -711,6 +711,7 @@ void checks(Dev& D) {
         int8_t *q_ref = dalloc<int8_t>(nv), *q_got = dalloc<int8_t>(nv);
         float *s_ref = dalloc<float>(ns), *s_got = dalloc<float>(ns);
         for (const int n : {kPromptRows, 10}) {
+            if (!kRowCodes) break;   // refused, checked below
             const int p0 = n == kPromptRows ? 1536 : 4990;
             std::vector<GenRow> g(n);
             for (int i = 0; i < n; ++i) g[i] = gen_row(A, p0 + i);
@@ -775,6 +776,12 @@ void checks(Dev& D) {
                 CK(cudaStreamSynchronize(D.s));
                 return e;
             };
+            if (!kRowCodes) {
+                check(a4_run(true, a_got, u_got, n) == cudaErrorInvalidValue, "A: a4 with two CTAs per row: refused");
+                Layer L = make_layer(D, KvFmt::bf16, Fmt::f32, D.sp);
+                L.q8 = reinterpret_cast<int8_t*>(a_got), L.ld_q8 = kQ, L.xs8 = u_got;
+                check(prompt(L, D.rows_d, n, p0 + n, D.s) == cudaErrorInvalidValue, "A: q8 with two CTAs per row: refused");
+            }
             const size_t nq = (size_t)n * kQ;
             CK(cudaMemset(D.out16, 0, nq * 2));
             CK(a4_run(true, nullptr, nullptr, n));
@@ -785,6 +792,7 @@ void checks(Dev& D) {
             const std::vector<uint8_t> ar = down(a_ref, nb);
             const std::vector<float> ur = down(u_ref, n);
             for (const bool keep16 : {true, false}) {
+                if (!kRowCodes) break;
                 CK(cudaMemset(D.out16, keep16 ? 0 : 0x77, nq * 2));
                 CK(cudaMemset(a_got, 0, nb));   // the row padding past a4_row_bytes stays 0 in both
                 CK(cudaMemset(u_got, 0xFF, n * 4));   // NaN: a unit left unwritten differs

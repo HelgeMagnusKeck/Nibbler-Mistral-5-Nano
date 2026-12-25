@@ -701,9 +701,11 @@ void checks(Dev& D, const HostW& W, const Rows& R) {
     }
 
     // ---- 8. q8: the W8A8 group codes of the output from the gated norm (src/nano lever 47's int8 twin) ----
-    std::printf("8. q8: codes and scales written by the gated norm == kern/prod prod8g_quantize of out16 (the pass they\n"
+    // Not for Flash: prod8g_quantize does not take its width, and the engine refuses prompt_a8 there
+    if (fp4::profile::kFlash) std::printf("8. q8: left out (Flash runs without prompt_a8)\n");
+    else std::printf("8. q8: codes and scales written by the gated norm == kern/prod prod8g_quantize of out16 (the pass they\n"
                 "   replace), one-CTA and split, with and without out16; out16 and the states as without q8\n");
-    {
+    if (!fp4::profile::kFlash) {
         const size_t nv = (size_t)D.rows * kOut, ns = nv / 32;
         int8_t *q_ref = dalloc<int8_t>(nv), *q_got = dalloc<int8_t>(nv);
         float *s_ref = dalloc<float>(ns), *s_got = dalloc<float>(ns);

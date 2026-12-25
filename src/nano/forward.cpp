@@ -336,6 +336,7 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
     if (o.prompt_moe8 && !profile::kFlash) return fail("prompt_moe8 is for hVQ experts (Flash)");
     if (profile::kFlash && (o.moe_host || o.moe_sparse || o.prompt_moe4))
         return fail("Flash runs its hVQ experts without moe_host, moe_sparse and prompt_moe4");
+    if (profile::kFlash && o.prompt_a8) return fail("prompt_a8 is for Nano (kern/prod's int8 pass does not take Flash's widths)");
     // ref_mx8 rounds the experts' inputs in routed()'s plain path only
     if (w.ref_mx8() && (o.prompt_a8 || o.prompt_moe4 || o.prompt_t4x2 || o.moe_sparse || o.moe_host))
         return fail("ref_mx8 (a reference stage) runs without prompt_a8, prompt_moe4, prompt_t4x2, moe_sparse and moe_host");
@@ -2495,8 +2496,9 @@ Result<void> Forward::attend(const DsaW& d, int layer, int n, bool decode, const
         return m;
     };
     // a4 (qcore4): only where every launch runs one CTA per row (a split launch, few rows, cannot see its row's other
-    // heads); else none writes them and lin() quantizes the bf16 rows
-    bool a4ok = a4 && !decode && !q8;
+    // heads) and a CTA holds all of the row (not Flash: dsa::kRowCodes); else none writes them and lin() quantizes the
+    // bf16 rows
+    bool a4ok = dsa::kRowCodes && a4 && !decode && !q8;
     for (int r0 = t0, m = 0; a4ok && r0 < n; r0 += m) {
         m = launch_rows(r0);
         a4ok = !dsa::prompt_split(m, L.sc);

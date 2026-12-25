@@ -19,6 +19,20 @@ __device__ __forceinline__ void mma_bf16(float (&d)[4], const uint32_t (&a)[4], 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
+// D = A(16x32) * B(32x8) + D on E4M3, f32 accumulate. a: rows g / g+8, K 4t..4t+3 (a0, a1) and 16+4t..19+4t (a2, a3); b: column
+// g, K 4t..4t+3 (b0) and 16+4t..19+4t (b1).
+__device__ __forceinline__ void mma_e4m3(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+// f32 to one E4M3 byte, round to nearest even, saturating at +-448.
+__device__ __forceinline__ uint32_t f32_to_e4m3(float f) {
+    uint32_t d;
+    asm("{ .reg .b16 h; cvt.rn.satfinite.e4m3x2.f32 h, %2, %1; cvt.u32.u16 %0, h; }" : "=r"(d) : "f"(f), "f"(0.f));
+    return d & 0xFFu;
+}
+
 // One code byte (low byte of `codes`) to two f16, low nibble -> low half. Exact for all 16 codes (-0 for code 8).
 __device__ __forceinline__ uint32_t e2m1x2_to_f16x2(uint32_t codes) {
     uint32_t d;

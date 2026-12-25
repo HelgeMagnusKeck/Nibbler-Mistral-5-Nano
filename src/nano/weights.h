@@ -29,6 +29,10 @@
 #include "src/kern/prod/k8.h"
 #include "src/kern/prod/prod.h"
 #include "src/load/loader.h"
+#include "src/nano/profile.h"
+#include "src/nano/hold.h"
+#include "src/nano/vq_load.h"
+#include "src/nano/vq_moe.h"
 #include "src/model/model.h"
 #include "src/nano/config.h"
 #include "src/nano/head_screen.h"
@@ -105,6 +109,7 @@ struct MoeW {
     float* scale2 = nullptr;           // device [512][2] (w1, w2)
     std::vector<float> scale2_host;    // the same, host
     int w1_chains = 1, w2_chains = 1;
+    k::VqLayer vq{};                   // Flash: the hVQ experts (vq_moe.h); codes, scales, scale2 stay null
     // expert_s2 (dims.h kExpertS2): scales holds expert e's 2-bit form at e kExpertS2 instead, esc the escape table
     // (shared by all layers). w1() / w2() are not NVFP4 matrices then.
     bool s2 = false;
@@ -192,14 +197,19 @@ struct Pass {
     uint32_t x0 = 0, x1 = 0;   // expert_s2: the expert slots whose E8M0 scales this pass stages (2 kExpertMatMx each)
 };
 
+// The basis file of the reduced head screen (PlanOptions::head_basis).
+Result<void> read_head_basis(const std::filesystem::path& file, HeadBasis& b);
+
 struct PlanOptions {
-    int first_block = 0, end_block = 40;
-    int head = -1;          // 1: the head after any end block (truncated model), 0: never, -1: with block 39
+    int first_block = 0, end_block = profile::kBlocks;
+    int head = -1;          // 1: the head after any end block (truncated model), 0: never, -1: with the last block
     bool trunk8 = false;    // the block linears as K8 (GDP and DSA in/out, dense FFN, shared expert, latent down/up)
     bool head8 = false;     // the output head as K8
     // head_screen (needs head8; head_screen.h): the K8 head in pinned mapped host memory (its exact rows), on the
     // device an NVFP4 screen of its values and a bound per id (0.45 GB instead of the head's 0.81)
     bool head_screen = false;
+    // head_screen in the reduced dimensions of this basis file (head_screen.h "Reduced"; not exact). Empty: the exact screen
+    std::filesystem::path head_basis;
     unsigned trunk4 = 0;    // kT4* groups as NVFP4 (before trunk8 for those)
     uint64_t trunk4_skip = 0;  // trunk4: blocks (bit b = block b) left out: their linears as without trunk4 (the MTP head is no block)
     // trunk4: a calibrated side file (tools/w4cal/nano_w4cal.py; safetensors, per tensor <name>.weight U8 [N][K/2]
@@ -214,6 +224,13 @@ struct PlanOptions {
     // moe_sparse (moe_sparse.h): every routed expert's w2 re-laid unit-major after the load (the w2 products read only
     // the hidden units in use; the forward pass must run with ForwardOptions::moe_sparse)
     bool moe_sparse = false;
+    // Flash (profile.h): the routed experts from the hVQ release's parts in this folder (vq_load.h), with their
+    // residuals where the release has them (vq_residual) or R13 everywhere
+    std::filesystem::path vq_dir;
+    bool vq_residual = true;
+    // residuals only for the experts this file marks: one byte (0 / 1) per [expert layer][expert], the MTP head's layer
+    // last (tools/flash/hot_experts.py writes it). Empty: every expert the release has one for. Needs vq_residual.
+    std::filesystem::path vq_hot;
     // expert_s2 (needs moe_sparse; lever 61, dims.h kExpertS2): the experts' scales as 2-bit steps over a base per row
     // (59,392 bytes per expert instead of 393,216), every weight its value without the option
     bool expert_s2 = false;
@@ -252,7 +269,10 @@ struct Plan {
     // quantized linears: BF16 staging (outside the arena, freed after the load), K8 weights, NVFP4 weights, the NVFP4
     // scale table (per matrix: amax bits, scale2), the f16 row scratch of the NVFP4 products
     uint32_t r_stage = kNone, r_k8 = kNone, r_q4 = kNone, r_q4s = kNone, r_h16 = kNone;
+    HeadBasis basis;                        // head_basis, read by make_plan
     uint32_t r_k8h = kNone, r_hs = kNone;   // head_screen: the K8 head (mapped host), the screen (device)
+    uint32_t r_vq = kNone, r_vqt = kNone;   // Flash: the hVQ experts, their pointer tables (device)
+    vq::Placement vq;                       // Flash: where each part's tensors go
     // experts_host: the cold experts' codes (mapped host), the codes table MoeW::ctab (device [expert slots])
     uint32_t r_hcodes = kNone, r_ctab = kNone;
     // experts_host: per expert slot where its codes lie, in r_codes or (kHostCodes set) in r_hcodes, kExpertCodes
@@ -273,6 +293,16 @@ struct Plan {
     int moe_first = 0, moe_layers = 0;    // their MoE layers: Block::moe in [moe_first, moe_first + moe_layers)
     bool mtp = false;                     // the MTP head is loaded; its experts are expert layer moe_layers
     bool moe_sparse = false;              // PlanOptions::moe_sparse: the experts' w2 unit-major
+    // hold.h: weights another process keeps on the GPU. trunk: every region but the experts', their tables, the staging and
+    // the f16 scratch, one after the other (mapped ones too: nothing on the host reads them). hold_fill: this process is
+    // the holder and fills held_trunk from the disk, without the experts.
+    std::string trunk_key, experts_key, hot_key;   // hot_key: PlanOptions::vq_hot's part of experts_key
+    std::shared_ptr<hold::Block> held_trunk, held_experts;
+    bool hold_fill = false;
+    bool in_trunk(size_t region) const {
+        return region != r_stage && region != r_h16 && region != r_vq && region != r_vqt && regions[region].bytes > 0 && regions[region].where != load::Where::skip;
+    }
+    uint64_t trunk_bytes() const;
     bool expert_s2 = false;               // PlanOptions::expert_s2
     bool ref_mx8 = false, kplan_alt = false;   // PlanOptions::ref_mx8, kplan_alt
     int expert_layers() const noexcept { return moe_layers + (mtp ? 1 : 0); }
@@ -290,7 +320,7 @@ struct Plan {
 // norm and head only with block 39: for tests of a slice of the model (fed the reference's streams before it) when
 // the whole model does not fit beside other GPU work or takes too long to load. head = 1 loads the head after any
 // end block (a truncated model: meaningless tokens, but the whole engine path runs; engine tests), 0 never, -1 auto.
-Result<Plan> make_plan(const std::filesystem::path& dir, int first_block = 0, int end_block = 40, int head = -1);
+Result<Plan> make_plan(const std::filesystem::path& dir, int first_block = 0, int end_block = profile::kBlocks, int head = -1);
 Result<Plan> make_plan(const std::filesystem::path& dir, const PlanOptions& options);
 
 struct LoadStats {
@@ -306,6 +336,8 @@ struct LoadStats {
     uint64_t inexact_blocks = 0;         // blocks whose E8M0 scale lay below E4M3's range under scale2 (re-rounded)
     uint64_t changed_codes = 0;          // codes those re-roundings changed
     double units_s = 0;                  // moe_sparse: the w2 re-layout
+    double vq_s = 0;                     // Flash: the hVQ parts' pass (reads and copies)
+    uint64_t vq_read = 0;                // its bytes read
     uint64_t s2_escapes = 0;             // expert_s2: escape entries (threads of 8 w2 outputs with a span over 3)
     std::vector<uint32_t> dead_units;    // moe_sparse: per expert layer (the MTP head's last) units with all-zero w2 codes
     int host_experts = 0;                // experts_host: experts whose codes are in pinned mapped host memory
@@ -320,7 +352,7 @@ public:
     bool complete() const noexcept { return plan_.first_block == 0 && plan_.end_block == static_cast<int>(config.blocks.size()); }
     bool has_head() const noexcept { return plan_.head; }
     bool has_mtp() const noexcept { return plan_.mtp; }
-    bool has_screen() const noexcept { return screen.bound != nullptr; }
+    bool has_screen() const noexcept { return screen.bound != nullptr || screen.reduced(); }
     bool w2_units() const noexcept { return plan_.moe_sparse; }   // the experts' w2 unit-major (moe_sparse.h)
     bool expert_s2() const noexcept { return plan_.expert_s2; }   // the experts' scales in the 2-bit form (dims.h)
     bool ref_mx8() const noexcept { return plan_.ref_mx8; }       // the reference stage ref_mx8 (PlanOptions)

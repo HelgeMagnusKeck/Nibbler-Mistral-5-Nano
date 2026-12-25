@@ -42,17 +42,18 @@ __global__ void __launch_bounds__(kRowThreads) embed_kernel(const uint16_t* __re
     // The table lies in pinned host memory, where a load is a long round trip: every load of the thread is in flight
     // before the first store (the 2-byte load-store loop before waited for each of its 12 loads in turn: 15-25 us of
     // the step's first kernel, lever 45's trace).
-    constexpr int kVecs = kDim / 4 / kRowThreads;   // 8-byte pieces per thread: 3
-    static_assert(kDim % (4 * kRowThreads) == 0);
+    constexpr int kPieces = kDim / 4, kVecs = (kPieces + kRowThreads - 1) / kRowThreads;   // 8-byte pieces per thread: 3 (Flash 5 or 6)
     const int r = blockIdx.x;
     const uint2* e = reinterpret_cast<const uint2*>(table + static_cast<size_t>(ids[r]) * kDim);
     uint2* o = reinterpret_cast<uint2*>(R + static_cast<size_t>(r) * kStreams * kDim);
     uint2 v[kVecs];
 #pragma unroll
-    for (int j = 0; j < kVecs; ++j) v[j] = e[threadIdx.x + j * kRowThreads];
+    for (int j = 0; j < kVecs; ++j)
+        if (kPieces % kRowThreads == 0 || threadIdx.x + j * kRowThreads < kPieces) v[j] = e[threadIdx.x + j * kRowThreads];
 #pragma unroll
     for (int j = 0; j < kVecs; ++j) {
         const int c = threadIdx.x + j * kRowThreads;
+        if (kPieces % kRowThreads && c >= kPieces) break;
         o[c] = v[j];
         o[kDim / 4 + c] = v[j];
         o[2 * kDim / 4 + c] = v[j];
@@ -216,7 +217,9 @@ __device__ __forceinline__ void st_cluster_f32(float* local, int rank, float v) 
 // of squares of each read (the same values in the same lanes, j in order) and the 8 partials meet over distributed
 // shared memory in block_sum's order: the same bits. The norm weights do not depend on the previous kernel: they are
 // loaded before the PDL wait. Thread (warp v, lane l) takes the slices j = v, v + 4, v + 8.
-constexpr int kRwCta = 8, kRwThreads = 128, kRwJ = kPer / (kRwThreads / 32);   // 3 slices per thread
+constexpr int kRwCta = 8, kRwThreads = 128, kRwJ = (kPer + kRwThreads / 32 - 1) / (kRwThreads / 32);   // 3 slices per thread (Flash: 22 slices, 6 or 5)
+// whether a thread has the slice j (all have the same number unless kPer is no multiple of the warps)
+__device__ __forceinline__ bool rw_slice(int j) { return kPer % (kRwThreads / 32) == 0 || j < kPer; }
 template <bool kWrite, int kReads>
 __global__ void __cluster_dims__(kRwCta, 1, 1) __launch_bounds__(kRwThreads)
     rw8_kernel(uint16_t* __restrict__ R, const float* __restrict__ u1, int ld1, const float* __restrict__ u2, int ld2, Write3 w,
@@ -231,6 +234,7 @@ __global__ void __cluster_dims__(kRwCta, 1, 1) __launch_bounds__(kRwThreads)
 #pragma unroll
     for (int i = 0; i < kRwJ; ++i) {
         const int c = 32 * k + lane + kRowThreads * (v + 4 * i);
+        if (!rw_slice(v + 4 * i)) break;
         if constexpr (kReads >= 1) nw0[i] = bf(q0.r.w[c]);
         if constexpr (kReads >= 2) nw1[i] = bf(q1.r.w[c]);
     }
@@ -242,6 +246,7 @@ __global__ void __cluster_dims__(kRwCta, 1, 1) __launch_bounds__(kRwThreads)
 #pragma unroll
     for (int i = 0; i < kRwJ; ++i) {
         const int j = v + 4 * i, c = 32 * k + lane + kRowThreads * j;
+        if (!rw_slice(j)) break;
         float v0 = bf(s[c]), v1 = bf(s[kDim + c]), v2 = bf(s[2 * kDim + c]);
         if constexpr (kWrite) {
             float u = rbf(a[c]);
@@ -289,6 +294,7 @@ __global__ void __cluster_dims__(kRwCta, 1, 1) __launch_bounds__(kRwThreads)
 #pragma unroll
         for (int i = 0; i < kRwJ; ++i) {
             const int c = 32 * k + lane + kRowThreads * (v + 4 * i);
+            if (!rw_slice(v + 4 * i)) break;
             q0.out[static_cast<size_t>(r) * kDim + c] = to_bf(x0[i] * rs0 * nw0[i]);
             if constexpr (kReads >= 2) q1.out[static_cast<size_t>(r) * kDim + c] = to_bf(x1[i] * rs1 * nw1[i]);
         }
@@ -356,6 +362,34 @@ __global__ void sqrelu_kernel(const float* __restrict__ h, int ldh, int n, int c
     }
 }
 
+__global__ void adapter_gate_kernel(const float* __restrict__ y, int ldy, const float* __restrict__ bias, int R, int n, uint16_t* __restrict__ out, int ldo) {
+    pdl_begin();
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n * R; i += gridDim.x * blockDim.x) {
+        const int r = i / R, j = i % R;
+        const float u = y[static_cast<size_t>(r) * ldy + j] + bias[j], v = y[static_cast<size_t>(r) * ldy + R + j] + bias[R + j];
+        out[static_cast<size_t>(r) * ldo + j] = to_bf(u / (1.f + expf(-u)) * v);
+    }
+}
+
+// A CTA of 256 threads per row.
+__global__ void __launch_bounds__(256) adapter_add_kernel(const uint16_t* __restrict__ m, const float* __restrict__ d, int K, uint16_t* __restrict__ out) {
+    pdl_begin();
+    __shared__ float part[8];
+    const size_t r = static_cast<size_t>(blockIdx.x) * K;
+    float e = 0.f;
+    for (int i = threadIdx.x; i < K; i += 256) {
+        const float v = act::bf(m[r + i]);
+        e += v * v;
+    }
+    for (int k = 16; k; k >>= 1) e += __shfl_xor_sync(0xFFFFFFFFu, e, k);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = e;
+    __syncthreads();
+    e = 0.f;
+    for (int k = 0; k < 8; ++k) e += part[k];
+    const float s = sqrtf(e / static_cast<float>(K));
+    for (int i = threadIdx.x; i < K; i += 256) out[r + i] = to_bf(act::bf(m[r + i]) + d[r + i] * s);
+}
+
 // ------------------------------------------------------------------------------------------------ MoE
 
 // One CTA of 512 threads per row: thread e holds expert e.
@@ -369,7 +403,8 @@ __global__ void __launch_bounds__(kExperts) route_kernel(const float* __restrict
     const int r = blockIdx.x, e = threadIdx.x;
     const float sc = 1.f / (1.f + expf(-z[static_cast<size_t>(r) * kExperts + e]));
     score[e] = sc;
-    float key = sc + bias[e];
+    // moe.router_bias_space (profile.h): the bias on the sigmoid score (Nano) or on the logit (Flash).
+    float key = (profile::kRouterBiasOnLogits ? z[static_cast<size_t>(r) * kExperts + e] : sc) + bias[e];
     for (int k = 0; k < kExpertsPerToken; ++k) {
         float bv = key;
         int bi = e;
@@ -748,6 +783,18 @@ cudaError_t write_read(uint16_t* R, int n, const float* u1, int ld1, const float
 cudaError_t sqrelu(const float* h, int ldh, int n, int cols, uint16_t* out, int ldo, bool f16, cudaStream_t s) {
     if (n <= 0) return cudaSuccess;
     go(sqrelu_kernel, grid_for(static_cast<long long>(n) * cols, 256), 256, 0, s, h, ldh, n, cols, out, ldo, f16);
+    return cudaGetLastError();
+}
+
+cudaError_t adapter_gate(const float* y, int ldy, const float* bias, int R, int n, uint16_t* out, int ldo, cudaStream_t s) {
+    if (n <= 0) return cudaSuccess;
+    go(adapter_gate_kernel, grid_for(static_cast<long long>(n) * R, 256), 256, 0, s, y, ldy, bias, R, n, out, ldo);
+    return cudaGetLastError();
+}
+
+cudaError_t adapter_add(const uint16_t* m, const float* d, int K, int n, uint16_t* out, cudaStream_t s) {
+    if (n <= 0) return cudaSuccess;
+    go(adapter_add_kernel, n, 256, 0, s, m, d, K, out);
     return cudaGetLastError();
 }
 

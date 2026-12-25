@@ -1,7 +1,7 @@
 // pixtral_check.cpp - Mistral 5's image encoder (src/vision/pixtral.h) on one picture, for the comparison with the
 // release's own code (tools/vision/pixtral_ref.py: mistral_common's preprocessing, the encoder in PyTorch):
 //   pixtral_check <checkpoint dir> <picture> <out prefix> [image size]
-// writes <out>.patches.f32 (float32 [rows][588], raster order), <out>.rows.bf16 (BF16 [rows / 4][3072]) and
+// writes <out>.patches.f32 (float32 [rows][588], raster order), <out>.rows.bf16 (BF16 [rows / 4][lm_width: Nano 3072, Flash 5632]) and
 // <out>.json (grid, sizes, time of each encode).
 //   pixtral_check <checkpoint dir> --compare [data dir]
 // --gpu-weights (anywhere): the weights in the GPU share instead of pinned host memory, to compare the two.

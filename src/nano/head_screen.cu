@@ -18,7 +18,11 @@ namespace fp4::nano {
 
 namespace {
 
-constexpr int kBlocks16 = kDim / 16;   // 192 NVFP4 blocks per row
+constexpr int kBlocks16 = kDim / 16;   // 192 NVFP4 blocks per row (Flash 352)
+// The f32 sums of both products against their exact values: kDim additions at <= 2 ulp (2^-22) each, at most
+// kDim 2^-22 sum_j |a_j| (Nano 7.3e-4, Flash 1.34e-3); E_v takes this constant times (||w8|| + ||w4||).
+constexpr double kSumErr = kDim <= 3072 ? 1e-3 : 2e-3;
+static_assert(kDim * 0x1p-22 < kSumErr, "the head screen's bound covers the sums' rounding at this width");
 constexpr uint64_t kCodes = static_cast<uint64_t>(kVocab) * kDim / 2;
 constexpr uint64_t kScales = static_cast<uint64_t>(kVocab) * kDim / 16;
 constexpr uint64_t kBoundAt = kCodes + kScales;
@@ -130,7 +134,7 @@ __global__ void __launch_bounds__(kBlocks16) build_kernel(const uint8_t* __restr
     r2 = block_sum(r2, sh);
     a2 = block_sum(a2, sh);
     b2 = block_sum(b2, sh);
-    if (t == 0) bound[v] = __double2float_ru((sqrt(r2) + 1e-3 * (sqrt(a2) + sqrt(b2))) * (1.0 + 1e-6));
+    if (t == 0) bound[v] = __double2float_ru((sqrt(r2) + kSumErr * (sqrt(a2) + sqrt(b2))) * (1.0 + 1e-6));
 }
 
 // --------------------------------------------------------------------------------------------------- decode
@@ -138,7 +142,8 @@ __global__ void __launch_bounds__(kBlocks16) build_kernel(const uint8_t* __restr
 constexpr int kRowThreads = 256;
 
 // f16 of a bf16 value is exact unless it lies above f16's range (flagged) or below its normal range (an error of at
-// most 2^-25 per value, |dy| <= 2^-25 sqrt(K) ||w4|| < 2e-6 ||w4||: inside E_v's 1e-3 ||w4|| X margin, X >= 1).
+// most 2^-25 per value, |dy| <= 2^-25 sqrt(K) ||w4|| < 3e-6 ||w4|| up to K = 5,632: inside E_v's kSumErr ||w4|| X
+// margin, X >= 1).
 __global__ void __launch_bounds__(kRowThreads) prep_kernel(const uint16_t* __restrict__ x, uint16_t* __restrict__ x16, float* __restrict__ xn,
                                                            int32_t* __restrict__ count) {
     k::pdl_begin();

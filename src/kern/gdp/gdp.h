@@ -8,10 +8,12 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/nano/profile.h"
+
 namespace fp4::gdp {
 
-// Model sizes (spec 02 section 2). Key heads = value heads, no pairing.
-inline constexpr int kHeads = 24;
+// Model sizes (spec 02 section 2; profile.h: Nano 24 heads, Flash 40). Key heads = value heads, no pairing.
+inline constexpr int kHeads = profile::kGdpHeads;
 inline constexpr int kDk = 128;                    // key / query head width
 inline constexpr int kDv = 64;                     // value head width
 inline constexpr int kUpd = 3;                     // delta-rule updates per token (Householder count)

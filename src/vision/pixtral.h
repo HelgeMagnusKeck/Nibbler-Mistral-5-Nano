@@ -1,6 +1,6 @@
 // pixtral.h - Mistral 5's image encoder on the GPU (params.json vision_encoder; the release's Pixtral encoder with
 // its 2 x 2 patch merger and the vision-language adapter): patch rows of 14 x 14 pixels in (media.h, section
-// Pixtral), one LM-wide row (3072) per 2 x 2 patches out, BF16. The BF16 weights are read once from the consolidated
+// Pixtral), one LM-wide row (Nano 3072, Flash 5632) per 2 x 2 patches out, BF16. The BF16 weights are read once from the consolidated
 // checkpoint into one allocation in pinned host memory, a layer at a time copied into a GPU buffer (PixtralOptions::
 // host_weights); every step runs on our own kernels: the products on kern::gemm (BF16 tensor cores, FP32 sums),
 // attention in one pass with an online softmax (head dim 128).
@@ -26,7 +26,7 @@ namespace fp4::vision {
 // The encoder's shape, from params.json (checked against what the kernels are built for).
 struct PixtralConfig {
     int hidden = 2048, inter = 6144, layers = 30, heads = 16, patch = 14, image_size = 1540, merge = 2;
-    int lm_width = 3072;   // the text model's dim: the adapter's output
+    int lm_width = 3072;   // the text model's dim (params.json dim): the adapter's output
     float theta = 10000.f, eps = 1e-5f, text_eps = 1e-5f;
     int image_token = 10, break_token = 12, end_token = 13;
 };

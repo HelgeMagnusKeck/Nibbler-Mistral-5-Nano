@@ -6,9 +6,10 @@
 // graph with event nodes, medians), so the parts that grow per row stand out.
 // Run: pwsh -File tools\gpu.ps1 -TimeoutSec 240 build\rows\bin\nano_rows.exe [--models dir] [--trunk4-file f]
 //      [--shapes 1x1,1x2,1x4,1x8,1x16,1x32,8x1,8x2,8x4] [--reps 7] [--parts 1] [--moe-sparse 0] [--sparsity 0] [--ablate 1,2,..]
+//      [--vq dir] [--vq-r13 1] [--mtp 1] [--context 4096] [--trunk4 gdp,dsa,dense,shared,mtp] [--mtp-hot 32768] [--bytes 0] [--rounds 0] [--prompts file] [--mk-ab 0]
 //      [--trunk4 gdp,dsa,dense,shared,mtp] [--mtp-hot 32768] [--bytes 0] [--rounds 0] [--prompts file] [--mk-ab 0]
 //      [--place-ab P,S[,R[,F]][/P,S[,R[,F]]..]] [--fuse-ab A,B[/A,B..]] [--side-ab 0] [--ablate-ab N] [--lazy-ab 0 [--lazy-keep 0,1]] [--dump-w2 <prefix>] [--ctalog <prefix>] [--l2probe 0]
-//      [--mtp 1] [--mtp-prob 0] [--prompts-esc 0] [--record file] [--rec-tokens 512] [--temp 0] [--seed 1000] [--costs 0]
+//      [--mtp-prob 0] [--prompts-esc 0] [--record file] [--rec-tokens 512] [--temp 0] [--seed 1000] [--costs 0]
 //      [--cost-slots 1] [--hot-extra 1024] [--hot-fresh 0] [--top2 0]
 //      [--expert-s2 1 (with --moe-sparse 1: the experts' 2-bit scales, lever 61)]
 //      (--shapes none: no step shapes)
@@ -65,15 +66,34 @@
 #include "src/nano/dims.h"
 #include "src/nano/forward.h"
 #include "src/nano/moe_sparse.h"
+#include "src/nano/profile.h"
+#include "src/nano/vq_moe.h"
 #include "src/nano/sample.h"
 #include "src/nano/weights.h"
 #include "src/text/tokenizer.h"
 
 namespace {
 
+// Flash's h of a step (vq_moe.h vq_h) as f16, which holds every value it can have.
+void planes_to_f16(std::vector<uint16_t>& h) {
+    std::vector<uint16_t> out(h.size());
+    for (size_t p = 0; p < h.size(); p += fp4::nano::kExpertHidden)
+        for (int i = 0; i < fp4::nano::kExpertHidden; ++i) {
+            const float v = fp4::nano::k::vq_h(h.data() + p, i);
+            int ex = 0;
+            const float fr = std::frexp(v, &ex);   // v = fr 2^ex, fr in [0.5, 1); the smallest is 2^-14, f16's smallest normal
+            out[p + static_cast<size_t>(i)] = v > 0.f ? static_cast<uint16_t>((ex + 14) << 10 | (static_cast<int>(fr * 2048.f) - 1024)) : uint16_t{0};
+        }
+    h.swap(out);
+}
+
 using namespace fp4;
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+
+// One routed expert's w1 and w2 as read: NVFP4, or Flash's hVQ (13 bits per 8 weights and the gains).
+constexpr double kExpertBytes = profile::kFlash ? 2.0 * nano::kExpertHidden * nano::kLatent * 13 / 64 + 2.0 * (nano::kExpertHidden + nano::kLatent)
+                                                : static_cast<double>(nano::kExpertCodes + nano::kExpertScales);
 
 double median(std::vector<double> v) {
     if (v.empty()) return 0;
@@ -137,11 +157,12 @@ void print_bytes(const nano::Weights& W, const nano::Forward& F, int hot) {
     std::printf("  %-28s %-6s %9.1f MB %7.3f ms   (+ the experts and the rescored head rows, printed per step)\n", "sum", "", tot / 1e6, tot / 270e6);
     std::printf("  MTP draft pass: linears %s %.1f MB, hot head %d ids K8 %.1f MB, + its 10 experts (w1 + dense w2) %.1f MB: %.3f ms at 270 GB/s\n",
                 W.has_mtp() ? lin_fmt(M.proj) : "-", mtp / 1e6, hot, hotb / 1e6,
-                10.0 * (nano::kExpertCodes + nano::kExpertScales) / 1e6, (mtp + hotb + 10.0 * (nano::kExpertCodes + nano::kExpertScales)) / 270e6);
+                10.0 * (kExpertBytes) / 1e6, (mtp + hotb + 10.0 * (kExpertBytes)) / 270e6);
     (void)F;
 }
 
 int run(int argc, char** argv) {
+    std::string basis;   // --head-basis: the reduced head screen
 #ifdef _WIN32
     std::string models = "D:\\Models\\Mistral-5-Nano-95B-A7B-Preview";
     std::string t4file = "D:\\Models\\nano-w4cal\\trunk-nvfp4.safetensors";
@@ -158,7 +179,10 @@ int run(int argc, char** argv) {
     bool expert_s2 = false;    // --expert-s2 1 (with --moe-sparse 1): the experts' 2-bit scales (weights.h, lever 61)
     std::string t4groups = "gdp,dsa,dense,shared,mtp";   // start-nano.ps1 -Best's
     int mtp_hot = 32768, rounds = 0;
-    bool bytes = false;
+    bool bytes = false, vq_r13 = false;
+    int context = 4096;
+    std::string vq_dir;   // Flash: the hVQ release's folder
+    if (profile::kFlash) t4file.clear();
     std::string prompts_file;
     bool mkab = false;   // A B B A of the persistent MoE block (Forward::mk off / on / on / off), wall medians per phase
     // --place-ab P,S[,R][/P,S[,R]..]: per pair, steps alternating between kern::place as started and L2 prefetch P bytes
@@ -183,7 +207,11 @@ int run(int argc, char** argv) {
         const std::string a = argv[i], v = argv[i + 1];
         if (a == "--models") models = v;
         else if (a == "--trunk4-file") t4file = v;
+        else if (a == "--head-basis") basis = v;
         else if (a == "--shapes") shapes_s = v == "none" ? std::string() : v;
+        else if (a == "--vq") vq_dir = v;
+        else if (a == "--vq-r13") vq_r13 = std::atoi(v.c_str()) != 0;
+        else if (a == "--context") context = std::atoi(v.c_str());
         else if (a == "--reps") reps = std::atoi(v.c_str());
         else if (a == "--parts") parts = std::atoi(v.c_str()) != 0;
         else if (a == "--ablate") {
@@ -318,7 +346,9 @@ int run(int argc, char** argv) {
     if (t4 < 0) return std::printf("FAIL --trunk4 %s\n", t4groups.c_str()), 1;
     po.trunk4 = static_cast<unsigned>(t4);
     po.trunk4_file = t4file;
-    po.h16_rows = 512;
+    po.head_basis = basis;
+    po.vq_dir = vq_dir, po.vq_residual = !vq_r13;
+    if (!profile::kFlash) po.h16_rows = 512;   // Flash: the server's, so that held weights fit (hold.h)
     po.moe_sparse = moe_sparse;
     po.expert_s2 = expert_s2;
     auto plan = nano::make_plan(models, po);
@@ -327,7 +357,7 @@ int run(int argc, char** argv) {
     fo.max_chunk = 512;
     fo.slots = 8;
     fo.max_logit_rows = 8;
-    fo.max_context = 4096;
+    fo.max_context = context;
     fo.mtp = mtp;
     fo.mtp_prob = mtp_prob;
     fo.mtp_hot = mtp_hot;
@@ -448,7 +478,7 @@ int run(int argc, char** argv) {
         }
         F.probe = {};
         pairs /= reps, distinct /= reps;
-        const double gib = static_cast<double>(distinct) * static_cast<double>(nano::kExpertCodes + nano::kExpertScales) / 1073741824.0;
+        const double gib = static_cast<double>(distinct) * static_cast<double>(kExpertBytes) / 1073741824.0;
         std::printf("       experts: %lld pairs, %lld distinct (%.2f GiB, %.2f ms at 270 GB/s)\n", pairs, distinct, gib, gib * 1073741824.0 / 270e6);
         if (sparsity) {
             // zero values of h, all-zero blocks of 16 / 64 values per pair, and per expert over all its pairs
@@ -462,6 +492,7 @@ int run(int argc, char** argv) {
             F.probe.expert_h = [&](int, int np, const uint16_t* dh) {
                 h.resize(static_cast<size_t>(np) * nano::kExpertHidden);
                 cudaMemcpy(h.data(), dh, h.size() * 2, cudaMemcpyDeviceToHost);
+                if (profile::kFlash) planes_to_f16(h);
                 for (int p = 0; p < np; ++p) {
                     const uint16_t* r = h.data() + static_cast<size_t>(p) * nano::kExpertHidden;
                     for (int k = 0; k < nano::kExpertHidden; ++k) zeros += (r[k] & 0x7fff) == 0;
@@ -515,7 +546,7 @@ int run(int argc, char** argv) {
             F.probe = {};
             std::printf("       h: %.1f %% zero values; all-zero blocks per pair: of 16 %.1f %%, of 64 %.1f %%; per expert (%.2f pairs) of 16 %.1f %%\n",
                         100.0 * zeros / vals, 100.0 * z16 / b16, 100.0 * z64 / b64, static_cast<double>(cols) / ecols, 100.0 * ez16 / eb16);
-            const double w1b = static_cast<double>(ecols) / 3 * (nano::kExpertMatCodes + nano::kExpertMatScales);
+            const double w1b = static_cast<double>(ecols) / 3 * (kExpertBytes / 2);
             std::printf("       experts per step: w1 %.1f MB, sparse w2 %.1f MB (units in use and their scale blocks): %.3f ms at 270 GB/s\n",
                         w1b / 1e6, w2b / 3 / 1e6, (w1b + w2b / 3) / 270e6);
         }
@@ -536,6 +567,7 @@ int run(int argc, char** argv) {
                 if (moe < 0) return;
                 h.resize(static_cast<size_t>(np) * nano::kExpertHidden);
                 cudaMemcpy(h.data(), dh, h.size() * 2, cudaMemcpyDeviceToHost);
+                if (profile::kFlash) planes_to_f16(h);
                 const int32_t n32 = np;
                 std::fwrite(&n32, 4, 1, f);
                 std::fwrite(srt.data(), 4, srt.size(), f);

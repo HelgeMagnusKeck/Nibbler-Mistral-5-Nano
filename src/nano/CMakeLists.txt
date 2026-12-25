@@ -6,6 +6,9 @@
 find_package(CUDAToolkit REQUIRED)
 add_library(fp4_nano STATIC
     config.cpp
+    vq_gguf.cpp
+    vq_load.cpp
+    hold.cpp
     weights.cpp
     forward.cpp
     sample.cpp
@@ -20,11 +23,17 @@ add_library(fp4_nano STATIC
     moe_prompt.cu
     moe_sparse.cu
     moe_mk.cu
+    vq_moe.cu
     a8.cu
     head_screen.cu
+    head_reduced.cu
     mx8ref.cu
     config.h
     dims.h
+    profile.h
+    vq_gguf.h
+    vq_load.h
+    hold.h
     weights.h
     expert.h
     convert.h
@@ -34,6 +43,7 @@ add_library(fp4_nano STATIC
     moe_sparse.h
     moe_sparse.cuh
     moe_mk.h
+    vq_moe.h
     a8.h
     head_screen.h
     mx8ref.h
@@ -46,7 +56,7 @@ add_library(fp4_nano STATIC
     kv_pool.h
     generate.h
 )
-target_link_libraries(fp4_nano PUBLIC fp4_load fp4_kern_prod fp4_kern_gdp fp4_kern_dsa fp4_json fp4_text CUDA::cudart_static)
+target_link_libraries(fp4_nano PUBLIC fp4_load fp4_kern_prod fp4_kern_gdp fp4_kern_dsa fp4_json fp4_text CUDA::cudart_static CUDA::cuda_driver)
 target_compile_options(fp4_nano PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
 
 add_executable(nano_run run.cpp)

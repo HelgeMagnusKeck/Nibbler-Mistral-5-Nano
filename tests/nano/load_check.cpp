@@ -96,7 +96,7 @@ int run(int argc, char** argv) {
 #else   // the same folders as WSL sees them
     std::string models = "/mnt/d/Models/Mistral-5-Nano-95B-A7B-Preview";
 #endif
-    int max_blocks = 40;
+    int max_blocks = fp4::profile::kBlocks;
     bool plan_only = false;
     int mtp = 0;
     nano::PlanOptions po;
@@ -117,6 +117,8 @@ int run(int argc, char** argv) {
             po.trunk4_skip = static_cast<uint64_t>(b);
         }
         else if (i + 1 < argc && std::string(argv[i]) == "--trunk4-file") po.trunk4_file = argv[++i];
+        else if (i + 1 < argc && std::string(argv[i]) == "--vq") po.vq_dir = argv[++i];   // Flash: the hVQ release's folder
+        else if (std::string(argv[i]) == "--vq-r13") po.vq_residual = false;
         else if (i + 1 < argc && std::string(argv[i]) == "--models") models = argv[++i];
         else if (i + 1 < argc && std::string(argv[i]) == "--blocks") max_blocks = std::atoi(argv[++i]);
         else if (i + 1 < argc && std::string(argv[i]) == "--mtp") mtp = std::atoi(argv[++i]);
@@ -142,6 +144,9 @@ int run(int argc, char** argv) {
         const uint32_t regs[] = {plan->r_dense, plan->r_codes, plan->r_scales, plan->r_scale2, plan->r_k8, plan->r_q4, plan->r_h16, plan->r_stage};
         for (int i = 0; i < 8; ++i)
             if (regs[i] != nano::Plan::kNone) std::printf("  %-24s %8.3f GiB\n", names[i], plan->regions[regs[i]].bytes / 1073741824.0);
+        if (plan->r_vq != nano::Plan::kNone)
+            std::printf("  %-24s %8.3f GiB (%zu layers; residuals %.3f GiB for %d layer-experts)\n", "hVQ experts", plan->regions[plan->r_vq].bytes / 1073741824.0,
+                        plan->vq.layers(), plan->vq.residual_bytes / 1073741824.0, plan->vq.residual_experts);
         nano::ForwardOptions fo{};
         fo.mtp = mtp;
         std::printf("  forward buffers (nano_run defaults: chunk %d, context %d, mtp %d) %.3f GiB\n", fo.max_chunk, fo.max_context, fo.mtp,

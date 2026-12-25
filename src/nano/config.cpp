@@ -95,6 +95,9 @@ Result<Config> load_config(const std::filesystem::path& params_json) {
     c.max_forget = r.d(wr["retention"], "max_forget");
     c.clamp = r.d(p, "squared_relu_tanh_clamp_scale");
     c.pattern = r.s(p, "hybrid_layer_pattern");
+    // The three details that differ between Nano and Flash besides the sizes (profile.h).
+    const std::string bias_space = r.s(moe, "router_bias_space");
+    const double decay_floor = profile::kFlash ? r.d(gdp["decay"], "lower_bound") : 0.0;
     if (!r.missing.empty()) return fail("{} lacks:{}", params_json.string(), r.missing);
 
     // The kernels are written for exactly these sizes (dims.h); anything else is another model.
@@ -112,7 +115,7 @@ Result<Config> load_config(const std::filesystem::path& params_json) {
         {"vocab_size", double(c.vocab), kVocab},
         {"norm_eps", c.norm_eps, 1e-5},
         {"dsa.topk", double(c.dsa_topk), kTopK},
-        {"dsa.n_heads", double(c.dsa_heads), 4},
+        {"dsa.n_heads", double(c.dsa_heads), kIdxHeads},
         {"dsa.head_dim", double(c.dsa_head_dim), 128},
         {"moe.num_experts", double(c.experts), kExperts},
         {"moe.num_experts_per_tok", double(c.top_k), kExpertsPerToken},
@@ -130,6 +133,12 @@ Result<Config> load_config(const std::filesystem::path& params_json) {
     };
     for (const Want& w : wants)
         if (w.got != w.want) return fail("params.json: {} is {}, this engine is built for {}", w.name, w.got, w.want);
+    if (bias_space != (profile::kRouterBiasOnLogits ? "logit" : "score"))
+        return fail("params.json: moe.router_bias_space is {}, this engine is built for {}", bias_space,
+                    profile::kRouterBiasOnLogits ? "logit" : "score");
+    if (profile::kFlash && decay_floor != double(profile::kGdpLogDecayFloor))
+        return fail("params.json: gdp.decay.lower_bound is {}, this engine is built for {}", decay_floor,
+                    profile::kGdpLogDecayFloor);
 
     // Blocks: M or * opens a block, E or - is the FFN of the block before it (V/pat, 00 section 3).
     if (static_cast<int>(c.pattern.size()) != c.n_layers)
@@ -161,9 +170,11 @@ Result<Config> load_config(const std::filesystem::path& params_json) {
             return fail("hybrid_layer_pattern: unknown letter '{}' at {}", ch, i);
         }
     }
-    if (c.blocks.size() != kBlocks || c.n_gdp != kGdpLayers || c.n_dsa != kDsaLayers || c.n_moe != kMoeLayers || c.n_dense != 4)
-        return fail("hybrid_layer_pattern gives {} blocks ({} GDP, {} DSA, {} MoE, {} dense), expected 40 (32, 8, 28, 4)",
-                    c.blocks.size(), c.n_gdp, c.n_dsa, c.n_moe, c.n_dense);
+    if (c.blocks.size() != kBlocks || c.n_gdp != kGdpLayers || c.n_dsa != kDsaLayers || c.n_moe != kMoeLayers ||
+        c.n_dense != profile::kDenseLayers)
+        return fail("hybrid_layer_pattern gives {} blocks ({} GDP, {} DSA, {} MoE, {} dense), expected {} ({}, {}, {}, {})",
+                    c.blocks.size(), c.n_gdp, c.n_dsa, c.n_moe, c.n_dense, kBlocks, kGdpLayers, kDsaLayers, kMoeLayers,
+                    profile::kDenseLayers);
     return c;
 }
 

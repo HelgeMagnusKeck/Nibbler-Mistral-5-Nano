@@ -84,6 +84,15 @@ int32_t Sampler::draw(float m, const SampleParams& p, uint32_t position, double 
     }
     if (p.min_p > 0.0f)
         while (keep > 1 && c_[keep - 1].first < p.min_p * c_[0].first) --keep;
+    if (p.noise) {
+        size_t at = 0;
+        double best = -INFINITY;
+        for (size_t i = 0; i < keep; ++i) {
+            const double x = std::log(static_cast<double>(c_[i].first)) + gumbel(p.seed, position, c_[i].second);
+            if (x > best) best = x, at = i;
+        }
+        return c_[at].second;
+    }
     double tot = 0;
     for (size_t i = 0; i < keep; ++i) tot += c_[i].first;
     double u = uniform(p.seed, position) * tot;
@@ -92,6 +101,59 @@ int32_t Sampler::draw(float m, const SampleParams& p, uint32_t position, double 
         if (u < 0) return c_[i].second;
     }
     return c_[keep - 1].second;
+}
+
+double Sampler::gumbel(uint64_t seed, uint32_t position, int32_t id) {
+    uint64_t z = seed + 0x9E3779B97F4A7C15ull * (static_cast<uint64_t>(position) + 1);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z ^= 0xD6E8FEB86659FD93ull * (static_cast<uint64_t>(static_cast<uint32_t>(id)) + 1);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return -std::log(-std::log((static_cast<double>(z >> 11) + 0.5) * (1.0 / 9007199254740992.0)));
+}
+
+int32_t Sampler::draft(std::span<const float> row, std::span<const int32_t> ids, const SampleParams& p, uint32_t position, float* share) {
+    constexpr float kSharpen = 0.7f, kReach = 9.2f;   // measured on Flash: 0.5 .. 0.85 are alike; e^-9.2 = 1e-4
+    const float T = std::max(p.temperature, 1e-3f), Td = kSharpen * T;
+    // The row is scanned for every draft of every round: by blocks, in loops the compiler turns into vectors.
+    constexpr size_t B = 64;
+    const size_t n = row.size(), nb = (n + B - 1) / B;
+    c_.resize(nb);   // the blocks' largest values
+    float m = -INFINITY;
+    for (size_t b = 0; b < nb; ++b) {
+        const float* r = row.data() + b * B;
+        const size_t len = std::min(B, n - b * B);
+        float l[16];
+        for (float& x : l) x = -INFINITY;
+        size_t j = 0;
+        for (; j + 16 <= len; j += 16)
+            for (size_t k = 0; k < 16; ++k) l[k] = r[j + k] > l[k] ? r[j + k] : l[k];
+        for (; j < len; ++j) l[0] = std::max(l[0], r[j]);
+        float w = l[0];
+        for (const float x : l) w = std::max(w, x);
+        c_[b].first = w;
+        m = std::max(m, w);
+    }
+    double best = -INFINITY, second = -INFINITY, sum = 0;
+    int32_t at = -1;
+    const float floor = m - kReach * Td;
+    for (size_t i = 0; i < n; ++i) {
+        if (i % B == 0 && c_[i / B].first < floor) {
+            i += B - 1;
+            continue;
+        }
+        if (row[i] < floor) continue;
+        const double d = row[i] - m, x = d / Td + gumbel(p.seed, position, ids.empty() ? static_cast<int32_t>(i) : ids[i]);
+        sum += std::exp(d / T);
+        if (x > best) second = best, best = x, at = static_cast<int32_t>(i);
+        else if (x > second) second = x;
+    }
+    if (at >= 0 && share) {   // the margin the model's row would have to turn, and the draft's own probability
+        const double q = std::exp((row[static_cast<size_t>(at)] - m) / T) / sum, margin = 1 - std::exp(-(best - second) / 3);
+        *share = static_cast<float>(std::sqrt(q * margin));
+    }
+    return at;
 }
 
 float Sampler::logprobs(std::span<const float> logits, int32_t id, int n_top, int32_t* top_ids, float* top_lp) {

@@ -95,8 +95,9 @@ __global__ void __launch_bounds__(kThreads) sqrelu_a4_kernel(const float* __rest
     float v[J][8];
 #pragma unroll
     for (int j = 0; j < J; ++j) {
-        const float4* p = reinterpret_cast<const float4*>(hr + 8 * (j * kThreads + t));
-        const float4 a = p[0], b = p[1];
+        const int c = 8 * (j * kThreads + t);
+        const float4* p = reinterpret_cast<const float4*>(hr + c);
+        const float4 a = c < cols ? p[0] : float4{}, b = c < cols ? p[1] : float4{};
         const float f[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
 #pragma unroll
         for (int i = 0; i < 8; ++i) v[j][i] = act::sqrelu(f[i]);
@@ -109,9 +110,12 @@ __global__ void __launch_bounds__(kThreads) sqrelu_a4_kernel(const float* __rest
 cudaError_t sqrelu_a4(const float* h, int ldh, int n, int cols, uint8_t* q, int ldq, float* u, cudaStream_t s) {
     if (n <= 0) return cudaSuccess;
     if (!h || !q || !u || ldh < cols || ldh % 4 || ldq < kern::a4_row_bytes(cols) || ldq % 16) return cudaErrorInvalidValue;
-    switch (cols) {
-    case 4096: sqrelu_a4_kernel<2><<<n, kThreads, 0, s>>>(h, ldh, cols, q, ldq, u); break;
-    case 12288: sqrelu_a4_kernel<6><<<n, kThreads, 0, s>>>(h, ldh, cols, q, ldq, u); break;
+    if (cols % 256) return cudaErrorInvalidValue;   // whole warps of 8-value chunks
+    switch ((cols + 8 * kThreads - 1) / (8 * kThreads)) {
+    case 2: sqrelu_a4_kernel<2><<<n, kThreads, 0, s>>>(h, ldh, cols, q, ldq, u); break;     // 4,096
+    case 4: sqrelu_a4_kernel<4><<<n, kThreads, 0, s>>>(h, ldh, cols, q, ldq, u); break;     // 7,168
+    case 6: sqrelu_a4_kernel<6><<<n, kThreads, 0, s>>>(h, ldh, cols, q, ldq, u); break;     // 12,288
+    case 11: sqrelu_a4_kernel<11><<<n, kThreads, 0, s>>>(h, ldh, cols, q, ldq, u); break;   // 22,528
     default: return cudaErrorInvalidValue;
     }
     return cudaGetLastError();

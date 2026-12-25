@@ -17,7 +17,7 @@ namespace fp4::nano::k {
 cudaError_t sqrelu_a8(const float* h, int ldh, int n, int cols, int8_t* q, int ldq, float* xs, bool groups, cudaStream_t s);
 
 // The same values as A4 rows (kern/prod prod.h a4_row_bytes, prod_a4_quantize of the bf16 rows): q [n] rows of ldq bytes
-// (ldq % 16 == 0, >= a4_row_bytes(cols)), units u[n]. cols 4,096 or 12,288.
+// (ldq % 16 == 0, >= a4_row_bytes(cols)), units u[n]. cols: Nano's 4,096 and 12,288, Flash's 7,168 and 22,528.
 cudaError_t sqrelu_a4(const float* h, int ldh, int n, int cols, uint8_t* q, int ldq, float* u, cudaStream_t s);
 
 }  // namespace fp4::nano::k

@@ -67,12 +67,16 @@
 
 namespace fp4::nano {
 
+// Drafts per slot and round at most. Each one more is a GDP state bank per slot (59 MB in Flash). Past 3 only an adaptive
+// depth (draft_depth.h) is worth it: it goes there where the head is sure.
+inline constexpr int kMaxMtp = 8;
+
 struct ForwardOptions {
     int max_chunk = 512;        // prompt rows per pass through the blocks
     int max_logit_rows = 1;     // logits are kept for the last this-many rows of a run() call (at least `slots`)
     int max_context = kTopK;    // tokens per sequence, 1 .. 2^21 (the caches are sized for it)
     int slots = 1;              // sequences (1..32): decode steps of up to this many rows
-    int mtp = 0;                // MTP draft depth (0..3; the weights must have the head): windows of up to mtp + 1 rows
+    int mtp = 0;                // MTP draft depth (0..kMaxMtp; the weights must have the head): windows of up to mtp + 1 rows
     int mtp_hot = 0;            // with mtp: drafts over this many hot ids (rounded up to 16; 0 = the whole head)
     // with mtp_hot: the last this-many hot rows (rounded up to 16, at most half of them) take the ids the slots meet
     // outside the hot set in place of the ranking's tail: the prompts' (hot_note()) and the tokens the drafts missed
@@ -111,6 +115,10 @@ struct ForwardOptions {
     // FP4 prompt experts"). x rows get a unit per row, h rows the fixed unit kA4UnitH. Prompt rows then no longer have
     // decode's bits (every row still has the bits it has alone). No extra memory (the A4 rows fit the f16 buffers).
     bool prompt_moe4 = false;
+    // Flash: large prompt chunks' routed experts (not decode steps) with x and h as E4M3
+    // (vq_moe.h "The FP8 form"). Prompt rows then no longer have decode's bits. Fewer than 32 rows keep the f16 form, which is as
+    // fast there, and so does a max_chunk under about 360 (the packed rows live in the f16 buffers).
+    bool prompt_moe8 = false;
     // Prompt chunks (not decode steps, not the MTP head) run the trunk's NVFP4 block linears (trunk4; all but latent
     // down, which stays K3 x f16) on activations as two NVFP4 terms: the weights as stored (K3, decode's bytes) x (term
     // 0 + term 1) on kind::mxf4nvf4 (kern/prod prod_a4_rows; README "Two-term FP4 prompt rows on the NVFP4 trunk"),
@@ -268,8 +276,11 @@ public:
     // every slot's draft k (0-based) of a pass is in out (and prob), called in slot order: whether slots[i], whose draft k
     // has probability p (1 without mtp_prob), gets draft k + 1 (a deeper pass runs only the slots that go on: fewer
     // rows); made[i]: the drafts slots[i] got (depth when `more` is empty).
+    // pick (Flash, sampled drafts): the host's say in draft k of slots[i] from its logits row (device, `cols` columns:
+    // hot_ids() order, or the vocabulary): the draft's column and *p, or -1 to keep the row's argmax and its probability.
     Result<void> draft(std::span<const int> slots, std::span<const int32_t> next, int depth, std::span<int32_t> out,
-                       std::span<float> prob = {}, const std::function<bool(int i, int k, float p)>& more = {}, std::span<int> made = {});
+                       std::span<float> prob = {}, const std::function<bool(int i, int k, float p)>& more = {}, std::span<int> made = {},
+                       const std::function<int(int i, int k, const float* row, int cols, float* p)>& pick = {});
     int mtp() const noexcept { return o_.mtp; }
     // Conversation cache. snapshot: `slot`'s state at pos(slot) into its snapshot k (not inside a windowed step; with
     // mtp the head's pending rows but the last go through the head first). restore: `slot` goes on from snapshot k's
@@ -471,6 +482,7 @@ public:
     // row only (what a lazy commit would save at most, lever 28; with gdp_lazy off). Bit 20: the experts' w1 without the
     // dead-unit mask (MoeW::alive; the same values, sparse w2 then lists the dead units again). A graph per value.
     int ablate = 0;
+    float w2_trim = 0.f;   // Flash: the energy of h that w2 may leave out per pair (vq_moe.h vq_trim); 0: none
     // Lever 28 (README "GDP lazy commit"): a verify window (mtp or copy) of 2+ rows stores no GDP state. Its rows'
     // inputs are staged (bf16, inside kern/gdp's window kernel), the rows accept() keeps stay pending, and the slot's
     // next pass replays them before its own rows (a window: before its PDL wait, committing them with one store). The
@@ -563,7 +575,7 @@ private:
     // The MTP head over n rows whose tokens, h sources and cache rows are in mids_, mhsrc_, mrow_ (h: mh_ row
     // mhsrc_[r] >= 0, else row -1 - mhsrc_[r] of c2); logits and their argmax (amax_) when `head`. need_q: a row may
     // be at position 2,048 or later (the indexer's query).
-    Result<void> mtp_pass(int n, bool decode, const uint16_t* c2, bool head, bool need_q = true);
+    Result<void> mtp_pass(int n, bool decode, const uint16_t* c2, bool head, bool need_q = true, int keep = -1);
     // Attention layer `layer` of kern/dsa's caches (0..7 the trunk's, 8 the MTP head's) on rows x [n][3072]: the input
     // and indexer products, LayerNorm into xn and wq_b when need_q, append + decode / prompt in pieces; out bmid_.
     // t0 > 0 (prompt rows, dead_end): rows 0 .. t0 - 1 only write their caches (one append, no queries), rows t0 .. n - 1
@@ -577,6 +589,8 @@ private:
     // After a prompt chunk of n rows (ids): the head over `slot`'s pending rows and the chunk's rows but the last (in
     // prompt form, pieces of at most rows_), whose next tokens are all known now; the last row stays pending.
     Result<void> mtp_chunk(int slot, int n, const int32_t* ids);
+    Result<void> mtp_dump_deep(int slot, int f, int m, int k0, int p, const int32_t* ids);   // training data (mtp_chunk's dump)
+    long long dumped_ = 0;   // rows in this process's dump
     // Appends trunk rows xa_[xrow .. xrow + n) of `slot` to its pending rows; toks[j]: the token fed at row j's position.
     // Rows that would not fit (steps without draft() between them) go through the head first.
     Result<void> mtp_pend(int slot, int xrow, int n, const int32_t* toks);
@@ -626,7 +640,7 @@ private:
     int8_t* q8_ = nullptr;     // prompt_a8: int8 activation rows [rows][4096] (the w2 rows of act_lin go to bmid_)
     float* xs8_ = nullptr;     // their scales: [rows] (prompt_a8 1) or [rows][12288 / 32] (2)
     bool t4_ = false;          // pass() is running a prompt chunk with prompt_t4x2 (and t4x2)
-    uint8_t* a4q_ = nullptr;   // prompt_t4x2: A4 rows [rows][kern::a4_row_bytes(4096)] (a w2's rows go to bmid_)
+    uint8_t* a4q_ = nullptr;   // prompt_t4x2: A4 rows [rows][kA4Ld] (a w2's rows go to bmid_)
     float* a4u_ = nullptr;     // their units [rows]
     // qfuse: the bf16 rows whose A4 rows (a4q_, a4u_) / int8 rows (q8_, xs8_, prompt_a8 2) a producer wrote; lin() on
     // those rows skips its quantization. Cleared by every other write of those buffers.
@@ -688,6 +702,18 @@ private:
     std::vector<cudaGraphExec_t> mgraphs_;   // MTP draft pass per row count
     // MTP head
     uint16_t* mh_ = nullptr;                   // pending trunk h [slots x wmax_][3072]
+    // A trained correction of the draft head's output (tools/flash/draft_adapter.py; NIBBLER_NANO_DRAFT_ADAPTER=<file>): in front
+    // of the output head, m' = m + |m| / sqrt(D) B (silu(u) v), [u ; v] = A [RMSNorm(m) ; RMSNorm(h)] + bias, h the row the pass
+    // read. The next draft's pass still takes m. Drafts only, so the tokens written do not depend on it.
+    struct Adapter {
+        int R = 0;
+        kern::ProdMatrix A, B;           // BF16 [2 R][2 kDim], [kDim][R]
+        const float* bias = nullptr;     // [2 R]
+        uint16_t *ones = nullptr, *cat = nullptr, *z = nullptr, *out = nullptr;   // [kDim], [rows][2 kDim], [rows][R], [rows][kDim]
+        float *y = nullptr, *d = nullptr;   // [rows][2 R], [rows][kDim]
+        int rows = 0;
+    } ad_;
+    Result<void> load_adapter(const char* file);
     uint16_t* mcat_ = nullptr;                 // [rows][6144]: [RMSNorm(embedding) ; RMSNorm(h)]
     uint16_t *mx_ = nullptr, *ma_ = nullptr, *mr_ = nullptr, *mres_ = nullptr, *mf_ = nullptr, *mout_ = nullptr;   // [rows][3072]
     // mapped host
@@ -709,6 +735,7 @@ private:
     dsa::Row* mrow_ = nullptr;                      // MTP rows' cache rows [rows]
     // mtp_hot: the head's rows of the hot ids (draft only), the ids (host; argmax index -> token)
     Linear hot_{};
+    kern::ProdMatrix hotr_{};   // reduced head screen: the hot ids' rows of it (behind hot_'s K8 rows)
     std::vector<int32_t> hot_ids_;
     // mtp_hot_extra: the ring is hot rows hot_ring0_ .. + hot_ring_n_ (16-row aligned), hot_ring_at_ the next one to
     // take an id; hot_in_ [kVocab] 1 for an id in the hot set; the 16-row groups of the ring gathered at the next
@@ -745,6 +772,8 @@ private:
     int32_t *hseeds_ = nullptr, *hlist_ = nullptr, *hcount_ = nullptr;
     uint8_t *hgw_ = nullptr, *hsw_ = nullptr;
     void* hseedc_ = nullptr;        // the seeds' first pass
+    float* hxr_ = nullptr;          // reduced screen: x' and the shift [drows][d + kReducedPad]
+    int32_t *hhist_ = nullptr, *hcut_ = nullptr;   // reduced screen: distances below the best [drows][bins], cuts
     int hcap_ = 0;                  // list entries per row (4 batches, at most the vocabulary)
     float* hmargin_ = nullptr;      // mapped [drows]
     int32_t* hcnt_ = nullptr;       // mapped [drows]

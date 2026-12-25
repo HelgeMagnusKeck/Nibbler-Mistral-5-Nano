@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "src/json/writer.h"
+#include "src/server/api.h"
 #include "src/server/fake_engine.h"
 #include "src/server/server.h"
 #include "src/server/vision.h"
@@ -413,7 +414,7 @@ void usage() {
         "                         from pinned host memory instead of the GPU share, which keeps that much more for the\n"
         "                         context (the same numbers; slower reading, decode a little slower). The start refuses\n"
         "                         when the RAM cannot spare it and 4 GiB more (0 off)\n"
-        "  --mtp N                Nano engine: multi-token prediction, N draft tokens per round (0..3; 0 off). The tokens\n"
+        "  --mtp N                Nano engine: multi-token prediction, N draft tokens per round (0..8; 0 off). The tokens\n"
         "                         are those without drafts; only the speed changes\n"
         "  --mtp-hot K            Nano engine, with --mtp: drafts scored over K frequent token ids only (32768: a draft-only\n"
         "                         copy of 1/8 of the head, 0.19 GiB; 0: the whole head)\n"
@@ -438,6 +439,8 @@ void usage() {
         "  --build-info TEXT      /props build_info (\"basalt-compatible nibbler <version>\": llmtop reads /metrics then)\n"
         "  --answer-room N        tokens of a request's cap kept for the answer once the model thinks (-1 Basalt's\n"
         "                         rule, 0 off)\n"
+        "  --keep-free-gib G      memory a shortened --ctx leaves free (4 where GPU and system share the RAM, else 0.5)\n"
+        "  --temp T, --min-p P    sampling of a request that does not say (1.0, 0.005: Mistral's recommendation)\n"
         "  --thinking-loop N      this many equal tokens in a row end the thinking (256; 0 off)\n"
         "  --unknown-calls-as-text\n"
         "                         a call to a tool the request does not offer goes out as the text the model wrote\n"
@@ -491,7 +494,11 @@ int main(int argc, char** argv) {
     bool trunk8 = false, head8 = false;   // the Nano engine's 8-bit options, default off
     std::string trunk4;                   // the Nano engine's NVFP4 groups ("all" for --trunk4 alone), default none
     std::string trunk4_skip, trunk4_file; // its blocks left out, its calibrated side file
+    std::string vq_dir;                    // Flash: the hVQ experts' folder
+    bool vq_residual = true;               // Flash: the release's residuals (--vq-r13: none)
+    std::string vq_hot;                    // Flash: residuals only for the experts this file marks
     int prompt_a8 = 0;                    // the Nano engine's int8 prompt rows (option, default off)
+    bool prompt_moe8 = false;             // Flash: E4M3 prompt expert rows (option, default off)
     bool prompt_moe4 = false;             // the Nano engine's two-term FP4 prompt expert rows (option, default off)
     bool prompt_t4x2 = false;             // the Nano engine's two-term FP4 prompt rows of its NVFP4 trunk (option, default off)
     bool kv8 = false;                     // the Nano engine's FP8 K|V caches (option, default off)
@@ -503,6 +510,8 @@ int main(int argc, char** argv) {
     int mtp = 0, mtp_hot = 0;             // the Nano engine's MTP drafts (option, default off)
     bool mtp_auto = false;                // the Nano engine's draft depth by the drafts' probability (option, default off)
     int copy = 0;                         // the Nano engine's copy drafts per round (option, default off)
+    double keep_free_gib = -1;            // memory the context fit leaves free (engine.h; < 0: its default)
+    std::string head_basis;               // its basis file (src/nano/head_screen.h "Reduced")
     int copy_wide = 0;                    // its wide copy windows' rows (0, 64, 128; lever 15, option, default off)
     int copy_corpus_mib = 0;              // its copy corpus shared across requests (MiB; lever 75, option, default off)
     int head_screen = 0;                  // the Nano engine's head screen: ids rescored per row (option, default off)
@@ -541,8 +550,12 @@ int main(int argc, char** argv) {
         else if (a == "--trunk4") trunk4 = has && argv[i + 1][0] != '-' ? next() : std::string("all");
         else if (a == "--trunk4-skip" && has) trunk4_skip = next();
         else if (a == "--trunk4-file" && has) trunk4_file = next();
+        else if (a == "--vq" && has) vq_dir = next();
+        else if (a == "--vq-r13") vq_residual = false;
+        else if (a == "--vq-hot" && has) vq_hot = next();
         else if (a == "--prompt-a8") prompt_a8 = has && argv[i + 1][0] != '-' ? std::atoi(next().c_str()) : 1;
         else if (a == "--prompt-moe4") prompt_moe4 = true;
+        else if (a == "--prompt-moe8") prompt_moe8 = true;
         else if (a == "--prompt-t4x2") prompt_t4x2 = true;
         else if (a == "--kv8") kv8 = true;
         else if (a == "--kv-pool") kv_pool = true;
@@ -555,8 +568,12 @@ int main(int argc, char** argv) {
         else if (a == "--k8-tma" || a == "--no-k8-tma") k8_tma = a;   // the installed App 0.3.11 sends --no-k8-tma
         else if (a == "--mtp" && has) mtp = std::atoi(next().c_str());
         else if (a == "--mtp-hot" && has) mtp_hot = std::atoi(next().c_str());
+        else if (a == "--temp" && has) fp4::server::default_sampling().temperature = std::max(0.0f, static_cast<float>(std::atof(next().c_str())));
+        else if (a == "--min-p" && has) fp4::server::default_sampling().min_p = std::clamp(static_cast<float>(std::atof(next().c_str())), 0.0f, 1.0f);
+        else if (a == "--keep-free-gib" && has) keep_free_gib = std::atof(next().c_str());
         else if (a == "--mtp-auto") mtp_auto = true;
         else if (a == "--copy" && has) copy = std::atoi(next().c_str());
+        else if (a == "--head-basis" && has) head_basis = next();   // the head screen in reduced dimensions (not exact)
         else if (a == "--copy-wide" && has) copy_wide = std::atoi(next().c_str());
         else if (a == "--copy-corpus" && has) {   // the Qwen server's option and range
             const std::string v = next();
@@ -674,8 +691,10 @@ int main(int argc, char** argv) {
     else
         bad = std::format("--trunk4-skip {}: block numbers 0..39 and ranges, joined by commas", trunk4_skip);
     es.trunk4_file = trunk4_file;
+    es.vq_dir = vq_dir, es.vq_residual = vq_residual, es.vq_hot = vq_hot;
     es.prompt_a8 = prompt_a8;
     es.prompt_moe4 = prompt_moe4;
+    es.prompt_moe8 = prompt_moe8;
     es.prompt_t4x2 = prompt_t4x2;
     es.kv8 = kv8;
     es.kv_pool = kv_pool;
@@ -692,6 +711,8 @@ int main(int argc, char** argv) {
     es.copy_wide = copy_wide;
     es.copy_corpus_mib = copy_corpus_mib;
     es.head_screen = head_screen;
+    es.head_basis = head_basis;
+    es.keep_free_gib = keep_free_gib;
     es.cache = cache;
     es.snapshots = snapshots;
     es.snap_stride = snap_stride;
@@ -796,8 +817,11 @@ int main(int argc, char** argv) {
     (void)trunk4;
     (void)trunk4_skip;
     (void)trunk4_file;
+    (void)vq_dir;
+    (void)vq_residual, (void)vq_hot;
     (void)prompt_a8;
     (void)prompt_moe4;
+    (void)prompt_moe8;
     (void)prompt_t4x2;
     (void)kv8;
     (void)kv_pool;
@@ -811,6 +835,8 @@ int main(int argc, char** argv) {
     (void)copy_wide;
     (void)copy_corpus_mib;
     (void)head_screen;
+    (void)head_basis;
+    (void)keep_free_gib;
     (void)cache;
     (void)snapshots;
     (void)snap_stride;

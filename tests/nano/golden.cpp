@@ -113,9 +113,11 @@ int run(int argc, char** argv) {
     std::string models = "/mnt/d/Models/Mistral-5-Nano-95B-A7B-Preview",
                 golden = std::string("/mnt/c/Users/") + (user ? user : "") + "/fp4-ref/nano-golden/capital-fr";
 #endif
-    int first_block = 0, end_block = 40, gen = -1;
+    int first_block = 0, end_block = nano::kBlocks, gen = -1;
     bool step = false;   // --step 1: the prompt one token per run() (the decode path: one row, cache and state carried)
-    int timed = 0, mtp = 0, mtp_hot = 0, head = -1, prompt_a8 = 0, head_screen = 0, prompt_moe4 = 0, prompt_t4x2 = 0;
+    std::string dump_logits;
+    int timed = 0, mtp = 0, mtp_hot = 0, head = -1, prompt_a8 = 0, head_screen = 0, prompt_moe4 = 0, prompt_t4x2 = 0, prompt_moe8 = 0, chunk = 64, sub_digest = 0;
+    bool kv8 = false;
     nano::PlanOptions po;   // --trunk8 / --head8: the block linears / the head as K8       // --timed N: afterwards, without probes, the prompt once more and N decode steps, timed
     for (int i = 1; i + 1 < argc; ++i) {
         const std::string a = argv[i];
@@ -144,12 +146,19 @@ int run(int argc, char** argv) {
             po.trunk4_skip = static_cast<uint64_t>(b);
         }
         else if (a == "--trunk4-file") po.trunk4_file = argv[++i];
+        else if (a == "--vq") po.vq_dir = argv[++i];   // Flash: the hVQ release's folder
+        else if (a == "--vq-r13") po.vq_residual = std::atoi(argv[++i]) == 0;
+        else if (a == "--kv8") kv8 = std::atoi(argv[++i]) != 0;
         else if (a == "--mtp") mtp = std::atoi(argv[++i]);
         else if (a == "--mtp-hot") mtp_hot = std::atoi(argv[++i]);
         else if (a == "--head") head = std::atoi(argv[++i]);
         else if (a == "--prompt-a8") prompt_a8 = std::atoi(argv[++i]);
         else if (a == "--head-screen") head_screen = std::atoi(argv[++i]);
         else if (a == "--prompt-moe4") prompt_moe4 = std::atoi(argv[++i]);
+        else if (a == "--prompt-moe8") prompt_moe8 = std::atoi(argv[++i]);
+        else if (a == "--chunk") chunk = std::atoi(argv[++i]);
+        else if (a == "--dump-logits") dump_logits = argv[++i];   // f32 [rows][vocabulary]
+        else if (a == "--sub-digest") sub_digest = std::atoi(argv[++i]);
         else if (a == "--prompt-t4x2") prompt_t4x2 = std::atoi(argv[++i]);
         else if (a == "--moe-sparse") po.moe_sparse = std::atoi(argv[++i]) != 0;
         else if (a == "--expert-s2") po.expert_s2 = std::atoi(argv[++i]) != 0;
@@ -164,14 +173,15 @@ int run(int argc, char** argv) {
     std::printf("golden %s: %d prompt ids, options bf16_act %d mx8 %d fp8_kv %d\n", golden.c_str(), T,
                 man.root()["options"]["bf16_act"].as_bool(), man.root()["options"]["mx8"].as_bool(), man.root()["options"]["fp8_kv"].as_bool());
     const auto emb = read_array<float>(golden + FP4_SEP "embedding.f32", T * D);
-    const auto streams = read_array<float>(golden + FP4_SEP "streams.f32", 72ull * T * 3 * D);
-    const auto outs = read_array<float>(golden + FP4_SEP "sublayer_out.f32", 72ull * T * D);
+    const auto streams = read_array<float>(golden + FP4_SEP "streams.f32", static_cast<size_t>(nano::kSublayers) * T * 3 * D);
+    const auto outs = read_array<float>(golden + FP4_SEP "sublayer_out.f32", static_cast<size_t>(nano::kSublayers) * T * D);
     const auto hidden = read_array<float>(golden + FP4_SEP "final_hidden.f32", T * D);
     const auto top_ids = read_array<int32_t>(golden + FP4_SEP "logits_top20_ids.i32", T * 20ull);
     const auto top_vals = read_array<float>(golden + FP4_SEP "logits_top20_vals.f32", T * 20ull);
     const auto last = read_array<float>(golden + FP4_SEP "logits_last.f32", nano::kVocab);
-    const auto rexp = read_array<int32_t>(golden + FP4_SEP "router_experts.i32", 28ull * T * 10);
-    if (emb.empty() || streams.empty() || outs.empty() || hidden.empty() || top_ids.empty() || last.empty() || rexp.empty())
+    const auto rexp = read_array<int32_t>(golden + FP4_SEP "router_experts.i32", static_cast<size_t>(nano::kMoeLayers) * T * 10);
+    const bool sub_dump = !streams.empty() && !outs.empty();   // a long prompt's dump may come without them
+    if (emb.empty() || (!sub_dump && first_block > 0) || hidden.empty() || top_ids.empty() || last.empty() || rexp.empty())
         return std::printf("FAIL a dump file is missing or short\n"), 1;
     std::vector<int32_t> greedy;
     {
@@ -188,14 +198,17 @@ int run(int argc, char** argv) {
     auto plan = nano::make_plan(models, po);
     if (!plan) return std::printf("FAIL %s\n", plan.error().message.c_str()), 1;
     nano::ForwardOptions fo;
-    fo.max_chunk = 64;
-    fo.max_logit_rows = std::min(T, 64);
+    fo.max_chunk = chunk;
+    fo.max_logit_rows = std::min(T, chunk);
     fo.mtp = mtp;
     fo.mtp_hot = mtp_hot;
     fo.prompt_a8 = prompt_a8;
     fo.head_screen = head_screen;
     fo.prompt_moe4 = prompt_moe4 != 0;
+    fo.prompt_moe8 = prompt_moe8 != 0;
     fo.prompt_t4x2 = prompt_t4x2 != 0;
+    fo.kv8 = kv8;
+    fo.max_context = std::max(fo.max_context, T + std::max(gen, 0) + 2 * timed + 64);
     fo.moe_sparse = po.moe_sparse;
     nano::ForwardOptions fo_full = fo;   // --mtp-hot: a second Forward with the whole head's drafts, to compare
     fo_full.mtp_hot = 0;
@@ -209,9 +222,9 @@ int run(int argc, char** argv) {
     auto wr = nano::load(std::move(*plan), **arena, stream->get());
     if (!wr) return std::printf("FAIL load: %s\n", wr.error().message.c_str()), 1;
     const nano::Weights& W = **wr;
-    std::printf("loaded blocks %d..%d of 40 in %.1f s; GPU arena %.2f GiB; trunk8 %d, head8 %d, trunk4 %s%s, prompt_a8 %d, prompt_moe4 %d, "
+    std::printf("loaded blocks %d..%d of %d in %.1f s; GPU arena %.2f GiB; trunk8 %d, head8 %d, trunk4 %s%s, prompt_a8 %d, prompt_moe4 %d, "
                 "prompt_t4x2 %d\n", W.first_block(),
-                W.end_block() - 1, W.stats.total_s, (*arena)->device_used() / 1073741824.0, po.trunk8, po.head8,
+                W.end_block() - 1, nano::kBlocks, W.stats.total_s, (*arena)->device_used() / 1073741824.0, po.trunk8, po.head8,
                 nano::trunk4_text(po.trunk4).c_str(), po.trunk4 && !po.t4_search ? " (RTN scales)" : "", prompt_a8, prompt_moe4, prompt_t4x2);
     if (po.trunk4)
         std::printf("trunk4: %d NVFP4 matrices, blocks left out: %s; %d from the side file %s (%.2f GB in %.1f s), the rest rounded at load\n",
@@ -223,8 +236,9 @@ int run(int argc, char** argv) {
     if (head_screen > 0) F.screen(0, 0.0f);   // greedy rows: margin 0
 
     // Probes: copy what the engine has into host arrays laid out as the dumps.
-    std::vector<float> g_streams(72ull * T * 3 * D, NAN), g_outs(72ull * T * D, NAN), g_emb(T * D), g_hidden(T * D);
-    std::vector<int32_t> g_rexp(28ull * T * 10, -1);
+    const size_t subs_kept = sub_dump ? static_cast<size_t>(nano::kSublayers) : 0;
+    std::vector<float> g_streams(subs_kept * T * 3 * D, NAN), g_outs(subs_kept * T * D, NAN), g_emb(T * D), g_hidden(T * D);
+    std::vector<int32_t> g_rexp(static_cast<size_t>(nano::kMoeLayers) * T * 10, -1);
     std::vector<uint16_t> tmp(static_cast<size_t>(T) * 3 * D);
     std::vector<float> f1(static_cast<size_t>(T) * D), f2(static_cast<size_t>(T) * D);
     F.probe.streams = [&](int sub, int p0, int n, const uint16_t* R) {
@@ -234,9 +248,15 @@ int run(int argc, char** argv) {
                 for (size_t c = 0; c < D; ++c) g_emb[(p0 + r) * D + c] = bf16f(tmp[r * 3 * D + c]);
             return;
         }
+        if (sub_digest) {   // --sub-digest 1: two runs' lines differ first where the engine is not repeatable
+            uint64_t h = 1469598103934665603ull;
+            for (size_t i = 0; i < static_cast<size_t>(n) * 3 * D; ++i) h = (h ^ tmp[i]) * 1099511628211ull;
+            std::printf("sub %d %c rows %d..%d %016llx\n", sub, W.config.pattern[static_cast<size_t>(sub)], p0, p0 + n - 1, static_cast<unsigned long long>(h));
+        }
+        if (!sub_dump) return;
         for (size_t i = 0; i < static_cast<size_t>(n) * 3 * D; ++i) g_streams[(static_cast<size_t>(sub) * T + p0) * 3 * D + i] = bf16f(tmp[i]);
     };
-    F.probe.output = [&](int sub, int p0, int n, const float* u1, const float* u2) {
+    if (sub_dump) F.probe.output = [&](int sub, int p0, int n, const float* u1, const float* u2) {
         cudaMemcpy(f1.data(), u1, static_cast<size_t>(n) * D * 4, cudaMemcpyDeviceToHost);
         if (u2) cudaMemcpy(f2.data(), u2, static_cast<size_t>(n) * D * 4, cudaMemcpyDeviceToHost);
         for (size_t i = 0; i < static_cast<size_t>(n) * D; ++i)
@@ -399,6 +419,8 @@ int run(int argc, char** argv) {
         }
         std::printf("prompt fed one token per step (decode path)\n");
     }
+    if (!dump_logits.empty())
+        if (std::FILE* f = std::fopen(dump_logits.c_str(), "wb")) std::fwrite(lg.data(), 4, lg.size(), f), std::fclose(f);
     {   // a digest of what the engine produced, to compare the prompt and step forms bit for bit
         uint64_t h = 1469598103934665603ull;
         auto mix = [&](const void* p, size_t bytes) {
@@ -424,12 +446,13 @@ int run(int argc, char** argv) {
         const nano::Block& b = W.config.blocks[static_cast<size_t>(bi)];
         for (int sub : {b.mixer, b.ffn_sublayer}) {
             if (sub < 0) continue;
+            last_sub = sub;
+            if (!sub_dump) continue;
             const Err es = compare(&g_streams[static_cast<size_t>(sub) * T * 3 * D], &streams[static_cast<size_t>(sub) * T * 3 * D], T * 3 * D);
             const Err eo = compare(&g_outs[static_cast<size_t>(sub) * T * D], &outs[static_cast<size_t>(sub) * T * D], T * D);
             std::printf("  %2d      %c     %.2e      %.2e          %.2e\n", sub, pat[static_cast<size_t>(sub)], es.rel,
                         es.max_abs / es.ref_max, eo.rel);
             if (!(es.rel < 0.05)) ok = false;
-            last_sub = sub;
         }
     }
     // Router: share of (position, layer) whose expert set equals the reference's.
@@ -453,7 +476,10 @@ int run(int argc, char** argv) {
         }
         if (layers) std::printf("router: %d of %d (position, MoE layer) pairs choose the same expert set (%d layers)\n", same, total, layers);
     }
-    if (!W.has_head() || W.end_block() < 40) {   // a truncated model's head is not the reference's
+    // (a dump of a truncated model, tools/flash/golden.py: "sublayers" says where it ends, its head read what they gave)
+    const json::Value subs = man.root()["sublayers"];
+    const bool whole_dump = subs.is_number() ? subs.as_int64() == last_sub + 1 : W.end_block() == nano::kBlocks;
+    if (!W.has_head() || !whole_dump) {   // a truncated model's head is not the reference's
         std::printf("streams compared through sublayer %d (blocks %d..%d)\n", last_sub, W.first_block(), W.end_block() - 1);
         if (time_decode()) return 1;
         std::printf("%s\n", ok ? "PASS" : "FAIL");
@@ -464,7 +490,7 @@ int run(int argc, char** argv) {
     // Logits: top-1 per position, and the error on the reference's top-20 values.
 
     int agree = 0;
-    double worst20 = 0;
+    double worst20 = 0, kl = 0;   // kl: over the reference's 20 tokens alone, both sides normalized on them
     for (int r = 0; r < lrows; ++r) {
         const int p = T - lrows + r;
         const float* l = &lg[static_cast<size_t>(r) * nano::kVocab];
@@ -472,13 +498,21 @@ int run(int argc, char** argv) {
         agree += top == top_ids[static_cast<size_t>(p) * 20];
         for (int k = 0; k < 20; ++k)
             worst20 = std::max(worst20, std::fabs(static_cast<double>(l[top_ids[static_cast<size_t>(p) * 20 + k]]) - top_vals[static_cast<size_t>(p) * 20 + k]));
-        if (top != top_ids[static_cast<size_t>(p) * 20])
+        double pr[20], qr[20], sp = 0, sq = 0;
+        const float r0 = top_vals[static_cast<size_t>(p) * 20], g0 = l[top_ids[static_cast<size_t>(p) * 20]];
+        for (int k = 0; k < 20; ++k) {
+            sp += pr[k] = std::exp(static_cast<double>(top_vals[static_cast<size_t>(p) * 20 + k]) - r0);
+            sq += qr[k] = std::exp(static_cast<double>(l[top_ids[static_cast<size_t>(p) * 20 + k]]) - g0);
+        }
+        for (int k = 0; k < 20; ++k) kl += pr[k] / sp * std::log(pr[k] / sp / std::max(qr[k] / sq, 1e-300));
+        if (lrows <= 64 && top != top_ids[static_cast<size_t>(p) * 20])
             std::printf("  pos %d: top-1 %d (%.3f), reference %d (%.3f; ours %.3f)\n", p, top, l[top], top_ids[static_cast<size_t>(p) * 20],
                         top_vals[static_cast<size_t>(p) * 20], l[top_ids[static_cast<size_t>(p) * 20]]);
     }
     const Err el = compare(&lg[static_cast<size_t>(lrows - 1) * nano::kVocab], last.data(), nano::kVocab);
     std::printf("logits: top-1 agrees at %d of %d positions; max |d| on the reference's top-20 %.3f; last row relative L2 %.2e, max |d| %.3f\n",
                 agree, lrows, worst20, el.rel, el.max_abs);
+    std::printf("logits: mean KL over the reference's top-20 tokens (normalized on them) %.5f\n", kl / lrows);
     ok = ok && agree * 10 >= lrows * 9;
     // Greedy continuation (the whole model only).
     if (gen < 0) gen = static_cast<int>(greedy.size());

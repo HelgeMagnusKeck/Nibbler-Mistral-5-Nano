@@ -4,6 +4,7 @@
 //   nano_kl --ref ref.bin [config]      reads them back and prints mean KL(ref || this) and top-1 agreement
 // --ref may be given several times (each compared) and together with --dump (one load for both).
 // config: [--models dir] [--trunk8] [--head8] [--trunk4 G] [--trunk4-file F] [--trunk4-skip B] [--kv8] [--mtp N] [--mtp-hot K] [--moe-sparse]
+//         [--vq dir [--vq-r13] [--prompt-moe8] [--trim EPS]] [--head-screen]
 //         [--prompt-moe4] (the prompt rows' routed experts on two-term FP4 rows: not decode's bits) [--w2a4 0] (with
 //         --moe-sparse --prompt-moe4: h f16 and w2 on f16 tiles instead of A4 rows, Forward::w2a4)
 //         [--ref-mx8] the release as Mistral serves it (PlanOptions::ref_mx8: the qscale'd linears and the experts' inputs
@@ -33,6 +34,7 @@
 #include "src/nano/mx8ref.h"
 #include "src/nano/weights.h"
 #include "src/text/tokenizer.h"
+#include "tests/nano/noise.h"
 
 namespace {
 
@@ -230,7 +232,10 @@ int run(int argc, char** argv) {
     std::string dump;
     std::vector<std::string> refs;
     nano::PlanOptions po;
-    bool kv8 = false, prompt_moe4 = false;
+    float trim = 0.f;
+    double noise = 0;               // --noise: noise.h, on the body's groups --noise-on; the codes are put back at the end
+    std::string noise_on = "gdp,dsa,dense,shared";
+    bool kv8 = false, prompt_moe4 = false, prompt_moe8 = false, prompt_t4x2 = false;
     int mtp = 0, mtp_hot = 0, timed = 0, w2a4 = 1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -245,6 +250,14 @@ int run(int argc, char** argv) {
         else if (a == "--trunk4") po.trunk4 = static_cast<unsigned>(std::max(0, nano::parse_trunk4(next())));
         else if (a == "--trunk4-file") po.trunk4_file = next();
         else if (a == "--trunk4-skip") po.trunk4_skip = static_cast<uint64_t>(std::max(0LL, nano::parse_blocks(next())));
+        else if (a == "--vq") po.vq_dir = next();   // Flash: the hVQ release's folder
+        else if (a == "--vq-r13") po.vq_residual = false;
+        else if (a == "--head-screen") po.head_screen = true;   // only so that held weights fit (hold.h)
+        else if (a == "--prompt-moe8") prompt_moe8 = true;
+        else if (a == "--prompt-t4x2") prompt_t4x2 = true;
+        else if (a == "--noise") noise = std::atof(next().c_str());
+        else if (a == "--noise-on") noise_on = next();
+        else if (a == "--trim") trim = static_cast<float>(std::atof(next().c_str()));   // Forward::w2_trim
         else if (a == "--timed") timed = std::atoi(next().c_str());
         else if (a == "--kv8") kv8 = true;
         else if (a == "--moe-sparse") po.moe_sparse = true;
@@ -283,6 +296,7 @@ int run(int argc, char** argv) {
     fo.kv8 = kv8;
     fo.moe_sparse = po.moe_sparse;
     fo.prompt_moe4 = prompt_moe4;
+    fo.prompt_moe8 = prompt_moe8, fo.prompt_t4x2 = prompt_t4x2;
     auto arena = gpu::Arena::create(plan->device_bytes() + nano::Forward::device_bytes(fo));
     if (!arena) return std::printf("FAIL %s\n", arena.error().message.c_str()), 1;
     auto stream = gpu::Stream::create();
@@ -291,11 +305,39 @@ int run(int argc, char** argv) {
     if (!w) return std::printf("FAIL load: %s\n", w.error().message.c_str()), 1;
     auto f = nano::Forward::create(**w, **arena, fo, stream->get());
     if (!f) return std::printf("FAIL %s\n", f.error().message.c_str()), 1;
-    (*f)->w2a4 = w2a4 != 0;
+    (*f)->w2a4 = w2a4 != 0, (*f)->w2_trim = trim;
     std::printf("config: trunk8 %d, head8 %d, trunk4 %s%s, skip %s, kv8 %d, mtp %d, moe_sparse %d, prompt_moe4 %d, w2a4 %d%s%s; GPU arena %.2f GiB\n",
                 po.trunk8, po.head8, po.trunk4 ? nano::trunk4_text(po.trunk4).c_str() : "-", po.trunk4_file.empty() ? "" : " (calibrated file)",
                 nano::blocks_text(po.trunk4_skip).c_str(), kv8, mtp, po.moe_sparse, prompt_moe4, w2a4, po.ref_mx8 ? ", ref_mx8" : "",
                 po.kplan_alt ? ", kplan_alt" : "", (*arena)->device_used() / 1073741824.0);
+
+    struct Kept { uint8_t *at, *copy; size_t n; };
+    std::vector<Kept> kept;
+    struct PutBack {   // on every way out: the weights may be another process's (hold.h)
+        std::vector<Kept>& k;
+        ~PutBack() {
+            bool ok = true;
+            for (const Kept& m : k) ok = cudaMemcpy(m.at, m.copy, m.n, cudaMemcpyDeviceToDevice) == cudaSuccess && ok;
+            if (!k.empty()) std::printf("weights put back: %s\n", ok && cudaDeviceSynchronize() == cudaSuccess ? "ok" : "FAILED, load them again");
+        }
+    } put_back{kept};
+    if (noise > 0) {
+        double sum[2] = {};
+        auto hit = [&](const char* group, const nano::Linear& l) {
+            if (noise_on.find(group) == std::string::npos || !l.is4()) return true;
+            Kept m{static_cast<uint8_t*>(const_cast<void*>(l.bf.w)), nullptr, static_cast<size_t>(l.bf.M) * static_cast<size_t>(l.bf.K) / 2};
+            if (cudaMalloc(&m.copy, m.n) != cudaSuccess || cudaMemcpy(m.copy, m.at, m.n, cudaMemcpyDeviceToDevice) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) return false;
+            kept.push_back(m);
+            return nano::test::fp4_noise(m.at, m.n, noise, 77 + kept.size() * 1000003ull, sum) == cudaSuccess;
+        };
+        bool good = true;
+        for (const auto& g : (*w)->gdp) good = good && hit("gdp", g.in) && hit("gdp", g.wo);
+        for (const auto& g : (*w)->dsa) good = good && hit("dsa", g.in) && hit("dsa", g.wo);
+        for (const auto& g : (*w)->dense) good = good && hit("dense", g.w1) && hit("dense", g.w2);
+        for (const auto& g : (*w)->moe) good = good && hit("shared", g.sh_w1) && hit("shared", g.sh_w2);
+        std::printf("noise on %s: %zu matrices, relative energy of the change %.4f\n", noise_on.c_str(), kept.size(), sum[0] / std::max(sum[1], 1e-30));
+        if (!good) return std::printf("FAIL noise\n"), 1;
+    }
 
     std::FILE* out = nullptr;
     if (!dump.empty() && !(out = std::fopen(dump.c_str(), "wb"))) return std::printf("FAIL cannot open %s\n", dump.c_str()), 1;

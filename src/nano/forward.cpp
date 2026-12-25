@@ -26,6 +26,8 @@
 #include "src/nano/moe_decode.h"
 #include "src/nano/moe_mk.h"
 #include "src/nano/moe_sparse.h"
+#include "src/nano/profile.h"
+#include "src/nano/vq_moe.h"
 #include "src/nano/mx8ref.h"
 #include "src/text/tokenizer.h"
 
@@ -36,8 +38,11 @@ namespace {
 constexpr size_t kAlign = 256;
 constexpr size_t align_up(size_t x) { return (x + kAlign - 1) & ~(kAlign - 1); }
 
-constexpr int kIdxLd = 768;    // fidx_ row: indexer key product [0, 128), head weights [128, 132), queries [256, 768)
+// fidx_ row: indexer key product [0, 128), head weights [128, 128 + kIdxHeads), queries [256, 256 + 128 kIdxHeads)
+// (Nano 768, Flash 1,280 floats).
 constexpr int kIdxW = 128, kIdxQ = 256;
+constexpr int kIdxLd = kIdxQ + kIdxHeads * kIdxDim;
+static_assert(kIdxW + kIdxHeads <= kIdxQ);
 constexpr size_t kScoreBudget = size_t{256} << 20;   // kern/dsa prompt scores [rows][context] f32: rows per launch
 
 struct Sizes {
@@ -72,16 +77,16 @@ struct Sizes {
 // rescoring's gathered rows and values.
 int screen_cap(int C) { return std::min(kVocab, 4 * C); }
 struct ScreenParts {
-    size_t x16, xn, seeds, seedc, sw, ss, seedz, list, count, gw, gs, z;
+    size_t x16, xn, seeds, seedc, sw, ss, seedz, list, count, gw, gs, z, xr, hist, cut;
     size_t total() const {
         return align_up(x16) + align_up(xn) + align_up(seeds) + align_up(seedc) + align_up(sw) + align_up(ss) + align_up(seedz) +
-               align_up(list) + align_up(count) + align_up(gw) + align_up(gs) + align_up(z);
+               align_up(list) + align_up(count) + align_up(gw) + align_up(gs) + align_up(z) + align_up(xr) + align_up(hist) + align_up(cut);
     }
 };
 ScreenParts screen_parts(size_t D, size_t C) {
     const size_t SR = D * kScreenSeedRows, L = static_cast<size_t>(screen_cap(static_cast<int>(C)));
     return {D * kDim * 2, D * 4, SR * 4, k::screen_seed_scratch(static_cast<int>(D)), SR * kDim, SR * 4, D * SR * 4, D * L * 4, D * 4,
-            C * kDim, C * 4, C * 4};
+            C * kDim, C * 4, C * 4, D * (kDim / 2 + kReducedPad) * 4, D * kReducedBins * 4, D * 4};
 }
 
 // prompt_a8: the widest input quantized by kern/prod's pass (DSA wo, the shared w2 without fusion); the w2 rows of
@@ -90,8 +95,8 @@ constexpr int kA8Ld = 4096;
 // prompt_moe4: x's A4 rows and units fit lat16_'s f16 rows, h's A4 rows a16_'s
 static_assert(k::kA4X + 4 <= kLatent * 2 && k::kA4H <= kExpertHidden * 2);
 // prompt_t4x2: the widest input of lin()'s NVFP4 products (DSA wo, shared w2 rows outside act_lin); a w2's A4 rows
-// (up to 12,288 values) go to bmid_'s bf16 rows
-constexpr int kA4Ld = kern::a4_row_bytes(4096);
+// (dense, shared) go to bmid_'s bf16 rows
+constexpr int kA4In = std::max({kDim, kGdpGate, kHeads * kHeadDim, kExpertHidden}), kA4Ld = (kern::a4_row_bytes(kA4In) + 15) & ~15;
 static_assert(kern::a4_row_bytes(kDenseHidden) <= kDenseHidden * 2 && kern::a4_row_bytes(kExpertHidden) <= kExpertHidden * 2);
 
 int attn_layers(const ForwardOptions& o) { return kDsaLayers + (o.mtp > 0 ? 1 : 0); }
@@ -103,7 +108,11 @@ int hot_of(const ForwardOptions& o) { return o.mtp > 0 && o.mtp_hot > 0 ? std::m
 // tests/nano/hot_out.py: the control ids, then ids ranked by count in the model's own answers, then
 // tests/nano/hot_vocab.py's ranking (this repo's public text)
 constexpr int32_t kHotVocab[] = {
+#if FP4_FLASH && __has_include("src/nano/hot_vocab_flash.inc")   // a list of one's own; the two models share the tokenizer
+#include "src/nano/hot_vocab_flash.inc"
+#else
 #include "src/nano/hot_vocab.inc"
+#endif
 };
 
 int banks_of(const ForwardOptions& o) { return o.mtp + 1; }
@@ -312,17 +321,21 @@ KvPool::Layout Forward::kv_layout(const ForwardOptions& o) {
 
 Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& arena, const ForwardOptions& o, cudaStream_t s) {
     if (o.max_chunk < 1 || o.max_logit_rows < 1 || o.max_context < 1 || o.max_context > (1 << 21) || o.slots < 1 || o.slots > 32 ||
-        o.mtp < 0 || o.mtp > 3 || o.mtp_hot < 0 || o.mtp_hot > kVocab || o.snapshots < 0 || o.snapshots > 8 || o.prompt_a8 < 0 ||
+        o.mtp < 0 || o.mtp > kMaxMtp || o.mtp_hot < 0 || o.mtp_hot > kVocab || o.snapshots < 0 || o.snapshots > 8 || o.prompt_a8 < 0 ||
         o.prompt_a8 > 2 || o.copy < 0 || o.copy > 127 || o.step_rows < 0)
-        return fail("forward options: chunk {}, logit rows {}, context {} (1 .. 2^21), slots {} (1..32), mtp {} (0..3), mtp_hot {} (0 .. {}), "
+        return fail("forward options: chunk {}, logit rows {}, context {} (1 .. 2^21), slots {} (1..32), mtp {} (0..{}), mtp_hot {} (0 .. {}), "
                     "snapshots {} (0..8), prompt_a8 {} (0..2), copy {} (0..127), step rows {}",
-                    o.max_chunk, o.max_logit_rows, o.max_context, o.slots, o.mtp, o.mtp_hot, kVocab, o.snapshots, o.prompt_a8, o.copy,
+                    o.max_chunk, o.max_logit_rows, o.max_context, o.slots, o.mtp, kMaxMtp, o.mtp_hot, kVocab, o.snapshots, o.prompt_a8, o.copy,
                     o.step_rows);
     if (o.mtp > 0 && !w.has_mtp()) return fail("MTP drafts need the weights loaded with the MTP head (PlanOptions::mtp)");
     if (o.head_screen < 0 || o.head_screen > kVocab || (o.head_screen > 0 && !w.has_screen()))
         return fail("head_screen {}: 0 .. {}, and the weights loaded with the head screen (PlanOptions::head_screen)", o.head_screen, kVocab);
     if (o.moe_sparse != w.w2_units() || (o.moe_sparse && o.moe_host))
         return fail("moe_sparse needs the weights loaded with it (PlanOptions::moe_sparse) and not moe_host");
+    // Flash's experts are hVQ (vq_moe.h): the NVFP4 expert forms have no counterpart
+    if (o.prompt_moe8 && !profile::kFlash) return fail("prompt_moe8 is for hVQ experts (Flash)");
+    if (profile::kFlash && (o.moe_host || o.moe_sparse || o.prompt_moe4))
+        return fail("Flash runs its hVQ experts without moe_host, moe_sparse and prompt_moe4");
     // ref_mx8 rounds the experts' inputs in routed()'s plain path only
     if (w.ref_mx8() && (o.prompt_a8 || o.prompt_moe4 || o.prompt_t4x2 || o.moe_sparse || o.moe_host))
         return fail("ref_mx8 (a reference stage) runs without prompt_a8, prompt_moe4, prompt_t4x2, moe_sparse and moe_host");
@@ -370,7 +383,7 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
     f->ptok_.assign(S * static_cast<size_t>(f->wmax_), 0);
     f->o_.head_screen = (o.head_screen + 15) / 16 * 16;
     f->margin_.assign(S, -1.f);
-    f->mgraphs_.assign((D + 1) * 2, nullptr);
+    f->mgraphs_.assign((D + 1) * (static_cast<size_t>(o.slots) + 2), nullptr);
     const Sizes z = sizes(o);
     auto dev = [&](size_t bytes, const char* tag) -> Result<void*> {
         auto span = arena.device(align_up(bytes), kAlign, tag);
@@ -555,6 +568,11 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
             FP4_TRY(cu(k::gather_rows8(head.k8, rows, H, codes, scale, s), "hot head rows"));
             f->hot_.k8 = kern::K8Matrix{H, kDim, head.k8.chains, codes, scale};   // the head's K-plan: the same bits per row
             f->hot_w8_ = codes, f->hot_s8_ = scale;
+            if (w.screen.reduced()) {
+                const size_t at = align_up(static_cast<size_t>(H) * (kDim + 4));   // the BF16 rows' room holds both
+                static_assert(kDim * 2 >= kDim + 4 + kDim / 2 * 9 / 16 + 256);
+                FP4_TRY(cu(head_reduced_rows(w.screen, rows, H, static_cast<uint8_t*>(hw) + at, f->hotr_, s), "hot head screen rows"));
+            }
         } else {
             FP4_TRY(cu(k::gather_rows16(static_cast<const uint16_t*>(head.bf.w), kDim, rows, H, static_cast<uint16_t*>(hw), s), "hot head rows"));
             f->hot_.bf = head.bf;
@@ -567,6 +585,7 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
         int ring = o.mtp_hot_extra;
         if (const char* e = std::getenv("NIBBLER_NANO_HOT_EXTRA"); e && *e) ring = std::atoi(e);
         ring = std::clamp((ring + 15) / 16 * 16, 0, H / 2 / 16 * 16);
+        if (f->hotr_.w) ring = 0;   // the reduced screen's rows (hotr_) are made here once: ids put in later would miss there
         f->hot_ring_n_ = ring;
         f->hot_ring0_ = f->hot_ring_at_ = H - ring;
         f->hot_in_ = std::move(in);
@@ -586,6 +605,8 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
             FP4_TRY(cu(cudaEventCreateWithFlags(&f->ev_hot_, cudaEventDisableTiming), "forward: hot ring event"));
         }
     }
+    if (const char* e = std::getenv("NIBBLER_NANO_W2_TRIM"); e && *e) f->w2_trim = static_cast<float>(std::atof(e));
+    if (const char* e = std::getenv("NIBBLER_NANO_DRAFT_ADAPTER"); e && *e && o.mtp > 0) FP4_TRY(f->load_adapter(e));
 #undef FP4_DEV
 #undef FP4_DEV_RAW
     f->dseq_ = f->drids_ + D * kExpertsPerToken;
@@ -650,6 +671,9 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
         FP4_TRY(take(hp.gw, f->hgw_));
         FP4_TRY(take(hp.gs, f->hgs_));
         FP4_TRY(take(hp.z, f->hz_));
+        FP4_TRY(take(hp.xr, f->hxr_));
+        FP4_TRY(take(hp.hist, f->hhist_));
+        FP4_TRY(take(hp.cut, f->hcut_));
 #ifdef _WIN32
         auto hm = arena.mapped(8 * D + 256, "forward: head screen tables");
         if (!hm) return std::unexpected(hm.error());
@@ -676,7 +700,7 @@ Result<std::unique_ptr<Forward>> Forward::create(const Weights& w, gpu::Arena& a
                  (kLatent / 64 / mw.w1_chains) % 4 == 0 && (kExpertHidden / 64 / mw.w2_chains) % 4 == 0 &&
                  !mw.ctab;   // experts_host: moe_mk addresses experts by slot only
         }
-        f->mk_ok_ = ok;
+        f->mk_ok_ = ok && !profile::kFlash;   // moe_mk's block holds NVFP4 experts
         if (const char* v = std::getenv("NIBBLER_NANO_MK"); v && *v) f->mk = *v == '1';
     }
     // Whatever the start still has queued on the legacy stream (moe_mk_grid's NIBBLER_NANO_MK_SPIN symbol copy, and
@@ -1109,16 +1133,29 @@ Result<void> Forward::screen_pass(int n) {
     const Weights& W = *w_;
     cudaStream_t s = s_;
     const int SR = n * kScreenSeedRows;
-    FP4_TRY(cu(k::screen_prep(xa_, n, hx16_, hxn_, hcount_, s), "head screen rows"));
-    FP4_TRY(cu(k::screen_product(W.screen, hx16_, n, logits_, kVocab, s), "head screen"));
+    const bool red = W.screen.reduced();
+    const int ldr = W.screen.bx.M;
+    if (red) {   // x' = Bx x and w0 . x, then the d-wide screen on x' rounded to f16
+        FP4_TRY(cu(k::reduced_seed_prep(n, hhist_, hcount_, s), "head screen rows"));
+        FP4_TRY(cu(kern::prod_rows(W.screen.bx, kern::XFmt::x16, xa_, kDim, hxr_, ldr, n, nullptr, s), "head screen basis"));
+        FP4_TRY(cu(kern::prod_rows(W.screen.m, kern::XFmt::f32, hxr_, ldr, logits_, kVocab, n, nullptr, s, true, hx16_), "head screen (reduced)"));
+    } else {
+        FP4_TRY(cu(k::screen_prep(xa_, n, hx16_, hxn_, hcount_, s), "head screen rows"));
+        FP4_TRY(cu(k::screen_product(W.screen, hx16_, n, logits_, kVocab, s), "head screen"));
+    }
     FP4_TRY(cu(k::screen_seeds(logits_, kVocab, n, hseedc_, hseeds_, s), "head screen seeds"));
     FP4_TRY(cu(k::gather_rows8(W.head.k8, hseeds_, SR, hsw_, hss_, s), "head screen seed rows"));
     const kern::K8Matrix sm{SR, kDim, W.head.k8.chains, hsw_, hss_};
     // without PDL: the product's weights are the rows just gathered, which a PDL product would start streaming before its
     // wait (head_screen.h screen_rescore)
     FP4_TRY(cu(kern::prod8_rows(sm, xa_, kDim, hseedz_, SR, n, nullptr, s, false, nullptr), "head screen seeds' values"));
-    FP4_TRY(cu(k::screen_collect(logits_, kVocab, n, W.screen.bound, hxn_, hseedz_, SR, hmargin_, hlist_, hcap_, hcount_, s),
+    if (red) {
+        FP4_TRY(cu(k::reduced_pick(logits_, kVocab, n, hseeds_, hseedz_, SR, hmargin_, hxr_, ldr, hhist_, hxn_, hcut_, hlist_, hcap_, hcount_, s),
+                   "head screen ranks"));
+    } else {
+        FP4_TRY(cu(k::screen_collect(logits_, kVocab, n, W.screen.bound, hxn_, hseedz_, SR, hmargin_, hlist_, hcap_, hcount_, s),
                "head screen survivors"));
+    }
     FP4_TRY(cu(k::screen_finish(n, hlist_, hcap_, hcount_, hcnt_, s), "head screen counts"));
     return {};
 }
@@ -1352,7 +1389,7 @@ Result<void> Forward::step(std::span<const int> slots, std::span<const int32_t> 
     if (profile && !probed) {
         // a graph of this step alone, with its event nodes (the timing of the cached graphs without them)
         marks_.clear();
-        while (evpool_.size() < 512) {
+        while (evpool_.size() < 2048) {
             cudaEvent_t e = nullptr;
             FP4_TRY(cu(cudaEventCreate(&e), "profile events"));
             evpool_.push_back(e);
@@ -1543,7 +1580,7 @@ Result<void> Forward::gdp_flush(int slot) {
 cudaError_t Forward::lin(const Linear& m, const uint16_t* x16, int ldx, float* y, int ldy, int n, cudaStream_t s) {
     if (t4_ && m.is4()) {
         const int K = m.bf.K;
-        if (K > 4096) return cudaErrorInvalidValue;
+        if (K > kA4In) return cudaErrorInvalidValue;
         const bool ready = x16 == a4_src_ && ldx == K;
         a4_src_ = nullptr;
         if (!ready) {
@@ -2084,6 +2121,27 @@ Result<void> Forward::routed(int moe, const MoeW& m, int n, int p0, const uint16
     FP4_TRY(cu(k::moe_group_build(pids_, P, grp_, s), "expert grouping"));
     const k::ExpertSet set{m.codes, m.scales, m.scale2, m.w1_chains, m.w2_chains, m.s2, m.esc, nullptr, m.ctab};
     uint16_t* y16 = reinterpret_cast<uint16_t*>(fy_);   // y as bf16 by pair: the value the combine reads
+    if constexpr (profile::kFlash) {   // hVQ experts: decode's kernels, y as bf16 (the bits of routed_decode)
+        const size_t pairs = static_cast<size_t>(rows_) * kExpertsPerToken;   // what the f16 buffers hold
+        // whatever the number of rows: a read resumed from a snapshot (2 rows, engine.cpp kTailRest) must have a whole read's bits
+        if (o_.prompt_moe8 && k::vq_has8(m.vq) && k::vq_pack8_bytes(P, 1) <= pairs * 2) {
+            // x's rows and their units in lat16_, packed in y's place (w2 writes y after w1 has read x), h packed in a16_
+            auto* xq = reinterpret_cast<uint8_t*>(lat16_);
+            auto* xu = reinterpret_cast<float*>(xq + static_cast<size_t>(rows_) * kLatent);
+            auto *xp = reinterpret_cast<uint8_t*>(y16), *h8 = reinterpret_cast<uint8_t*>(a16_);
+            FP4_TRY(cu(k::vq_x8(flat_, grp_, P, xq, xu, xp, s), "latent E4M3 rows"));
+            FP4_TRY(cu(k::vq_w1_8(m.vq, grp_, P, xp, xu, h8, s), "experts w1 (hVQ, FP8)"));
+            FP4_TRY(cu(k::vq_w2_8(m.vq, grp_, P, h8, y16, s), "experts w2 (hVQ, FP8)"));
+        } else {
+            FP4_TRY(cu(k::gather_f16(flat_, kLatent, kLatent, nullptr, n, lat16_, s), "latent rounding"));
+            FP4_TRY(cu(k::vq_w1(m.vq, grp_, P, lat16_, a16_, s), "experts w1 (hVQ)"));
+            FP4_TRY(cu(k::vq_w2_16(m.vq, grp_, P, a16_, y16, s, w2_trim), "experts w2 (hVQ)"));
+        }
+        FP4_TRY(cu(k::moe_combine16(y16, wts_, n, m.lnorm, rn_, s), "latent combine"));
+        probe_moe_input(kInLatUp, moe, n, rn_, kLatent, kLatent);
+        FP4_TRY(cu(lin(m.up, rn_, kLatent, out, kDim, n, s), "latent up"));
+        return {};
+    }
     // qfuse (lever 29): with prompt_a8 2 the combine also writes latent up's int8 rows (lin() then skips its pass)
     auto combine = [&]() -> Result<void> {
         if (a8_ && qfuse && o_.prompt_a8 == 2 && m.up.is8() && m.up.k8.K == kLatent) {
@@ -2321,14 +2379,20 @@ Result<void> Forward::routed_decode(int moe, const MoeW& m, int n, int p0, const
         if (!rg && !(ablate & 2)) FP4_TRY(cu(k::moe_group_build(drids_, P, grp_, s), "expert grouping"));
         if (!rg && (ablate & 256)) FP4_TRY(cu(k::moe_group_build(drids_, P, grp_, s), "expert grouping"));
         mark("moe rounding, grouping");
-        if (!(ablate & 1)) FP4_TRY(cu(k::experts_w1_dec(set, grp_, P, lat16_, a16, s), "experts w1"));
-        if (ablate & 131072) FP4_TRY(cu(k::experts_w1_dec(set, grp_, P, lat16_, a16, s), "experts w1"));   // timing only
+        if constexpr (profile::kFlash) {   // hVQ experts (vq_moe.h), grouped by expert
+            FP4_TRY(cu(k::vq_w1(m.vq, grp_, P, lat16_, a16, s), "experts w1 (hVQ)"));
+        } else {
+            if (!(ablate & 1)) FP4_TRY(cu(k::experts_w1_dec(set, grp_, P, lat16_, a16, s), "experts w1"));
+            if (ablate & 131072) FP4_TRY(cu(k::experts_w1_dec(set, grp_, P, lat16_, a16, s), "experts w1"));   // timing only
+        }
         mark("moe experts w1");
         if (probe.expert_h && moe >= 0) {
             FP4_TRY(cu(cudaStreamSynchronize(s), "probe"));
             probe.expert_h(moe, P, a16);
         }
-        if (ablate & 1) {
+        if constexpr (profile::kFlash) {
+            FP4_TRY(cu(k::vq_w2(m.vq, grp_, P, a16, fy_, s, w2_trim), "experts w2 (hVQ)"));
+        } else if (ablate & 1) {
         } else if (o_.moe_sparse) {
             FP4_TRY(cu(k::experts_w2_sparse_parts(set, grp_, P, a16, fparts_, s), "experts w2 (sparse)"));
             if (ablate & 262144) FP4_TRY(cu(k::experts_w2_sparse_parts(set, grp_, P, a16, fparts_, s), "experts w2 (sparse)"));
@@ -2368,7 +2432,7 @@ Result<void> Forward::attend(const DsaW& d, int layer, int n, bool decode, const
                              int t0, const k::Q8To* q8, const k::A4To* a4, bool* a4_done) {
     cudaStream_t s = s_;
     if (a4_done) *a4_done = false;
-    t0 = decode ? 0 : std::clamp(t0, 0, n);
+    t0 = std::clamp(t0, 0, n);   // decode: the draft head's pending rows (mtp_pass keep); the trunk's rows all attend
     // fork_: the indexer products (fidx_, xn) on the second stream beside the input product (fproj_, the NVFP4 scratch)
     cudaStream_t si = fork_ ? s2_ : s;
     if (fork_) {
@@ -2488,9 +2552,11 @@ Result<void> Forward::attend(const DsaW& d, int layer, int n, bool decode, const
 // ------------------------------------------------------------------------------------------------ MTP head
 
 // 07 section 4: e = RMSNorm(embedding), hn = RMSNorm(h), x = mtp_linear [e ; hn]; attention on RMSNorm(x) with the
-// head's own cache; res = att + x; u = routed(RMSNorm(x)) + shared(RMSNorm(res)); out = RMSNorm(u + res); logits =
+// head's own cache; res = att + x; u = routed(RMSNorm(x)) + shared(RMSNorm(res)) (Flash: routed(RMSNorm(res)) too); out = RMSNorm(u + res); logits =
 // the trunk's head on out. BF16 between the steps, as the trunk.
-Result<void> Forward::mtp_pass(int n, bool decode, const uint16_t* c2, bool head, bool need_q) {
+// keep (decode): only the last `keep` rows are drafted from; the ones before them write their K, V and indexer key into the head's
+// cache and nothing else is computed for them. The outputs are then rows 0 .. keep - 1. -1: every row.
+Result<void> Forward::mtp_pass(int n, bool decode, const uint16_t* c2, bool head, bool need_q, int keep) {
     const Weights& W = *w_;
     const MtpW& M = W.mtp;
     cudaStream_t s = s_;
@@ -2499,9 +2565,14 @@ Result<void> Forward::mtp_pass(int n, bool decode, const uint16_t* c2, bool head
     FP4_TRY(cu(k::norm_rows(e, n, s), "MTP embedding norm"));
     k::NormRows h{};
     h.c = mh_, h.ldc = kDim, h.c_rows = mhsrc_, h.c2 = c2, h.w1 = M.norm_h, h.o1 = mcat_ + kDim, h.ld1 = 2 * kDim;
+    const bool adapt = head && ad_.R > 0 && n <= ad_.rows;
+    const int t0 = decode && keep >= 0 && keep < n && !adapt ? n - keep : 0;
+    const size_t T = static_cast<size_t>(t0) * kDim;
+    if (adapt) h.w2 = ad_.ones, h.o2 = ad_.cat + kDim, h.ld2 = 2 * kDim;
     FP4_TRY(cu(k::norm_rows(h, n, s), "MTP hidden norm"));
     FP4_TRY(cu(linear(M.proj, mcat_, 2 * kDim, fout_, kDim, n, s), "MTP input product"));
-    if (!decode && !head && dead_end) {
+    static const bool dumping = std::getenv("NIBBLER_NANO_MTP_DUMP") != nullptr;   // the dump needs every row's output
+    if (!decode && !head && dead_end && !dumping) {
         // the dead end (forward.h dead_end): rows over prompt rows (or pending rows whose tokens are known) only fill the
         // head's cache; the attention output, wo, the residual, the experts and the output norm are what a draft reads
         // (draft() runs its rows itself, with the head). So the attention norm alone, then K, V and the indexer key.
@@ -2511,16 +2582,20 @@ Result<void> Forward::mtp_pass(int n, bool decode, const uint16_t* c2, bool head
         return attend(M.attn, kDsaLayers, n, false, ma_, mf_, mrow_, false, n);
     }
     k::NormRows x{};
-    x.a = fout_, x.lda = kDim, x.sum = mx_, x.lds = kDim, x.w1 = M.attn_norm, x.o1 = ma_, x.ld1 = kDim, x.w2 = M.short_norm, x.o2 = mr_,
-    x.ld2 = kDim;
+    x.a = fout_, x.lda = kDim, x.sum = mx_, x.lds = kDim, x.w1 = M.attn_norm, x.o1 = ma_, x.ld1 = kDim;
+    if constexpr (profile::kMtpShortcut) x.w2 = M.short_norm, x.o2 = mr_, x.ld2 = kDim;
     FP4_TRY(cu(k::norm_rows(x, n, s), "MTP block input norms"));
-    FP4_TRY(attend(M.attn, kDsaLayers, n, decode, ma_, mf_, mrow_, need_q));   // mf_ is written only after it
+    FP4_TRY(attend(M.attn, kDsaLayers, n, decode, ma_, mf_, mrow_, need_q, t0));   // mf_ is written only after it
+    n -= t0;
     FP4_TRY(cu(linear(M.attn.wo, bmid_, kHeads * kHeadDim, fout_, kDim, n, s), "MTP attention wo"));
     k::NormRows r{};
-    r.a = fout_, r.lda = kDim, r.c = mx_, r.ldc = kDim, r.sum = mres_, r.lds = kDim, r.w1 = M.ffn_norm, r.o1 = mf_, r.ld1 = kDim;
+    r.a = fout_, r.lda = kDim, r.c = mx_ + T, r.ldc = kDim, r.sum = mres_, r.lds = kDim, r.w1 = M.ffn_norm, r.o1 = mf_, r.ld1 = kDim;
     FP4_TRY(cu(k::norm_rows(r, n, s), "MTP residual"));
-    if (decode) FP4_TRY(routed_decode(-1, M.moe, n, 0, mr_, froute_, s));
-    else FP4_TRY(routed(-1, M.moe, n, 0, mr_, froute_));
+    // The routed branch's input: shortcut_moe_pre_norm(x) (Nano), or ffn_norm(x + attention) as the shared expert's
+    // (Flash: no shortcut in the MTP block, profile.h).
+    const uint16_t* rin = profile::kMtpShortcut ? mr_ + T : mf_;
+    if (decode) FP4_TRY(routed_decode(-1, M.moe, n, 0, rin, froute_, s));
+    else FP4_TRY(routed(-1, M.moe, n, 0, rin, froute_));
     FP4_TRY(cu(linear(M.moe.sh_w1, mf_, kDim, fproj_, kExpertHidden, n, s), "MTP shared w1"));
     FP4_TRY(cu(k::sqrelu(fproj_, kExpertHidden, n, kExpertHidden, bmid_, kExpertHidden, M.moe.sh_w2.is4(), s), "MTP shared act"));
     FP4_TRY(cu(linear(M.moe.sh_w2, bmid_, kExpertHidden, fsh_, kDim, n, s, M.moe.sh_w2.is4()), "MTP shared w2"));
@@ -2528,19 +2603,75 @@ Result<void> Forward::mtp_pass(int n, bool decode, const uint16_t* c2, bool head
     o.a = froute_, o.lda = kDim, o.b = fsh_, o.ldb = kDim, o.c = mres_, o.ldc = kDim, o.w1 = M.out_norm, o.o1 = mout_, o.ld1 = kDim;
     FP4_TRY(cu(k::norm_rows(o, n, s), "MTP output norm"));
     if (!head) return {};
+    const uint16_t* mo = mout_;   // what the output head reads
+    if (adapt) {
+        k::NormRows m{};
+        m.c = mout_, m.ldc = kDim, m.w1 = ad_.ones, m.o1 = ad_.cat, m.ld1 = 2 * kDim;
+        FP4_TRY(cu(k::norm_rows(m, n, s), "draft adapter norm"));
+        FP4_TRY(cu(kern::prod_rows(ad_.A, kern::XFmt::x16, ad_.cat, 2 * kDim, ad_.y, 2 * ad_.R, n, nullptr, s), "draft adapter in"));
+        FP4_TRY(cu(k::adapter_gate(ad_.y, 2 * ad_.R, ad_.bias, ad_.R, n, ad_.z, ad_.R, s), "draft adapter gate"));
+        FP4_TRY(cu(kern::prod_rows(ad_.B, kern::XFmt::x16, ad_.z, ad_.R, ad_.d, kDim, n, nullptr, s), "draft adapter out"));
+        FP4_TRY(cu(k::adapter_add(mout_, ad_.d, kDim, n, ad_.out, s), "draft adapter sum"));
+        mo = ad_.out;
+    }
     if (!hot_ids_.empty()) {   // argmax over the hot ids: an index into hot_ids_ (draft() maps it)
         const int H = static_cast<int>(hot_ids_.size());
-        FP4_TRY(cu(linear(hot_, mout_, kDim, logits_, H, n, s), "MTP hot head"));
+        if (hotr_.w && n <= drows_ && n * k::kReducedDraft <= o_.head_screen && n <= 128) {   // the reduced screen, its best rescored
+            constexpr int C = k::kReducedDraft;
+            const int ldr = W.screen.bx.M;
+            FP4_TRY(cu(kern::prod_rows(W.screen.bx, kern::XFmt::x16, mo, kDim, hxr_, ldr, n, nullptr, s), "MTP head basis"));
+            FP4_TRY(cu(kern::prod_rows(hotr_, kern::XFmt::f32, hxr_, ldr, logits_, H, n, nullptr, s, true, hx16_), "MTP hot head (reduced)"));
+            FP4_TRY(cu(k::reduced_draft_pick(logits_, H, H, n, hxr_, ldr, C, hlist_, s), "MTP hot head ranks"));
+            FP4_TRY(cu(k::gather_rows8(hot_.k8, hlist_, n * C, hgw_, hgs_, s), "MTP hot head rows"));
+            k::ScreenSegs g;
+            for (int i = 0; i < n; ++i) {
+                const size_t at = static_cast<size_t>(i) * C;
+                const kern::K8Matrix m{C, kDim, hot_.k8.chains, hgw_ + at * kDim, hgs_ + at};
+                FP4_TRY(cu(kern::prod8(m, kern::XFmt::x16, mo + static_cast<size_t>(i) * kDim, kDim, hz_ + at, C, 1, nullptr, s, i > 0),   // the first waits for the gather
+                           "MTP hot head rescoring"));
+                g.row[i] = i, g.cnt[i] = C, g.off[i] = i * C, g.lo[i] = 0;
+            }
+            g.n = n;
+            FP4_TRY(cu(k::screen_scatter(hz_, hlist_, C, g, logits_, H, s), "MTP hot head scatter"));
+        } else {
+            FP4_TRY(cu(linear(hot_, mo, kDim, logits_, H, n, s), "MTP hot head"));
+        }
         FP4_TRY(cu(o_.mtp_prob ? k::argmax_p(logits_, H, n, H, amax_, aprob_, s) : k::argmax(logits_, H, n, H, amax_, s), "MTP argmax"));
         return {};
     }
-    if (hx16_ && n <= drows_) {   // head_screen: the screen's argmax (a draft only changes the speed; the K8 head is in host memory)
-        FP4_TRY(cu(k::screen_prep(mout_, n, hx16_, hxn_, hcount_, s), "MTP head screen rows"));
+    if (hx16_ && n <= drows_ && !W.screen.reduced()) {   // head_screen: the screen's argmax (a draft only changes the speed; the K8 head is in host memory)
+        FP4_TRY(cu(k::screen_prep(mo, n, hx16_, hxn_, hcount_, s), "MTP head screen rows"));
         FP4_TRY(cu(k::screen_product(W.screen, hx16_, n, logits_, kVocab, s), "MTP head screen"));
     } else {
-        FP4_TRY(cu(linear(W.head, mout_, kDim, logits_, kVocab, n, s), "MTP head"));
+        FP4_TRY(cu(linear(W.head, mo, kDim, logits_, kVocab, n, s), "MTP head"));
     }
     FP4_TRY(cu(o_.mtp_prob ? k::argmax_p(logits_, kVocab, n, kVocab, amax_, aprob_, s) : k::argmax(logits_, kVocab, n, kVocab, amax_, s), "MTP argmax"));
+    return {};
+}
+
+Result<void> Forward::load_adapter(const char* file) {
+    FILE* f = std::fopen(file, "rb");
+    if (!f) return fail("draft adapter: cannot open {}", file);
+    struct Close { FILE* f; ~Close() { std::fclose(f); } } close{f};
+    int32_t head[4] = {};   // "DAD1", hidden width, R, 0
+    if (std::fread(head, 4, 4, f) != 4 || head[0] != 0x31444144 || head[1] != kDim || head[2] < 64 || head[2] > 2048 || head[2] % 64) return fail("draft adapter: {} is none of this model", file);
+    const size_t R = static_cast<size_t>(head[2]), D = kDim, n = static_cast<size_t>(std::min(drows_, 128));
+    const size_t part[] = {2 * R * 2 * D * 2, D * R * 2, 2 * R * 4, D * 2, n * 2 * D * 2, n * R * 2, n * D * 2, n * 2 * R * 4, n * D * 4};
+    size_t at[10] = {};
+    for (int i = 0; i < 9; ++i) at[i + 1] = align_up(at[i] + part[i]);
+    std::vector<uint8_t> host(at[3] + part[3]);
+    for (int i = 0; i < 3; ++i)
+        if (std::fread(host.data() + at[i], 1, part[i], f) != part[i]) return fail("draft adapter: {} is short", file);
+    for (size_t i = 0; i < D; ++i) reinterpret_cast<uint16_t*>(host.data() + at[3])[i] = 0x3F80;   // bf16 1
+    uint8_t* p = nullptr;   // lives as long as the process
+    FP4_TRY(cu(cudaMalloc(&p, at[9]), "draft adapter memory"));
+    FP4_TRY(cu(cudaMemcpy(p, host.data(), host.size(), cudaMemcpyHostToDevice), "draft adapter weights"));
+    ad_.A.M = 2 * static_cast<int>(R), ad_.A.K = 2 * kDim, ad_.A.chains = 4, ad_.A.w = p;
+    ad_.B.M = kDim, ad_.B.K = static_cast<int>(R), ad_.B.chains = 1, ad_.B.w = p + at[1];
+    ad_.bias = reinterpret_cast<const float*>(p + at[2]), ad_.ones = reinterpret_cast<uint16_t*>(p + at[3]);
+    ad_.cat = reinterpret_cast<uint16_t*>(p + at[4]), ad_.z = reinterpret_cast<uint16_t*>(p + at[5]), ad_.out = reinterpret_cast<uint16_t*>(p + at[6]);
+    ad_.y = reinterpret_cast<float*>(p + at[7]), ad_.d = reinterpret_cast<float*>(p + at[8]);
+    ad_.rows = static_cast<int>(n), ad_.R = static_cast<int>(R);
     return {};
 }
 
@@ -2570,6 +2701,55 @@ Result<void> Forward::mtp_pend(int slot, int xrow, int n, const int32_t* toks) {
     return {};
 }
 
+// NIBBLER_NANO_MTP_DUMP_DEEP=<file>: the head's outputs further down a draft chain over the text's own tokens, as draft() makes
+// them (decode form, h: the head's own output one row before). Chains of depth 2 .. 5 start at every 4th row; per row int32 the
+// main dump's row at that position, int32 depth, bf16 [kDim] output. A pass takes chains far apart, and their rows' cache entries
+// are written again from the trunk's h behind it, so that a chain reads what it would read in decode.
+Result<void> Forward::mtp_dump_deep(int slot, int f, int m, int k0, int p, const int32_t* ids) {
+    static std::FILE* const file = std::getenv("NIBBLER_NANO_MTP_DUMP_DEEP") ? std::fopen(std::getenv("NIBBLER_NANO_MTP_DUMP_DEEP"), "ab") : nullptr;
+    constexpr int kDepth = 5, kStride = 4;
+    const size_t si = static_cast<size_t>(slot);
+    const int starts = (m - f - kDepth) / kStride;   // chain c starts at row f + c * kStride
+    if (!file || starts < 1) return {};
+    std::vector<uint16_t> first(static_cast<size_t>(m) * kDim), o(static_cast<size_t>(drows_) * kDim);
+    FP4_TRY(cu(cudaMemcpy(first.data(), mout_, first.size() * 2, cudaMemcpyDeviceToHost), "MTP deep dump"));
+    const int passes = (starts + drows_ - 1) / drows_;
+    auto pass = [&](int lane, int d, bool trunk) -> Result<int> {   // row d of every chain of the lane
+        int n = 0;
+        for (int c = lane; c < starts; c += passes, ++n) {
+            const int k = k0 + f + c * kStride + d - 1;
+            mids_[n] = ids[k - p + 1];
+            mhsrc_[n] = trunk ? -1 - (k - p) : -1 - n;
+            mrow(n, slot, mpos_[si] + k);
+        }
+        FP4_TRY(mtp_pass(n, true, trunk ? xa_ : mout_, false));
+        FP4_TRY(cu(cudaStreamSynchronize(s_), "MTP deep dump pass"));
+        return n;
+    };
+    for (int lane = 0; lane < passes; ++lane) {
+        int n = 0;
+        for (int c = lane; c < starts; c += passes, ++n)
+            std::copy_n(first.data() + static_cast<size_t>(f + c * kStride) * kDim, kDim, o.data() + static_cast<size_t>(n) * kDim);
+        FP4_TRY(cu(cudaMemcpy(mout_, o.data(), static_cast<size_t>(n) * kDim * 2, cudaMemcpyHostToDevice), "MTP deep dump"));
+        for (int d = 2; d <= kDepth; ++d) {
+            const auto r = pass(lane, d, false);
+            if (!r) return std::unexpected(r.error());
+            FP4_TRY(cu(cudaMemcpy(o.data(), mout_, static_cast<size_t>(n) * kDim * 2, cudaMemcpyDeviceToHost), "MTP deep dump"));
+            for (int i = 0; i < n; ++i) {
+                const int32_t at[2] = {static_cast<int32_t>(dumped_ + (lane + i * passes) * kStride + d - 1), d};
+                std::fwrite(at, 4, 2, file);
+                std::fwrite(o.data() + static_cast<size_t>(i) * kDim, 2, kDim, file);
+            }
+        }
+        for (int d = 2; d <= kDepth; ++d) {
+            const auto r = pass(lane, d, true);
+            if (!r) return std::unexpected(r.error());
+        }
+    }
+    std::fflush(file);
+    return {};
+}
+
 Result<void> Forward::mtp_chunk(int slot, int n, const int32_t* ids) {
     const size_t si = static_cast<size_t>(slot), base = si * static_cast<size_t>(wmax_);
     const int p = pend_[si], total = p + n - 1;
@@ -2588,6 +2768,26 @@ Result<void> Forward::mtp_chunk(int slot, int n, const int32_t* ids) {
         }
         FP4_TRY(mtp_pass(m, false, xa_, false, mpos_[si] + k0 + m > kTopK));
         FP4_TRY(cu(cudaStreamSynchronize(s_), "MTP chunk"));   // the tables are rewritten for the next piece
+        // NIBBLER_NANO_MTP_DUMP=<file> (training data for the drafts): per prompt row int32 position, int32 the token after it, the
+        // trunk's h and the MTP head's output there (bf16 [kDim] each, both as the output head reads them)
+        static std::FILE* const dump = std::getenv("NIBBLER_NANO_MTP_DUMP") ? std::fopen(std::getenv("NIBBLER_NANO_MTP_DUMP"), "ab") : nullptr;
+        if (dump) {
+            std::vector<uint16_t> h(static_cast<size_t>(m) * kDim), o(h.size());
+            const int f = std::max(0, p - k0);   // rows of earlier chunks: h is not in xa_
+            if (m > f) {
+                FP4_TRY(cu(cudaMemcpy(h.data(), xa_ + static_cast<size_t>(k0 + f - p) * kDim, static_cast<size_t>(m - f) * kDim * 2, cudaMemcpyDeviceToHost), "MTP dump"));
+                FP4_TRY(cu(cudaMemcpy(o.data(), mout_ + static_cast<size_t>(f) * kDim, static_cast<size_t>(m - f) * kDim * 2, cudaMemcpyDeviceToHost), "MTP dump"));
+            }
+            for (int r = f; r < m; ++r) {
+                const int32_t at[2] = {static_cast<int32_t>(mpos_[si]) + k0 + r, ids[k0 + r - p + 1]};
+                std::fwrite(at, 4, 2, dump);
+                std::fwrite(h.data() + static_cast<size_t>(r - f) * kDim, 2, kDim, dump);
+                std::fwrite(o.data() + static_cast<size_t>(r - f) * kDim, 2, kDim, dump);
+            }
+            std::fflush(dump);
+            FP4_TRY(mtp_dump_deep(slot, f, m, k0, p, ids));
+            dumped_ += std::max(0, m - f);
+        }
     }
     mpos_[si] += total;
     pend_[si] = 0;
@@ -2737,7 +2937,8 @@ Result<bool> Forward::hot_check() {
 }
 
 Result<void> Forward::draft(std::span<const int> slots, std::span<const int32_t> next, int depth, std::span<int32_t> out, std::span<float> prob,
-                            const std::function<bool(int, int, float)>& more, std::span<int> made) {
+                            const std::function<bool(int, int, float)>& more, std::span<int> made,
+                            const std::function<int(int, int, const float*, int, float*)>& pick) {
     const int ns = static_cast<int>(slots.size());
     if (o_.mtp <= 0) return fail("draft() needs the mtp option");
     if (ns < 1 || ns > o_.slots || next.size() != slots.size() || depth < 0 || depth > o_.mtp || out.size() < static_cast<size_t>(ns * depth) ||
@@ -2749,13 +2950,16 @@ Result<void> Forward::draft(std::span<const int> slots, std::span<const int32_t>
     auto token = [&](int32_t a) { return hot_ids_.empty() ? a : hot_ids_[static_cast<size_t>(a)]; };
     // the head's pass in decode form, one graph per row count
     graph_form();
-    auto run = [&](int n, bool head) -> Result<void> {
+    // (and per count of kept rows, 1 .. slots, when that is not all of them)
+    static const bool all_rows = std::getenv("NIBBLER_NANO_MTP_ALL_ROWS") != nullptr;   // as before keep: for comparisons
+    auto run = [&](int n, bool head, int keep) -> Result<void> {
+        if (all_rows || !head || keep >= n) keep = -1;
         if (graphs) {
-            cudaGraphExec_t& g = mgraphs_[static_cast<size_t>(n) * 2 + (head ? 1 : 0)];
+            cudaGraphExec_t& g = mgraphs_[static_cast<size_t>(n) * (static_cast<size_t>(o_.slots) + 2) + (!head ? 0 : keep < 0 ? 1 : static_cast<size_t>(keep) + 1)];
             if (!g) {
                 const auto t0 = std::chrono::steady_clock::now();
                 FP4_TRY(cu(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal), "MTP graph capture"));
-                const Result<void> r = mtp_pass(n, true, mout_, head);
+                const Result<void> r = mtp_pass(n, true, mout_, head, true, keep);
                 cudaGraph_t cg = nullptr;
                 const cudaError_t e = cudaStreamEndCapture(s_, &cg);
                 if (!r) {
@@ -2772,7 +2976,7 @@ Result<void> Forward::draft(std::span<const int> slots, std::span<const int32_t>
             }
             FP4_TRY(cu(cudaGraphLaunch(g, s_), "MTP graph"));
         } else {
-            FP4_TRY(mtp_pass(n, true, mout_, head));
+            FP4_TRY(mtp_pass(n, true, mout_, head, true, keep));
         }
         return cu(cudaStreamSynchronize(s_), "MTP pass");
     };
@@ -2814,12 +3018,19 @@ Result<void> Forward::draft(std::span<const int> slots, std::span<const int32_t>
         if (p < 1 || mpos_[si] + p != pos_[si]) return fail("slot {}: {} MTP rows pending at {} for position {}", sl, p, mpos_[si], pos_[si]);
         if (pos_[si] + depth - 1 > o_.max_context) return fail("slot {}: drafts past the context", sl);
         if (pos_[si] + depth - 1 > kv_room(sl)) return fail("slot {}: drafts past its cache memory ({} rows)", sl, kv_room(sl));
-        for (int j = 0; j < p; ++j, ++n) {
-            mids_[n] = j + 1 < p ? ptok_[base + static_cast<size_t>(j)] : next[static_cast<size_t>(i)];
+        for (int j = 0; j + 1 < p; ++j, ++n) {   // the rows before every slot's last one come first (mtp_pass keep)
+            mids_[n] = ptok_[base + static_cast<size_t>(j)];
             mhsrc_[n] = static_cast<int32_t>(base) + j;
             mrow(n, sl, mpos_[si] + j);
         }
-        last[i] = n - 1;
+    }
+    const int before = n;
+    for (int i = 0; i < ns; ++i, ++n) {
+        const size_t si = static_cast<size_t>(slots[static_cast<size_t>(i)]);
+        mids_[n] = next[static_cast<size_t>(i)];
+        mhsrc_[n] = static_cast<int32_t>(si * static_cast<size_t>(wmax_)) + pend_[si] - 1;
+        mrow(n, slots[static_cast<size_t>(i)], mpos_[si] + pend_[si] - 1);
+        last[i] = (all_rows || ad_.R > 0 || depth == 0 ? before : 0) + i;   // its row in the outputs
     }
     // a token the drafts could not give (outside the set: the trunk chose it) goes into the ring, so that its next use
     // can be drafted; the rows reach the device before the pass reads them (stream order)
@@ -2828,13 +3039,18 @@ Result<void> Forward::draft(std::span<const int> slots, std::span<const int32_t>
             if (t >= 0 && t < kVocab && !hot_in_[static_cast<size_t>(t)]) hot_put(t);
         FP4_TRY(hot_flush());
     }
-    FP4_TRY(run(n, depth > 0));
+    FP4_TRY(run(n, depth > 0, ad_.R > 0 ? n : ns));
     // the slots that get a deeper draft (all of them without `more`), in slot order: rows 0 .. nact - 1 of the next pass
     int act[32], nact = 0;
     // draft k of slots[i] from row r of the last pass: its token, probability, count
     auto took = [&](int i, int k, int r) {
         const size_t o = static_cast<size_t>(i * depth + k);
         out[o] = token(amax_[r]);
+        if (pick) {
+            const int cols = hot_ids_.empty() ? kVocab : static_cast<int>(hot_ids_.size());
+            const int c = pick(i, k, logits_ + static_cast<size_t>(r) * static_cast<size_t>(cols), cols, &aprob_[r]);
+            if (c >= 0 && c < cols) out[o] = token(c);
+        }
         if (probs) prob[o] = o_.mtp_prob ? aprob_[r] : 1.f;
         if (!made.empty()) made[static_cast<size_t>(i)] = k + 1;
     };
@@ -2863,7 +3079,7 @@ Result<void> Forward::draft(std::span<const int> slots, std::span<const int32_t>
             last[i] = r;
             rows[r] = i;
         }
-        FP4_TRY(run(m, true));
+        FP4_TRY(run(m, true, m));
         nact = 0;
         for (int r = 0; r < m; ++r) took(rows[r], k, r);
         for (int r = 0; r < m; ++r) goes_on(rows[r], k, r);

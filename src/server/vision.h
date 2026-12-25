@@ -18,6 +18,7 @@
 #include "src/gpu/result.h"
 #include "src/json/json.h"
 #include "src/media/media.h"
+#include "src/nano/profile.h"
 #include "src/server/engine_api.h"
 #include "src/server/fetch.h"
 #include "src/server/tool_images.h"
@@ -25,14 +26,14 @@
 
 namespace fp4::server {
 
-inline constexpr int kVisionWidth = 3072;   // BF16 values in one encoder row (Mistral 5 Nano's dim)
+inline constexpr int kVisionWidth = profile::kDim;   // BF16 values in one encoder row: the text model's dim (Nano 3072, Flash 5632)
 inline constexpr int kPatchValues = media::kPixtralRow;   // float32 values in one patch row (588)
 
 struct VisionConfig {
     bool enabled = true;                    // --no-vision: no tower, today's memory and behaviour
     int image_size = media::kPixtralImageSize;   // --image-size: the longer side pictures are scaled down to (at most
                                                  // vision_encoder.max_image_size, 1540: 55 x 55 rows)
-    int64_t cache_mib = 256;                // --image-cache-mib: the embedding cache, 6 KiB per row
+    int64_t cache_mib = 256;                // --image-cache-mib: the embedding cache, 2 kVisionWidth bytes per row (Nano 6 KiB, Flash 11)
     // --no-image-fetch turns it off: http(s) URLs in image and video parts are refused, and tool results that carry
     // a picture read as text stay as sent. On: both are fetched within `fetch`'s limits (the tests shorten them),
     // from public addresses only unless fetch.allow_private (--image-fetch-private).

@@ -26,6 +26,11 @@ namespace fp4::server {
 // Mistral's recommended sampling for Mistral 5 Nano: what a request gets for every field it does not set, and what
 // /props shows. top_k 0 is off (every token).
 inline constexpr Sampling kDefaultSampling{.temperature = 1.0f, .top_p = 1.0f, .min_p = 0.005f, .top_k = 0};
+// The defaults in effect: the ones above unless the start's --temp / --min-p changed them (main.cpp, before the server).
+inline Sampling& default_sampling() {
+    static Sampling s = kDefaultSampling;
+    return s;
+}
 
 // What the server knows of a running request beyond the engine's snapshot, for its /slots row.
 struct ActiveRequest {

@@ -47,7 +47,8 @@ __device__ __forceinline__ void route_row(const float* __restrict__ zr, float b,
     const int e = threadIdx.x, lane = e & 31, w = e >> 5;
     const float sc = 1.f / (1.f + expf(-zr[e]));
     sm.score[e] = sc;
-    float key = sc + b;
+    // moe.router_bias_space (profile.h): the bias on the sigmoid score (Nano) or on the logit (Flash), as route_kernel
+    float key = (profile::kRouterBiasOnLogits ? zr[e] : sc) + b;
     int idx = e;
     // a warp's 32 in order: the stages k = 2 .. 32 of a bitonic sort (lane & k: the direction; k = 32: all first-up)
 #pragma unroll

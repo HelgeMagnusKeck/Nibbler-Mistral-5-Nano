@@ -17,6 +17,10 @@ struct SampleParams {
     uint64_t seed = 0;
     float presence = 0.0f, frequency = 0.0f, repetition = 1.0f;
     int32_t last_n = 64;       // tokens of the history the penalties look at
+    // How the token is drawn from the kept candidates; the same distribution both ways. false: one u per position walks
+    // down their probabilities. true: every token has a noise of its own per (seed, position) and the largest log p + noise
+    // wins (Gumbel). A draft head that adds the same noise to its own row (draft()) then meets the model's token more often.
+    bool noise = false;
     bool penalized() const { return presence != 0.0f || frequency != 0.0f || repetition != 1.0f; }
 };
 
@@ -31,6 +35,14 @@ public:
     // No penalties: a penalised row goes through choose().
     int32_t choose_from(std::span<const float> vals, std::span<const int32_t> ids, float max, double sum_all,
                         const SampleParams& p, uint32_t position);
+
+    // The draft for `position` from a draft head's row over the tokens `ids` (empty: column = token), for p.noise: the
+    // column whose log p, sharpened a little, plus the noise choose() will use there is the largest. *share: how sure, 0 .. 1.
+    // Penalties are left out. The tokens written stay choose()'s own.
+    int32_t draft(std::span<const float> row, std::span<const int32_t> ids, const SampleParams& p, uint32_t position, float* share);
+
+    // The Gumbel noise of token `id` at (seed, position).
+    static double gumbel(uint64_t seed, uint32_t position, int32_t id);
 
     // Natural log-probabilities from the raw row (before penalties and temperature): returns that of `id` and writes
     // the n_top most likely ids and theirs (most likely first, ties to the lower id).

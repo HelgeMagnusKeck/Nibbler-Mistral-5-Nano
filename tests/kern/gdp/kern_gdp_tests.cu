@@ -5,7 +5,7 @@
 // replayed from staged rows: windows of 1..33 rows, every kept count, several slots, flushes, decode launches, both
 // lazy forms and form switches), then the decode, window and prompt timings.
 // Exit 0 only if every check passed.
-//   kern_gdp_tests [check] [speed] [prof]      (none named: check + speed; prof: two launches for Nsight Compute)
+//   kern_gdp_tests [check] [speed] [mtp] [prof]      (none named: check + speed; mtp: one sequence's MTP step, all layers; prof: two launches for Nsight Compute)
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -976,20 +976,69 @@ void speed(Dev& D) {
     CK(cudaStreamDestroy(s));
 }
 
+// The step of one sequence with MTP: kGdpLayers window launches of `rows` rows in a graph, as the engine records them
+// (the state after every row stored: one state read, `rows` written), against the plain read rate.
+void mtp_speed(Dev& D) {
+    cudaStream_t s;
+    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    constexpr int kL = fp4::profile::kGdpLayers;
+    for (int rows : {1, 2, 3, 4}) {
+        for (int form = 0; form < (rows == 1 ? 4 : 2); ++form) {   // window, window early, decode, decode early
+            const Seq q{0, rows, 0, 0};
+            std::memcpy(D.table, &q, sizeof q);
+            for (int r = 0; r < rows; ++r) D.table[4 + r] = 1 + r;
+            D.table[16] = 0;
+            cudaGraph_t g;
+            cudaGraphExec_t ge;
+            CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+            for (int l = 0; l < kL; ++l) {
+                Layer L = make_layer(D, 0, true, true);
+                L.o_debug = nullptr;
+                L.state_base = D.state + (size_t)l * 5 * kStateFloats;
+                L.early = form & 1;
+                if (form < 2) CK(window(L, reinterpret_cast<const Seq*>(D.table), 1, D.table + 4, s, true));
+                else CK(decode(L, D.table + 16, 1, s, true));
+            }
+            CK(cudaStreamEndCapture(s, &g));
+            CK(cudaGraphInstantiate(&ge, g, 0));
+            std::vector<float> t;
+            for (int it = 0; it < 40; ++it) {
+                CK(cudaEventRecord(e0, s));
+                CK(cudaGraphLaunch(ge, s));
+                CK(cudaEventRecord(e1, s));
+                CK(cudaEventSynchronize(e1));
+                float ms;
+                CK(cudaEventElapsedTime(&ms, e0, e1));
+                if (it >= 5) t.push_back(ms);
+            }
+            std::sort(t.begin(), t.end());
+            const double mb = (form < 2 ? 1.0 + rows : 2.0) * kStateBytes * kL / 1e6;
+            std::printf("  %d rows, %-12s %d layers: best %.3f, median %.3f ms per step (%.0f MB of state, %.0f GB/s)\n", rows,
+                        form == 0 ? "window" : form == 1 ? "window early" : form == 2 ? "decode" : "decode early", kL, t[0], t[t.size() / 2], mb, mb / t[t.size() / 2]);
+            CK(cudaGraphExecDestroy(ge));
+            CK(cudaGraphDestroy(g));
+        }
+    }
+}
+
 }   // namespace
 
 int main(int argc, char** argv) {
-    bool do_check = false, do_speed = false, do_prof = false;
+    bool do_check = false, do_speed = false, do_prof = false, do_mtp = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "check")) do_check = true;
         else if (!std::strcmp(argv[i], "speed")) do_speed = true;
         else if (!std::strcmp(argv[i], "prof")) do_prof = true;
+        else if (!std::strcmp(argv[i], "mtp")) do_mtp = true;
         else {
-            std::printf("usage: kern_gdp_tests [check] [speed] [prof]\n");
+            std::printf("usage: kern_gdp_tests [check] [speed] [mtp] [prof]\n");
             return 1;
         }
     }
-    if (!do_check && !do_speed && !do_prof) do_check = do_speed = true;
+    if (!do_check && !do_speed && !do_prof && !do_mtp) do_check = do_speed = true;
 
     // Random weights in the checkpoint's ranges (spec 00 [C3]: A_log -4.47..7.84, dt_bias -10.2..3.8), inputs ~ N(0, 1).
     std::mt19937 rng(20261218);
@@ -1041,6 +1090,7 @@ int main(int argc, char** argv) {
 
     if (do_check) checks(D, W, R);
     if (do_speed) speed(D);
+    if (do_mtp) mtp_speed(D);
     if (do_prof) {   // one prompt launch of all rows and one 1-row decode, nothing checked: for Nsight Compute
         const Seq q{0, D.rows, 0, 0};
         std::memcpy(D.table, &q, sizeof(Seq));

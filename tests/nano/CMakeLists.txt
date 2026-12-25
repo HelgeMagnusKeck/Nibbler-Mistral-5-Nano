@@ -50,12 +50,32 @@
 #   nano_think        lever 87: the [THINK] row after a read, prompt form against decode form (second tokens, costs)
 #   nano_hess         trunk4 calibration statistics: input Hessians of the block linears over a token-id corpus
 #                     (tools/w4cal/nano_corpus.py -> nano_hess -> tools/w4cal/nano_w4cal.py)
+#   nano_vq_check     Flash's hVQ expert parts (src/nano/vq_gguf.h): every part's layout and every matrix header, and
+#                     one expert's rows decoded on the CPU (no GPU)
+#   nano_vq_moe       vq_moe.h's hVQ expert products on real experts of one part against FP64, and row 0 alone
+#                     against the batch bit for bit (no model)
+#   nano_vq_bench     vq_moe.h's forms on synthetic experts (no model, no files): the same bits, their speed against a
+#                     plain read; --check: the bits only
 #   nano_host_experts lever 58: the routed-expert kernels with codes in pinned mapped host memory against the share
 #                     (synthetic experts, no model): the same bits; decode layers and prompt chunks timed
 #   nano_expert_use   lever 58's usage record: which experts the App's prompts choose (tools/nano/expert_rank.py)
 find_package(CUDAToolkit REQUIRED)
+add_executable(nano_vq_check vq_check.cpp)
+target_link_libraries(nano_vq_check PRIVATE fp4_nano)
+add_executable(nano_vq_moe vq_moe_check.cpp)
+target_link_libraries(nano_vq_moe PRIVATE fp4_nano)
+add_executable(nano_vq_bench vq_moe_bench.cu)
+target_link_libraries(nano_vq_bench PRIVATE fp4_nano)
+# nano_head_reduced <head.bf16> <basis> <h.bin ...>: the reduced head screen against the whole K8 head on hidden rows of the
+# model (nano_run --dump-h): lost ids, a row alone = the row in a batch, the time beside the exact screen's
+add_executable(nano_head_reduced head_reduced_check.cpp)
+target_link_libraries(nano_head_reduced PRIVATE fp4_nano)
 add_executable(nano_load_check load_check.cpp)
 target_link_libraries(nano_load_check PRIVATE fp4_nano)
+
+# nano_hold: keeps a model's weights on the GPU between runs (src/nano/hold.h, development; Linux)
+add_executable(nano_hold hold.cpp)
+target_link_libraries(nano_hold PRIVATE fp4_nano)
 
 add_executable(nano_golden golden.cpp)
 target_link_libraries(nano_golden PRIVATE fp4_nano)
@@ -89,6 +109,9 @@ target_link_libraries(nano_pack_test PRIVATE fp4_nano)
 # nano_slot_pick_test: the slot choice (src/nano/slot_pick.h) on the CPU, no GPU
 add_executable(nano_slot_pick_test slot_pick_test.cpp)
 
+# nano_draft_depth_test: the MTP depth rule (src/nano/draft_depth.h) on the CPU, no GPU
+add_executable(nano_draft_depth_test draft_depth_test.cpp)
+
 # nano_setup_test: the per-request setup on the CPU (lever 88): the copy index kept between requests against one built
 # anew, shared_prefix; each piece's time at 2K-128K prompt tokens, before and after. No GPU (the tokenizer only)
 add_executable(nano_setup_test setup_test.cpp)
@@ -114,7 +137,7 @@ add_executable(nano_hess hess.cpp hess.cu hess.h)
 target_link_libraries(nano_hess PRIVATE fp4_nano)
 
 # nano_kl: KL divergence and top-1 agreement of a configuration against a reference dump (prose, code, thinking)
-add_executable(nano_kl kl.cpp)
+add_executable(nano_kl kl.cpp noise.cu)
 target_link_libraries(nano_kl PRIVATE fp4_nano fp4_text)
 
 # nano_rows: the parts of a decode step by row count (Forward::profile), the server's options

@@ -88,6 +88,11 @@ struct NormRows {
 };
 cudaError_t norm_rows(const NormRows& j, int n, cudaStream_t s);
 
+// The draft adapter's two row steps (forward.h Forward::Adapter). gate: out[r][j] = bf16(silu(y[r][j] + bias[j]) (y[r][R + j] +
+// bias[R + j])), j < R. add: out[r] = bf16(m[r] + d[r] |m[r]| / sqrt(K)).
+cudaError_t adapter_gate(const float* y, int ldy, const float* bias, int R, int n, uint16_t* out, int ldo, cudaStream_t s);
+cudaError_t adapter_add(const uint16_t* m, const float* d, int K, int n, uint16_t* out, cudaStream_t s);
+
 // out[r][c] = bf16(relu(16 tanh(bf16(h) / 16))^2) (05 4), as f16 of that value when f16 (NVFP4 product rows).
 cudaError_t sqrelu(const float* h, int ldh, int n, int cols, uint16_t* out, int ldo, bool f16, cudaStream_t s);
 

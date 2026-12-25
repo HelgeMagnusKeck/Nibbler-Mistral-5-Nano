@@ -8,17 +8,20 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/nano/profile.h"
+
 namespace fp4::dsa {
 
-// Model sizes (spec 03 section 2).
-inline constexpr int kHeads = 16;                  // query heads, one key / value head
+// Model sizes (spec 03 section 2; profile.h: Nano or Flash).
+inline constexpr int kHeads = profile::kDsaHeads;  // query heads, one key / value head
 inline constexpr int kDim = 256;                   // head width of q, k, v
 inline constexpr int kQ = kHeads * kDim;           // 4096: q channel h*256 + i; also the output width (input of wo)
-inline constexpr int kIdxHeads = 4;
+inline constexpr int kIdxHeads = profile::kDsaIdxHeads;
+static_assert(kIdxHeads == 4 || kIdxHeads == 8, "decode scores: the heads are the 8 columns of the mma B, two per lane t");
 inline constexpr int kIdxDim = 128;
 inline constexpr int kIq = kIdxHeads * kIdxDim;    // 512: indexer query channel h*128 + i
 inline constexpr int kTopK = 2048;                 // a row with pos + 1 <= 2048 attends to every position 0..pos
-inline constexpr int kHidden = 3072;               // width of x (index_norm only)
+inline constexpr int kHidden = profile::kDim;      // width of x (index_norm only)
 
 // Attention plan: a row's key list (its selection in ascending position order, or 0..pos) is cut into groups of
 // kGroup keys; each group gets its own softmax state, the groups are merged in ascending order. The plan depends only

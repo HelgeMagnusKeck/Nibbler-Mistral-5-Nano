@@ -5,6 +5,7 @@
 // ceiling. Exit 1 on any mismatch.
 //   kern_prod_tests              correctness + speed lines
 //   kern_prod_tests speed        speed lines only
+//   kern_prod_tests flash [N,..]                         the Flash trunk's matrices, a decode step added up
 //   kern_prod_tests sweep <bf16|nvfp4> <M> <K> <N,N,..>   launch-shape sweep for one shape
 //   kern_prod_tests rows [nmax]   many-row (tile) products equal to the decode product, bit for bit
 //   kern_prod_tests tiles [N,N,..] [shape]   many-row speed in TFLOPS
@@ -463,6 +464,49 @@ void speed(const std::vector<int>& Ns) {
         CK(cudaFree(p.w));
         if (p.s) CK(cudaFree(p.s));
     }
+    CK(cudaFree(x));
+    CK(cudaFree(y));
+}
+
+// The trunk of Mistral 5 Flash (src/nano/profile.h) in NVFP4, router BF16: default launches on x16 rows, and the
+// products of one decode step added up against a plain read of the same bytes. Head and small rows left out.
+void flash_trunk(const std::vector<int>& Ns) {
+    struct Sh {
+        const char* name;
+        WFmt f;
+        int M, K, per_step;
+    };
+    const Sh shapes[] = {{"gdp in", WFmt::nvfp4, 30720, 5632, 40},   {"gdp out", WFmt::nvfp4, 5632, 2560, 40},
+                         {"dsa in", WFmt::nvfp4, 8704, 5632, 12},    {"dsa out", WFmt::nvfp4, 5632, 8192, 12},
+                         {"shared w1", WFmt::nvfp4, 7168, 5632, 36}, {"shared w2", WFmt::nvfp4, 5632, 7168, 36},
+                         {"dense w1", WFmt::nvfp4, 22528, 5632, 4},  {"dense w2", WFmt::nvfp4, 5632, 22528, 4},
+                         {"down", WFmt::nvfp4, 1536, 5632, 36},      {"up", WFmt::nvfp4, 5632, 1536, 36},
+                         {"router", WFmt::bf16, 512, 5632, 36}};
+    g_xf = XFmt::x16;
+    std::vector<double> total(Ns.size(), 0.0), floor_ms(Ns.size(), 0.0);
+    float *x, *y;
+    CK(cudaMalloc(&x, static_cast<size_t>(32) * 22528 * 4));
+    CK(cudaMalloc(&y, static_cast<size_t>(32) * 30720 * 4));
+    std::vector<uint16_t> hx(static_cast<size_t>(32) * 22528);
+    for (size_t i = 0; i < hx.size(); ++i) hx[i] = static_cast<uint16_t>(0x3000 + (i * 2654435761u >> 24));
+    CK(cudaMemcpy(x, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice));
+    for (const Sh& sh : shapes) {
+        Mat m = synth(sh.f, sh.M, sh.K, 77);
+        const Pool p = make_pool(m);
+        const double ceil = kt::raw_read_gbs(p.w, p.wb * p.P);
+        const int chains = prod_chains(sh.f, sh.M, sh.K);
+        for (size_t i = 0; i < Ns.size(); ++i) {
+            double us = 0;
+            const double gb = time_pool(m, p, chains, Ns[i], {}, x, y, &us);
+            std::printf("FLASH %-10s %6dx%-5d N=%-2d chains %d: %6.1f GB/s, read %5.1f (%5.1f %%), %8.2f us\n", sh.name, sh.M, sh.K, Ns[i], chains, gb,
+                        ceil, 100 * gb / ceil, us);
+            total[i] += us * sh.per_step / 1000, floor_ms[i] += static_cast<double>(p.wb + p.sb) * sh.per_step / ceil / 1e6;
+        }
+        std::fflush(stdout);
+        CK(cudaFree(p.w));
+        if (p.s) CK(cudaFree(p.s));
+    }
+    for (size_t i = 0; i < Ns.size(); ++i) std::printf("STEP N=%-2d: products %.1f ms, plain read %.1f ms\n", Ns[i], total[i], floor_ms[i]);
     CK(cudaFree(x));
     CK(cudaFree(y));
 }
@@ -1043,6 +1087,7 @@ std::vector<int> parse_list(const char* s) {
 
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "all";
+    if (mode == "flash") return flash_trunk(argc > 2 ? parse_list(argv[2]) : std::vector<int>{1, 3, 8, 16}), 0;
     if (mode == "sweep" && argc >= 6) {
         if (argc >= 7 && std::string(argv[6]) == "x16") g_xf = XFmt::x16;
         sweep(std::string(argv[2]) == "nvfp4" ? WFmt::nvfp4 : WFmt::bf16, std::atoi(argv[3]), std::atoi(argv[4]),

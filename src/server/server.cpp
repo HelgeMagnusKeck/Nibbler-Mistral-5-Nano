@@ -329,8 +329,8 @@ void ApiServer::Impl::props(net::Response& res) {
     std::string s;
     JsonOut j(s);
     j.obj().key("default_generation_settings").obj().kv_int("n_ctx", n_ctx).key("params").obj();
-    j.kv_num("temperature", round_to(kDefaultSampling.temperature, 6)).kv_num("top_p", round_to(kDefaultSampling.top_p, 6));
-    j.kv_num("min_p", round_to(kDefaultSampling.min_p, 6)).kv_int("top_k", kDefaultSampling.top_k).kv_int("n_predict", -1);
+    j.kv_num("temperature", round_to(default_sampling().temperature, 6)).kv_num("top_p", round_to(default_sampling().top_p, 6));
+    j.kv_num("min_p", round_to(default_sampling().min_p, 6)).kv_int("top_k", default_sampling().top_k).kv_int("n_predict", -1);
     j.end_obj().end_obj();
     j.kv_int("total_slots", st.total_slots).kv("model_alias", cfg.model_id);
     j.kv("chat_template", "mistral tekken v15 encoder (src/chat)");

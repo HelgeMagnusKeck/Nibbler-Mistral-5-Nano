@@ -3,7 +3,7 @@
 // tools\gpu.ps1 -TimeoutSec 180.
 //   nano_run [--models <dir>] --ids <file or comma list> [--n 64] [--temp 0] [--top-k 0] [--top-p 1] [--min-p 0] [--seed 1]
 //            [--chunk 512] [--no-stop] [--trunk8] [--head8] [--mtp N] [--mtp-hot K] [--cand] [--runs N,N,..] [--blocks N]
-//   --trunk8 / --head8: K8 block linears / head; --mtp N: MTP speculative rounds of N draft tokens (0..3); --mtp-hot K:
+//   --trunk8 / --head8: K8 block linears / head; --mtp N: MTP speculative rounds of N draft tokens (0..8); --mtp-hot K:
 //   drafts over K hot ids (forward.h); --cand: sampled rows from the GPU's candidates, as the engine samples (the same
 //   tokens for top-p 1; without it every sampled row is read whole on the host, and round times are not the engine's);
 //   --runs N,N,..: one load, the run without drafts, then one run per entry with that many drafts (2,1,1,2: A B B A),
@@ -15,6 +15,7 @@
 //   --screen-runs 0,1,1,0: one load, one run per entry with the screen off (0: the full head, from host memory then)
 //   or on (1), +2: with --mtp's drafts (else none), each compared token for token with the first. --dump-h FILE: the
 //   final hidden rows of every pass.
+//   --kv8: the FP8 K/V cache; --vq DIR [--vq-r13]: Flash's hVQ experts, --prompt-moe8 its prompt option.
 //   --prompt-a8 N (with --trunk8), --prompt-moe4, --prompt-t4x2 (with --trunk4): the prompt options of forward.h.
 #include <algorithm>
 #include <chrono>
@@ -62,16 +63,16 @@ int run(int argc, char** argv) {
 #else   // the same folders as WSL sees them
     std::string models = "/mnt/d/Models/Mistral-5-Nano-95B-A7B-Preview", ids_arg;
 #endif
-    int n_gen = 64, chunk = 512, mtp = 0, mtp_hot = 0, blocks = 40;
+    int n_gen = 64, chunk = 512, mtp = 0, mtp_hot = 0, blocks = fp4::profile::kBlocks;
     fp4::nano::SampleParams sp;
     sp.temperature = 0.f, sp.top_p = 1.f, sp.min_p = 0.f, sp.top_k = 0, sp.seed = 1;
-    bool stop = true, cand = false;
+    bool stop = true, cand = false, kv8 = false;
     std::string dump_h;   // --dump-h: the final hidden rows h of every pass, appended (bf16 [rows][3072])
     std::vector<int> runs;   // --runs: drafts per run
     int head_screen = 0;
     std::vector<int> sruns;  // --screen-runs: screen off (0) / on (1) per run
     int prompt_a8 = 0;
-    bool prompt_moe4 = false, prompt_t4x2 = false;
+    bool prompt_moe4 = false, prompt_moe8 = false, prompt_t4x2 = false;
     fp4::nano::PlanOptions po;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -91,6 +92,9 @@ int run(int argc, char** argv) {
         else if (a == "--trunk4") po.trunk4 = static_cast<unsigned>(std::max(0, fp4::nano::parse_trunk4(next())));   // weights.h
         else if (a == "--trunk4-skip") po.trunk4_skip = static_cast<uint64_t>(std::max(0LL, fp4::nano::parse_blocks(next())));
         else if (a == "--trunk4-file") po.trunk4_file = next();
+        else if (a == "--vq") po.vq_dir = next();   // Flash: the hVQ release's folder
+        else if (a == "--vq-r13") po.vq_residual = false;
+        else if (a == "--kv8") kv8 = true;
         else if (a == "--mtp") mtp = std::atoi(next().c_str());
         else if (a == "--mtp-hot") mtp_hot = std::atoi(next().c_str());
         else if (a == "--cand") cand = true;
@@ -101,9 +105,11 @@ int run(int argc, char** argv) {
         else if (a == "--blocks") blocks = std::atoi(next().c_str());
         else if (a == "--dump-h") dump_h = next();
         else if (a == "--head-screen") head_screen = std::atoi(next().c_str()), po.head_screen = head_screen > 0;
+        else if (a == "--head-basis") po.head_basis = next();   // head_screen in reduced dimensions (head_screen.h)
         else if (a == "--screen-runs") sruns = parse_ids(next());
         else if (a == "--prompt-a8") prompt_a8 = std::atoi(next().c_str());
         else if (a == "--prompt-moe4") prompt_moe4 = true;
+        else if (a == "--prompt-moe8") prompt_moe8 = true;
         else if (a == "--prompt-t4x2") prompt_t4x2 = true;
         else {
             std::fprintf(stderr, "unknown argument %s\n", a.c_str());
@@ -119,16 +125,18 @@ int run(int argc, char** argv) {
     if (!dev) return std::fprintf(stderr, "%s\n", dev.error().message.c_str()), 1;
     const auto t0 = Clock::now();
     po.mtp = mtp > 0;
-    if (blocks < 40) po.end_block = blocks, po.head = 1;
+    if (blocks < fp4::profile::kBlocks) po.end_block = blocks, po.head = 1;
     auto plan = fp4::nano::make_plan(models, po);
     if (!plan) return std::fprintf(stderr, "%s\n", plan.error().message.c_str()), 1;
     fp4::nano::ForwardOptions fo;
     fo.max_chunk = chunk;
     fo.mtp = mtp;
+    fo.kv8 = kv8;
     fo.mtp_hot = mtp_hot;
     fo.head_screen = head_screen;
     fo.prompt_a8 = po.trunk8 ? prompt_a8 : 0;
     fo.prompt_moe4 = prompt_moe4;
+    fo.prompt_moe8 = prompt_moe8;
     fo.prompt_t4x2 = po.trunk4 != 0 && prompt_t4x2;
     fo.max_context = std::max(fp4::nano::kTopK, static_cast<int>(prompt.size()) + n_gen + 4);
     auto arena = fp4::gpu::Arena::create(plan->device_bytes() + fp4::nano::Forward::device_bytes(fo));

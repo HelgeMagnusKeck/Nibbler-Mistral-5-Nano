@@ -19,6 +19,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <format>
 #include <future>
@@ -34,6 +35,7 @@
 #include "src/gpu/stream.h"
 #include "src/nano/copy_index.h"
 #include "src/nano/copy_views.h"
+#include "src/nano/draft_depth.h"
 #include "src/nano/ctx_fit.h"
 #include "src/nano/forward.h"
 #include "src/nano/read_ahead.h"
@@ -95,11 +97,11 @@ constexpr int kSysMin = 256;
 // other tails, else a point other than the guard and the newest entry: lever 90), the end of the system head (kSysMin;
 // the slot's guard, never thinned while it is there unless it is the slot's only entry, `snapshots` 1).
 enum : uint8_t { kPoint = 0, kTail = 1, kSys = 2 };
-constexpr double kRowPriorMs = 1.0;    // round time per extra row where the table has no measurement yet
+constexpr double kRowPriorMs = profile::kRoundRowMs;     // round time per extra row where the table has no measurement yet
 // past 32 rows: nano_rows, the App's formats, one slot: 32 / 65 / 96 / 128 rows 53.1 / 80.3 / 98.8 / 110.6 ms (the
 // experts the rows share), so a wide window is not priced out before it was ever tried (lever 15)
 constexpr double kWideRowPriorMs = 0.6;
-constexpr double kBasePriorMs = 20.0;  // round time of a step never measured (no table entry at all)
+constexpr double kBasePriorMs = profile::kRoundBaseMs;   // round time of a step never measured (no table entry at all)
 
 // Round time (draft + step + choices) by the step's total rows, as measured (an average that follows drift); rows not
 // measured yet are interpolated between measured neighbours, beyond them extended by kRowPriorMs per row.
@@ -345,6 +347,7 @@ struct Slot {
     int copy_match = 0;                          // the proposal's match length (tests' oracle: CopyIndex::kMaxMatch)
     double mtp_q = 0.6;                          // MTP acceptance per draft, a running average
     int64_t copy_rounds = 0, copy_offered = 0, copy_kept = 0;
+    int64_t tail_rounds = 0, tail_offered = 0, tail_kept = 0;   // copy tails behind the head's drafts
     double copy_ms = 0, other_ms = 0;    // trace: time of its copy rounds and of its other decode rounds
     // the request's prediction in the copy index (positions pred_begin .. pred_end - 1); whether the current copy
     // window was copied from it, and the drafts it gave that were kept (Finish::prediction_accepted)
@@ -460,6 +463,11 @@ EngineOptions normalized(const EngineOptions& options, std::string* note) {
 int wide_of(const EngineOptions& o) { return o.copy > 0 ? o.copy_wide : 0; }
 int copy_max_of(const EngineOptions& o) { return std::max(o.copy, wide_of(o) > 0 ? wide_of(o) - 1 : 0); }
 int step_rows_of(const EngineOptions& o) { return std::min(kCandMaxRows, std::max(o.slots * (std::max(o.mtp, o.copy) + 1), wide_of(o))); }
+// adaptive MTP depth (EngineOptions::mtp_depth; < 0: NIBBLER_NANO_MTP_DEPTH=auto, else the profile's choice)
+bool adaptive_of(const EngineOptions& o) {
+    const char* e = std::getenv("NIBBLER_NANO_MTP_DEPTH");
+    return o.mtp > 0 && (o.mtp_depth >= 0 ? o.mtp_depth > 0 : e ? std::string_view(e) == "auto" : profile::kMtpAdaptive);
+}
 // exact repeats (EngineOptions::repeat; < 0: NIBBLER_NANO_REPEAT=0 turns them off), with the conversation cache only
 bool repeat_of(const EngineOptions& o) {
     return o.cache && (o.repeat >= 0 ? o.repeat != 0 : !(std::getenv("NIBBLER_NANO_REPEAT") && std::getenv("NIBBLER_NANO_REPEAT")[0] == '0'));
@@ -502,13 +510,15 @@ constexpr uint64_t kFitReserve = 512ull << 20;
 
 Result<StartFit> fit_start(const EngineOptions& o, const FitMemory& memory) {
     StartFit s;
-    const int nb = 40;
+    const int nb = profile::kBlocks;
     PlanOptions& po = s.po;
     po.end_block = std::clamp(o.end_block, 1, nb);
     po.head = o.end_block < nb ? 1 : -1;
     po.trunk8 = o.trunk8, po.head8 = o.head8, po.trunk4 = o.trunk4, po.mtp = o.mtp > 0;
     po.trunk4_skip = o.trunk4_skip, po.trunk4_file = o.trunk4_file;
+    po.vq_dir = o.vq_dir, po.vq_residual = o.vq_residual, po.vq_hot = o.vq_hot;
     po.head_screen = o.head8 && o.head_screen > 0;
+    if (po.head_screen) po.head_basis = o.head_basis;
     po.moe_sparse = o.moe_sparse;
     po.expert_s2 = o.moe_sparse && o.expert_s2;
     po.experts_host = po.expert_s2 ? o.experts_host : 0;
@@ -529,13 +539,14 @@ Result<StartFit> fit_start(const EngineOptions& o, const FitMemory& memory) {
     fo.max_context = o.max_context;
     fo.slots = o.slots;
     fo.mtp = o.mtp;
-    fo.mtp_prob = o.mtp_auto && o.mtp > 0;
+    fo.mtp_prob = (o.mtp_auto || adaptive_of(o)) && o.mtp > 0;
     fo.mtp_hot = o.mtp_hot;
     fo.copy = copy_max_of(o);
     fo.step_rows = step_rows_of(o);
     fo.head_screen = po.head_screen ? o.head_screen : 0;
     fo.prompt_a8 = o.trunk8 ? o.prompt_a8 : 0;   // it changes only K8 block linears
     fo.prompt_moe4 = o.prompt_moe4;
+    fo.prompt_moe8 = o.prompt_moe8 && profile::kFlash;
     fo.prompt_t4x2 = o.trunk4 != 0 && o.prompt_t4x2;   // it changes only NVFP4 block linears
     fo.kv8 = o.kv8;
     fo.moe_sparse = o.moe_sparse;
@@ -560,10 +571,17 @@ Result<StartFit> fit_start(const EngineOptions& o, const FitMemory& memory) {
     FitMemory fm = memory;
     fm.pinned = plan->pinned_bytes();
     const uint64_t free_b = o.test_gpu_free ? o.test_gpu_free : fit_free(fm);
-    const uint64_t budget = fit_budget(fm, free_b, kFitReserve);   // the plan made below pins the same
+    // keep_free_gib: what stays free in place of the fit's own reserve; with unified memory the load's staging, gone
+    // before the first request, may use half of it
+    s.kept = o.keep_free_gib >= 0 ? static_cast<uint64_t>(o.keep_free_gib * 1073741824.0) : kFitReserve + (fm.unified ? kFitUnifiedKeep : 0);
+    const uint64_t off = s.kept + (fm.unified ? fm.pinned : 0);
+    const uint64_t budget = o.keep_free_gib < 0 ? fit_budget(fm, free_b, kFitReserve) : free_b > off ? free_b - off : 0;   // the plan made below pins the same
     s.free = free_b;
-    s.kept = kFitReserve + (fm.unified ? kFitUnifiedKeep : 0);
-    uint64_t fixed = plan->device_bytes() + plan->stage_bytes();
+    const auto stage = [&] {
+        const uint64_t b = plan->stage_bytes();
+        return o.keep_free_gib >= 0 && fm.unified ? b - std::min<uint64_t>(b, s.kept / 2) : b;
+    };
+    uint64_t fixed = plan->device_bytes() + stage();
     if (auto_chunk) {   // the f16 scratch of a longer chunk: at most (kChunkLong - kChunkShort) rows x 4,096 x 2 bytes more
         const uint64_t h16_more = h16_chunk ? static_cast<uint64_t>(kChunkLong - kChunkShort) * 4096 * 2 : 0;
         const auto need_long = [&](int ctx) {
@@ -580,7 +598,7 @@ Result<StartFit> fit_start(const EngineOptions& o, const FitMemory& memory) {
                 auto p2 = make_plan(o.model_dir, po);
                 if (!p2) return std::unexpected(p2.error());
                 plan = std::move(p2);
-                fixed = plan->device_bytes() + plan->stage_bytes();
+                fixed = plan->device_bytes() + stage();
             }
             s.prompt_chunk = fo.max_chunk = kChunkLong;
         }
@@ -606,7 +624,7 @@ Result<StartFit> fit_start(const EngineOptions& o, const FitMemory& memory) {
                                                           free_b / kGiB, source, fm.pinned / kGiB);
         const std::string why = std::format("{}, {:.1f} GiB kept free; weights {:.2f} GiB with the load's staging {:.2f} GiB, "
                                             "caches {} bytes per token x {} slots, snapshots {:.2f} GiB",
-                                            mem, kept / kGiB, fixed / kGiB, plan->stage_bytes() / kGiB, per_token, o.slots,
+                                            mem, kept / kGiB, fixed / kGiB, stage() / kGiB, per_token, o.slots,
                                             static_cast<double>(Forward::snapshot_bytes(fo)) * fo.snapshots * o.slots / kGiB);
         if (fit.refuse) {
             // what the user can do about it: on Windows the share to set (the bytes in use now plus the start's)
@@ -713,6 +731,7 @@ public:
         const Sampling& s = spec.sampling;
         j->sp.temperature = s.temperature, j->sp.top_p = s.top_p, j->sp.min_p = s.min_p, j->sp.top_k = s.top_k;
         j->sp.seed = s.seed, j->sp.presence = s.pen.presence, j->sp.frequency = s.pen.frequency;
+        j->sp.noise = coupled_;
         j->sp.repetition = s.pen.repetition, j->sp.last_n = s.pen.last_n;
         j->max_tokens = spec.max_tokens;
         j->stop_ids.assign(spec.stop_ids.begin(), spec.stop_ids.end());
@@ -841,13 +860,14 @@ private:
                 std::fflush(stdout);
         if (trace_ && o_.copy > 0 && !ahead)
             std::printf("nano copy: request %llu, %d tokens in %.0f ms: %lld copy rounds (%lld drafts offered, %lld kept, %lld of them from %zu predicted tokens, "
-                        "%.1f ms a round), %lld other rounds (%.2f tokens, %.1f ms a round)\n",
+                        "%.1f ms a round), %lld other rounds (%.2f tokens, %.1f ms a round); %lld with copy tails (%lld words, %lld kept)\n",
                         static_cast<unsigned long long>(l.job->id), l.generated, f.predicted_ms, static_cast<long long>(l.copy_rounds),
                         static_cast<long long>(l.copy_offered), static_cast<long long>(l.copy_kept),
                         static_cast<long long>(l.pred_kept), l.job->prediction.size(),
                         l.copy_rounds ? l.copy_ms / static_cast<double>(l.copy_rounds) : 0.0, static_cast<long long>(l.other_rounds),
                         l.other_rounds ? static_cast<double>(l.other_tokens) / static_cast<double>(l.other_rounds) : 0.0,
-                        l.other_rounds ? l.other_ms / static_cast<double>(l.other_rounds) : 0.0),
+                        l.other_rounds ? l.other_ms / static_cast<double>(l.other_rounds) : 0.0, static_cast<long long>(l.tail_rounds),
+                        static_cast<long long>(l.tail_offered), static_cast<long long>(l.tail_kept)),
                 std::printf("nano copy views: request %llu, %zu view tokens of %d pieces (%d numbered, %d cached%s) made in %.2f ms; %lld copy rounds from them, %lld drafts kept\n",
                             static_cast<unsigned long long>(l.job->id), l.job->view_stats.tokens, l.job->view_stats.pieces,
                             l.job->view_stats.numbered, l.job->view_stats.cached, l.job->view_stats.diff ? ", diff" : "", l.job->view_ms,
@@ -1240,6 +1260,11 @@ private:
                         info.logprob = Sampler::logprobs(row_, id, info.n_top, info.top_ids.data(), info.top_logprobs.data());
                     }
                 }
+                if (dtrace_ && cand && !dlook_.empty() && !learn_.empty() && k < learn_[static_cast<size_t>(s)]) {
+                    const size_t N = drafts_.size() / static_cast<size_t>(ns), d0 = static_cast<size_t>(s) * N;
+                    if (std::equal(ids_.begin(), ids_.end(), drafts_.begin() + static_cast<std::ptrdiff_t>(d0)))
+                        trace_draft(s, k, j.sp, static_cast<uint32_t>(l.history.size()), id, dlook_[d0 + static_cast<size_t>(k)], r);
+                }
                 ids_.push_back(id);
                 infos_.push_back(info);
                 l.history.push_back(id);   // the next row's choice sees it (penalties); emit() records it for good
@@ -1296,6 +1321,29 @@ private:
                 l.mtp_q = 0.9 * l.mtp_q + 0.1 * (matched > 0 ? 1.0 : 0.0);
             } else if (W > 1) {
                 l.mtp_q = 0.9 * l.mtp_q + 0.1 * static_cast<double>(std::max(0, keep - 1)) / (W - 1);
+            }
+            if (!learn_.empty() && learn_[static_cast<size_t>(s)] > 0) {   // each made draft whose place's token is known now
+                const size_t stride = drafts_.size() / static_cast<size_t>(ns), at = static_cast<size_t>(s) * stride;
+                const int known = std::min(learn_[static_cast<size_t>(s)], static_cast<int>(ids_.size()));
+                for (int k = 0; k < known; ++k) {
+                    const bool same = ids_[static_cast<size_t>(k)] == drafts_[at + static_cast<size_t>(k)];
+                    depth_.seen(!l.device_greedy, share_[at + static_cast<size_t>(k)], same);
+                    if (!same) break;   // a copy window can go on past a refused draft: later ones were made after it
+                }
+            }
+            if (copy_tail_ && !tail_.empty() && tail_[static_cast<size_t>(s)].fed > 0) {   // the copy's words whose places' tokens are known now
+                const Tail& t = tail_[static_cast<size_t>(s)];
+                const size_t at = static_cast<size_t>(s) * (copy_buf_.size() / tail_.size()), b = static_cast<size_t>(copy_bucket(t.match + t.fed));
+                int kept = 0;
+                for (int y = 0; y <= t.len && t.fed + y < std::min(t.avail, static_cast<int>(ids_.size())); ++y) {
+                    const bool same = ids_[static_cast<size_t>(t.fed + y)] == copy_buf_[at + static_cast<size_t>(t.fed + y)];
+                    const size_t q = static_cast<size_t>(std::min(y, 3));
+                    tail_ok_[b][q] = tail_ok_[b][q] * kTailMemory + same;
+                    tail_bad_[b][q] = tail_bad_[b][q] * kTailMemory + !same;
+                    if (!same) break;
+                    kept += y < t.len;
+                }
+                if (t.len > 0) ++l.tail_rounds, l.tail_offered += t.len, l.tail_kept += kept;
             }
             if (copy_d.empty() || copy_d[static_cast<size_t>(s)] == 0) {   // a round without a copy window ends a copy run
                 if (l.run_age > 0) runs_[static_cast<size_t>(l.run_src)].observe(l.run_age);
@@ -1371,25 +1419,29 @@ private:
     // cost: every slot starts with its MTP window (1 + its MTP acceptance x drafts expected), then slot by slot the
     // width (a power of two up to its proposal) or MTP that gives the whole round the most expected tokens per ms of
     // round time (cost_ at the round's total rows). Acceptance only decides the width; the tokens are verified as ever.
-    void choose_widths(std::span<const int> who, int W) {
+    // Wc: every slot's MTP window; 0: the slots' own in wins_ (adaptive), with their expected tokens (expect_).
+    void choose_widths(std::span<const int> who, int Wc) {
         const size_t ns = who.size();
-        const int N = W - 1;
         if (rule_double_) {
             for (size_t k = 0; k < ns; ++k)
-                copy_d_[k] = avail_[k] > 0 ? doubling_width(slots_[static_cast<size_t>(who[k])], avail_[k], N) : 0;
+                copy_d_[k] = avail_[k] > 0 ? doubling_width(slots_[static_cast<size_t>(who[k])], avail_[k], (Wc > 0 ? Wc : wins_[k]) - 1) : 0;
             return;
         }
         double E = 0;
-        int R = static_cast<int>(ns) * W;
-        auto mtp_tokens = [&](const Slot& l) { return 1.0 + (N > 0 ? l.mtp_q * N : 0.0); };
-        for (size_t k = 0; k < ns; ++k) E += mtp_tokens(slots_[static_cast<size_t>(who[k])]);
+        int R = 0;
+        auto mtp_tokens = [&](size_t k) {
+            const int N = (Wc > 0 ? Wc : wins_[k]) - 1;
+            return Wc == 0 && !expect_.empty() ? expect_[k] : 1.0 + (N > 0 ? slots_[static_cast<size_t>(who[k])].mtp_q * N : 0.0);
+        };
+        for (size_t k = 0; k < ns; ++k) E += mtp_tokens(k), R += Wc > 0 ? Wc : wins_[k];
         for (size_t k = 0; k < ns; ++k) {
+            const int W = Wc > 0 ? Wc : wins_[k], N = W - 1;
             copy_d_[k] = 0;
             if (avail_[k] <= 0) continue;
             const Slot& l = slots_[static_cast<size_t>(who[k])];
             const size_t b = static_cast<size_t>(copy_bucket(l.copy_match)), src = static_cast<size_t>(l.copy_src);
             const double p = copy_kept_w_[src][b] / (copy_kept_w_[src][b] + copy_refused_w_[src][b]);
-            const double e0 = mtp_tokens(l);
+            const double e0 = mtp_tokens(k);
             // lever 15 (copy_wide): a confirmed copy is priced by the survival of copy runs, and may take a wide window
             const bool conf = wide_ > 0 && l.run_age > 0;
             const int dmax = std::min(avail_[k], conf ? copy_max_ : o_.copy);
@@ -1407,6 +1459,147 @@ private:
                 copy_d_[k] = best_d;
             }
         }
+    }
+
+    // Copy tails (adaptive depth): when the head's drafts of a round are all fed and are the words an earlier place of the
+    // text goes on with, that place's next words follow them in the window, without draft passes, while the chance that
+    // all of it is kept is worth a row. In place of the copy windows, which stand instead of the head's drafts. Replayed
+    // over 204,800 recorded places with the head's own drafts (docs/flash/README.md): +0.8 % tokens per second over them.
+    // The chance of a tail's word by the match's length (buckets as copy_bucket) and by its place, 0, 1, 2, 3+; learnt.
+    struct Tail {
+        int match = 0;   // the earlier place's match length at the round's start, 0: none
+        int avail = 0;   // its words in copy_buf_
+        int fed = 0;     // the head's drafts before the tail; -1: they are not the copy's words, or not all worth a row
+        int len = 0;     // the tail's words in the window
+    };
+    static constexpr int kTailFrom = 4;             // match + drafts, at least
+    static constexpr double kTailCertain = 0.94;    // no more draft passes for a slot whose copy is kept with this chance
+    double tail_chance(int match, int y) const {
+        const size_t b = static_cast<size_t>(copy_bucket(match)), q = static_cast<size_t>(std::min(y, 3));
+        return tail_ok_[b][q] / (tail_ok_[b][q] + tail_bad_[b][q]);
+    }
+    // whether slot k's first `made` drafts are the copy's words, and enough of them
+    bool tail_agrees(size_t k, int made) const {
+        const Tail& t = tail_[k];
+        if (t.match <= 0 || made >= t.avail || t.match + made < kTailFrom) return false;
+        const size_t N = drafts_.size() / tail_.size(), cw = copy_buf_.size() / tail_.size();
+        for (int j = 0; j < made; ++j)
+            if (drafts_[k * N + static_cast<size_t>(j)] != copy_buf_[k * cw + static_cast<size_t>(j)]) return false;
+        return true;
+    }
+    // A slot's tail behind `fed` drafts kept with chance c, at most `room` words. Windows of 1 to 8, 12 and 16 rows (a
+    // decode graph per number of rows).
+    int tail_length(const Tail& t, int fed, double c, int room, int ns) const {
+        const double need = depth_.rate(ns) * depth_.row_ms();
+        int x = 0;
+        for (const int most = std::min({t.avail - fed, 15 - fed, room}); x < most; ++x) {
+            c *= tail_chance(t.match + fed, x);
+            if (c < need) break;
+        }
+        const int W = 1 + fed + x;
+        return W > 16 ? 15 - fed : W > 12 && W < 16 ? 11 - fed : W > 8 && W < 12 ? 7 - fed : x;
+    }
+
+    // Adaptive depth: the drafts of a round, a pass at a time while another one pays (draft_depth.h). Drafts into drafts_
+    // and their shares into share_ (N places per slot); returns the drafts made per slot, -1: the pass failed. A slot with
+    // ids of the engine's own to come asks for no pass: they take the drafts' places.
+    // NIBBLER_NANO_DRAFT_TRACE=<file> (statistics, slower): per place whose drafts before it were all kept, a line
+    // "slot depth T u chosen | draft id:p ... | model id:p ..." with the draft head's and the model's likeliest tokens.
+    using Top = std::vector<std::pair<int32_t, float>>;
+    static Top best_of(std::span<const float> row, float T) {
+        Top t;
+        if (!(T > 0)) T = 1;
+        float m = -INFINITY;
+        for (const float v : row) m = std::max(m, v);
+        double sum = 0;
+        for (size_t j = 0; j < row.size(); ++j) {
+            const float d = (row[j] - m) / T;
+            if (d < -20) continue;
+            const float e = std::exp(d);
+            sum += e;
+            if (d > -6) t.emplace_back(static_cast<int32_t>(j), e);
+        }
+        std::sort(t.begin(), t.end(), [](const auto& a, const auto& b) { return a.second > b.second || (a.second == b.second && a.first < b.first); });
+        if (t.size() > 12) t.resize(12);
+        for (auto& [id, p] : t) p = static_cast<float>(p / sum);
+        return t;
+    }
+    void trace_draft(int slot, int depth, const SampleParams& sp, uint32_t at, int32_t chosen, const Top& d, int row) {
+        const auto& h = cand_.head(row);
+        if (d.empty() || h.count < 0 || h.count > kCandCap) return;
+        Top m;
+        double sum = 0;
+        for (int j = 0; j < h.count; ++j) {
+            const float e = std::exp((cand_.vals(row)[j] - h.max) / sp.temperature);
+            sum += e, m.emplace_back(cand_.ids(row)[j], e);
+        }
+        std::sort(m.begin(), m.end(), [](const auto& a, const auto& b) { return a.second > b.second || (a.second == b.second && a.first < b.first); });
+        if (m.size() > 12) m.resize(12);
+        std::fprintf(dtrace_, "%d %d %.2f %.6f %d |", slot, depth, sp.temperature, Sampler::uniform(sp.seed, at), chosen);
+        for (const auto& [id, p] : d) std::fprintf(dtrace_, " %d:%.4f", id, p);
+        std::fprintf(dtrace_, " |");
+        for (const auto& [id, p] : m) std::fprintf(dtrace_, " %d:%.4f", id, p / sum);
+        std::fprintf(dtrace_, "\n");
+    }
+    int draft_adaptive(std::span<const int> who, std::span<const int32_t> ids, int N) {
+        const int ns = static_cast<int>(who.size());
+        share_.assign(static_cast<size_t>(ns) * static_cast<size_t>(N), 0.0f);
+        Clock::time_point pass;
+        bool timed = false;
+        int n_made = 1;                  // drafts per slot: the rule weighs the slots together, so they all go on or none does
+        bool on = false;
+        const long long c0 = F_->graph_stats().captures;
+        auto more = [&](int i, int k, float) {
+            if (i > 0) return on;
+            const int made = k + 1;
+            if (timed && F_->graph_stats().captures == c0) depth_.draft_took(ms_between(pass, Clock::now()));
+            double sum = 0;
+            for (int k = 0; k < ns; ++k) {
+                const Slot& l = slots_[static_cast<size_t>(who[static_cast<size_t>(k)])];
+                double kept = 1;
+                const float* q = share_.data() + static_cast<size_t>(k) * static_cast<size_t>(N);
+                if (copy_tail_ && l.forced_left() == 0 && tail_agrees(static_cast<size_t>(k), made) &&
+                    tail_chance(tail_[static_cast<size_t>(k)].match + made, 0) >= kTailCertain)
+                    continue;   // its copy goes on without the head
+                if (l.forced_left() == 0 && depth_.feed(!l.device_greedy, q, made, ns, &kept) == made)
+                    sum += depth_.worth(!l.device_greedy, made, kept, ns);
+            }
+            timed = true, pass = Clock::now();
+            on = depth_.more(sum, ns);
+            if (on) n_made = made + 1;
+            return on;
+        };
+        std::function<int(int, int, const float*, int, float*)> pick;
+        bool any_sampled = false;
+        for (int i : who) any_sampled = any_sampled || !slots_[static_cast<size_t>(i)].device_greedy;
+        if (dtrace_ || (coupled_ && any_sampled)) {
+            if (dtrace_) dlook_.assign(static_cast<size_t>(ns) * static_cast<size_t>(N), {});
+            pick = [&](int i, int k, const float* row, int cols, float* share) -> int {
+                const Slot& l = slots_[static_cast<size_t>(who[static_cast<size_t>(i)])];
+                if (l.device_greedy && !dtrace_) return -1;
+                if (dro_.size() != static_cast<size_t>(cols)) {   // page-locked: the copy is then one DMA
+                    if (!dro_.empty()) cudaHostUnregister(dro_.data());
+                    dro_.assign(static_cast<size_t>(cols), 0.0f);
+                    cudaHostRegister(dro_.data(), dro_.size() * 4, cudaHostRegisterDefault);
+                }
+                if (cudaMemcpy(dro_.data(), row, dro_.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return -1;
+                if (dtrace_) {   // the draft's best candidates, for trace_draft()
+                    const auto hot = F_->hot_ids();
+                    auto& top = dlook_[static_cast<size_t>(i * N + k)];
+                    top = best_of(dro_, l.job->sp.temperature);
+                    if (!hot.empty())
+                        for (auto& t : top) t.first = hot[static_cast<size_t>(t.first)];
+                }
+                if (l.device_greedy || !coupled_) return -1;
+                // the noise choose_and_emit() will add in the draft's place, on the head's row
+                return sampler_.draft(dro_, F_->hot_ids(), l.job->sp, static_cast<uint32_t>(l.history.size()) + static_cast<uint32_t>(k), share);
+            };
+        }
+        if (!F_->draft(who, ids, N, drafts_, share_, more, {}, pick)) return -1;
+        if (timed && n_made == N && F_->graph_stats().captures == c0) depth_.draft_took(ms_between(pass, Clock::now()));
+        for (int k = 0; k < ns; ++k)
+            for (int j = 0; j < n_made; ++j) depth_.made(j, share_[static_cast<size_t>(k * N + j)]);
+        return n_made;
     }
 
     // Lever 56 (mtp_auto). A round's drafts are chosen pass by pass inside Forward::draft (depth_more is its `more`),
@@ -2384,6 +2577,77 @@ private:
         end_.assign(static_cast<size_t>(o_.slots), KeptEnd{});
         // without them every sampled row is read whole (slow, not wrong): say so and go on. NIBBLER_SAMPLE_HOST=1: the
         // whole rows on purpose (the old path, to compare: with top_p = 1 both choose the same tokens)
+        // NIBBLER_NANO_ROUTER=<file>: how often and with what weight each expert is chosen (statistics, slower steps):
+        // u64 count, f64 sum of weights, per [MoE layer][expert]; rewritten every 20 s of work at most.
+        if (const char* path = std::getenv("NIBBLER_NANO_ROUTER"); path && *path) {
+            struct Use {
+                std::vector<uint64_t> count = std::vector<uint64_t>(static_cast<size_t>(kMoeLayers) * kExperts);
+                std::vector<double> weight = std::vector<double>(static_cast<size_t>(kMoeLayers) * kExperts);
+                std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+            };
+            F_->probe.router = [use = std::make_shared<Use>(), file = std::string(path)](int moe, int, int n, const int32_t* ids, const float* wts) {
+                if (moe >= kMoeLayers) return;
+                for (int i = 0; i < n * kExpertsPerToken; ++i) {
+                    if (ids[i] < 0 || ids[i] >= kExperts) continue;
+                    const size_t at = static_cast<size_t>(moe) * kExperts + static_cast<size_t>(ids[i]);
+                    ++use->count[at], use->weight[at] += wts[i];
+                }
+                const auto now = std::chrono::steady_clock::now();
+                if (moe != kMoeLayers - 1 || now - use->last < std::chrono::seconds(20)) return;
+                use->last = now;
+                if (std::FILE* f = std::fopen(file.c_str(), "wb")) {
+                    std::fwrite(use->count.data(), 8, use->count.size(), f);
+                    std::fwrite(use->weight.data(), 8, use->weight.size(), f);
+                    std::fclose(f);
+                }
+            };
+        }
+        // NIBBLER_NANO_STATES=<file>[:block,block,..] (research: what a draft head could read besides h; slow steps): per
+        // prompt chunk int32 first position, rows, vectors per row; then vector by vector [rows][kDim] BF16: the mixer
+        // input of the blocks (6, 26, 42) and the three streams before the final read.
+        if (const char* arg = std::getenv("NIBBLER_NANO_STATES"); arg && *arg) {
+            struct States {
+                std::FILE* f = nullptr;
+                std::vector<int> blocks;
+                std::vector<uint16_t> buf;
+                const uint16_t* R = nullptr;
+                int p0 = 0, n = 0, block = 0;
+                size_t at = 0;
+            };
+            auto st = std::make_shared<States>();
+            const std::string text(arg);
+            const size_t colon = text.find(':');
+            for (size_t i = colon; i != std::string::npos; i = text.find(',', i + 1)) st->blocks.push_back(std::atoi(text.c_str() + i + 1));
+            if (st->blocks.empty()) st->blocks = {6, 26, 42};
+            st->f = std::fopen(text.substr(0, colon).c_str(), "ab");
+            if (!st->f) return ready.set_value("NIBBLER_NANO_STATES: cannot open " + text.substr(0, colon));
+            F_->probe.streams = [st](int sub, int p0, int n, const uint16_t* R) {
+                if (sub != -1) return;
+                st->p0 = p0, st->n = n, st->R = R, st->block = 0, st->at = 0;
+                st->buf.resize((st->blocks.size() + 3) * static_cast<size_t>(n) * kDim);
+            };
+            F_->probe.input = [st, F = F_](int kind, int, int n, const uint16_t* x, int, int) {
+                if (kind != kInGdp && kind != kInDsa) return;
+                const int b = st->block++;
+                if (n != st->n || n <= 32 || std::find(st->blocks.begin(), st->blocks.end(), b) == st->blocks.end()) return;
+                const size_t k = static_cast<size_t>(n) * kDim;
+                (void)cudaStreamSynchronize(F->stream());
+                (void)cudaMemcpy(st->buf.data() + st->at, x, k * 2, cudaMemcpyDeviceToHost);
+                st->at += k;
+            };
+            F_->probe.hidden = [st](int, int n, const uint16_t*) {
+                const size_t k = static_cast<size_t>(n) * kDim;
+                if (n != st->n || n <= 32 || st->at != st->blocks.size() * k) return;   // decode steps are not written
+                std::vector<uint16_t> r(3 * k);
+                (void)cudaMemcpy(r.data(), st->R, 3 * k * 2, cudaMemcpyDeviceToHost);
+                for (size_t i = 0; i < static_cast<size_t>(n); ++i)
+                    for (size_t j = 0; j < 3; ++j) std::memcpy(st->buf.data() + st->at + (j * static_cast<size_t>(n) + i) * kDim, r.data() + (i * 3 + j) * kDim, kDim * 2);
+                const int32_t head[3] = {st->p0, n, static_cast<int32_t>(st->blocks.size()) + 3};
+                std::fwrite(head, 4, 3, st->f);
+                std::fwrite(st->buf.data(), 2, st->buf.size(), st->f);
+                std::fflush(st->f);
+            };
+        }
         if (std::getenv("NIBBLER_SAMPLE_HOST")) {
             std::printf("nano engine: NIBBLER_SAMPLE_HOST: sampled rows are read whole\n");
         } else if (cand_.alloc(step_rows_) != cudaSuccess) {
@@ -2404,10 +2668,10 @@ private:
                                              : "";
         if (o_.prompt_a8 > 0 && !o_.trunk8) std::printf("nano engine: prompt_a8 needs trunk8 (it runs K8 block linears): off\n");
         if (o_.prompt_t4x2 && !o_.trunk4) std::printf("nano engine: prompt_t4x2 needs trunk4 (it runs NVFP4 block linears): off\n");
-        const std::string h8 = !o_.head8 ? std::string() : fo.head_screen ? std::format(", head8 (screened, {} ids per row)", fo.head_screen) : ", head8";
+        const std::string h8 = !o_.head8 ? std::string() : fo.head_screen ? std::format(", head8 (screened{}, {} ids per row)", (*w)->screen.reduced() ? std::format(" in {} dimensions", (*w)->screen.m.K) : "", fo.head_screen) : ", head8";
         std::printf("nano engine: %d blocks%s%s%s%s%s%s%s%s loaded in %.1f s, GPU arena %.2f GiB, %d slots, context %d (caches %zu bytes per token%s, "
                     "%.2f GiB), prompt chunk %d, mtp %d (hot ids %d, ring %d), copy %d%s, conversation cache %s (%d snapshots per slot, %.1f MB each; stride %d)\n",
-                    (*w)->end_block(), (*w)->complete() ? "" : " (truncated model)", o_.trunk8 ? ", trunk8" : "", a8, o_.prompt_moe4 ? ", prompt_moe4" : "", h8.c_str(), t4.c_str(),
+                    (*w)->end_block(), (*w)->complete() ? "" : " (truncated model)", o_.trunk8 ? ", trunk8" : "", a8, o_.prompt_moe4 ? ", prompt_moe4" : o_.prompt_moe8 ? ", prompt_moe8" : "", h8.c_str(), t4.c_str(),
                     fo.prompt_t4x2 ? ", prompt_t4x2" : "", po.expert_s2 ? ", expert_s2" : "",
                     (*w)->stats.total_s, (*arena)->device_used() / 1073741824.0, o_.slots, o_.max_context, per_token, fo.kv8 ? (fo.moe_sparse ? ", kv8, moe_sparse" : ", kv8") : (fo.moe_sparse ? ", moe_sparse" : ""), cache_gib, o_.prompt_chunk, o_.mtp, F_->mtp_hot(), F_->hot_ring(), o_.copy,
                     wide_ == 128 ? " (wide 128)" : wide_ == 64 ? " (wide 64)" : "", o_.cache ? "on" : "off", fo.snapshots, Forward::snapshot_bytes(fo) / 1e6, o_.snap_stride);
@@ -2661,17 +2925,33 @@ private:
                         const int i = who[k];
                         Slot& l = slots_[static_cast<size_t>(i)];
                         if (l.forced_left() == 0)
-                            avail_[k] = copy_propose(l, N > 0 ? drafts_[k * N] : -1, lim(i) - F_->pos(i) - 1, n_mtp, copy_buf_.data() + k * cw);
+                            avail_[k] = copy_propose(l, N > 0 ? drafts_[k * N] : -1, lim(i) - F_->pos(i) - 1, adaptive_ && !aut ? wins_[k] - 1 : n_mtp, copy_buf_.data() + k * cw);
                     }
-                    if (o_.copy > 0) choose_widths(who, Wc);
+                    if (o_.copy > 0) choose_widths(who, adaptive_ && !aut ? 0 : Wc);
                 };
                 if (aut) depth_start(who, N);
                 const Clock::time_point d0 = Clock::now();
+                tail_.clear();
+                if (copy_tail_ && N > 0) {   // where the text went on after an earlier place like its end
+                    tail_.assign(ns, {});
+                    for (size_t k = 0; k < ns; ++k) {
+                        const Slot& l = slots_[static_cast<size_t>(who[k])];
+                        int D = std::min({static_cast<int>(cw), 15, lim(who[k]) - F_->pos(who[k]) - 1});
+                        if (l.job->max_tokens > 0) D = std::min(D, l.job->max_tokens - l.generated - 1);
+                        const CopyIndex::Match m = l.copy.find();
+                        if (l.forced_left() > 0 || D <= 0 || m.length < CopyIndex::kGram) continue;
+                        tail_[k].match = m.length, tail_[k].avail = D;
+                        l.copy.propose(m, D, copy_buf_.data() + k * cw);
+                    }
+                }
                 const long long cap0 = F_->graph_stats().captures;   // lever 86: captures before the draft and the step
-                bool ok = o_.mtp == 0 ||
-                          static_cast<bool>(aut ? F_->draft(who, ids, N, drafts_, dprob_,
-                                                            [&](int s, int k, float p) { return depth_more(who, s, k, p, plan_copies); }, dmade_)
-                                                : F_->draft(who, ids, N, drafts_));
+                int made = N;   // drafts per slot
+                bool ok = true;
+                if (o_.mtp > 0 && adaptive_ && !aut && N > 0) made = draft_adaptive(who, ids, N), ok = made >= 0;
+                else if (o_.mtp > 0)
+                    ok = static_cast<bool>(aut ? F_->draft(who, ids, N, drafts_, dprob_,
+                                                           [&](int s, int k, float p) { return depth_more(who, s, k, p, plan_copies); }, dmade_)
+                                               : F_->draft(who, ids, N, drafts_));
                 const Clock::time_point d1 = Clock::now();
                 const long long cap1 = F_->graph_stats().captures;
                 lg_draft_ms = ms_between(d0, d1);
@@ -2686,18 +2966,52 @@ private:
                     const Slot& l = slots_[static_cast<size_t>(who[k])];
                     for (size_t q = 0; q < static_cast<size_t>(N) && q < l.forced_left(); ++q) drafts_[k * N + q] = l.fq[l.fq_at + q];
                 }
+                learn_.clear(), expect_.clear();
+                if (ok && adaptive_ && !aut) {   // the drafts worth a row each; the engine's own ids always are
+                    learn_.assign(ns, 0);
+                    expect_.assign(ns, 1.0);
+                    lg_W = 1;
+                    for (size_t k = 0; k < ns; ++k) {
+                        const Slot& l = slots_[static_cast<size_t>(who[k])];
+                        int d = 0;
+                        if (l.forced_left() > 0) d = static_cast<int>(std::min(static_cast<size_t>(N), l.forced_left())), expect_[k] = 1.0 + d;
+                        else if (N > 0) d = depth_.feed(!l.device_greedy, share_.data() + k * static_cast<size_t>(N), made, static_cast<int>(ns), nullptr, &expect_[k]), learn_[k] = o_.test_drafts ? 0 : made;
+                        wins_[k] = d + 1;
+                        lg_W = std::max(lg_W, d + 1);
+                    }
+                    int rows = 0;
+                    for (const int w : wins_) rows += w;
+                    for (size_t k = 0; copy_tail_ && k < tail_.size(); ++k) {
+                        const Slot& l = slots_[static_cast<size_t>(who[k])];
+                        const int fed = wins_[k] - 1;
+                        if (fed < made || !tail_agrees(k, fed)) continue;   // a draft left out, or not the copy's word
+                        double c = 1;
+                        (void)depth_.feed(!l.device_greedy, share_.data() + k * static_cast<size_t>(N), made, static_cast<int>(ns), &c);
+                        tail_[k].fed = fed;
+                        tail_[k].len = std::max(0, tail_length(tail_[k], fed, c, step_rows_ - rows, static_cast<int>(ns)));
+                        rows += tail_[k].len;
+                    }
+                }
                 if (ok && aut) {
                     if (dpass_k_ < 0) plan_copies(1, 2);   // no callback ran (every slot at depth 1): the copies as with mtp 1
                     depth_windows(who, N);
                 } else if (ok) {
-                    plan_copies(N, W);
+                    if (!copy_tail_) plan_copies(N, W);   // adaptive_: the windows in wins_, each its own
                 }
+                bool copied = false;
                 for (size_t k = 0; ok && k < ns; ++k) {
+                    copied = copied || copy_d_[k] > 0;
                     const int32_t* d = drafts_.data() + k * N;
                     if (const int D = copy_d_[k]; D > 0) d = copy_buf_.data() + k * cw, wins_[k] = D + 1;
                     rows_.push_back(ids[k]);
                     rows_.insert(rows_.end(), d, d + (wins_[k] - 1));
                     fed_.insert(fed_.end(), d, d + (wins_[k] - 1));
+                    if (!tail_.empty() && tail_[k].len > 0) {
+                        const int32_t* t = copy_buf_.data() + k * cw + tail_[k].fed;
+                        rows_.insert(rows_.end(), t, t + tail_[k].len);
+                        fed_.insert(fed_.end(), t, t + tail_[k].len);
+                        wins_[k] += tail_[k].len;
+                    }
                     if (aut)
                         for (int q = 0; q < wins_[k] - 1; ++q) fedp_.push_back(copy_d_[k] > 0 ? 1.f : dprob_[k * N + static_cast<size_t>(q)]);
                 }
@@ -2709,19 +3023,22 @@ private:
                 if (!ok) {
                     for (int i : who) finish(i, FinishReason::error, "the forward pass failed while writing");
                 } else {
+                    const uint64_t tokens0 = emitted_;
                     std::vector<int64_t> before(ns);
                     for (size_t k = 0; k < ns; ++k) before[k] = slots_[static_cast<size_t>(who[k])].generated;
                     choose_and_emit(who, wins_, fed_, copy_d_);
+                    learn_.clear();   // the drafts were this round's
                     lg_emit_ms = ms_between(d2, Clock::now());
                     // lever 86: a round whose draft or step captured a graph is no measure of its rows (measured())
                     const bool clean = measured(cap0);
                     if (clean) cost_.add(static_cast<int>(rows_.size()), ms_between(d0, Clock::now()));
+                    // a copy round's rows and tokens say nothing about MTP's, a round that captured a graph nothing about time
+                    if (adaptive_ && !copied && F_->graph_stats().captures == cap0)
+                        depth_.round(static_cast<int>(ns), static_cast<int>(rows_.size()), lg_step_ms, ms_between(d0, Clock::now()), static_cast<int>(emitted_ - tokens0));
                     if (aut) {   // the verify step by its rows; the rate of rounds without a copy window
                         if (measured(cap1)) step_cost_.add(static_cast<int>(rows_.size()), lg_step_ms);
-                        bool copied = false;
                         int64_t gained = 0;
                         for (size_t k = 0; k < ns; ++k) {
-                            copied = copied || copy_d_[k] > 0;
                             const Slot& l = slots_[static_cast<size_t>(who[k])];
                             gained += l.job ? l.generated - before[k] : 1;
                         }
@@ -2854,6 +3171,22 @@ private:
     std::vector<int32_t> rows_, fed_, copy_buf_;      // its rows' ids, the drafts fed, the slots' copy proposals (copy each)
     std::vector<int> avail_;                          // drafts in each slot's copy proposal (0: none)
     RoundCost cost_;                                  // round time by total rows (choose_widths)
+    // adaptive MTP depth: the rule, the round's draft shares (drafts_' places), the tokens each MTP window is expected to
+    // give, and how many of a slot's drafts teach the rule (0: ids of the engine's own, or a test's drafts)
+    const bool adaptive_ = adaptive_of(o_);
+    const bool copy_tail_ = adaptive_ && !o_.mtp_auto && o_.copy > 0 && !o_.test_copy && [] {   // NIBBLER_NANO_COPY_TAIL=0: copy windows as before
+        const char* e = std::getenv("NIBBLER_NANO_COPY_TAIL");
+        return !(e && *e == '0');
+    }();
+    DraftDepth depth_{profile::kRoundBaseMs - 1.5 * profile::kDraftPassMs, profile::kRoundRowMs, profile::kDraftPassMs};
+    std::vector<float> share_;
+    // copy tails: per slot of the round; how often a tail's word was kept, by match length and place (first guess: 10 words)
+    std::vector<Tail> tail_;
+    std::array<std::array<double, 4>, kCopyBuckets> tail_ok_{{{6, 6, 6, 6}, {8, 8, 8, 8}, {9, 9, 9, 9}, {9.5, 9.5, 9.5, 9.5}, {9.8, 9.8, 9.8, 9.8}}};
+    std::array<std::array<double, 4>, kCopyBuckets> tail_bad_{{{4, 4, 4, 4}, {2, 2, 2, 2}, {1, 1, 1, 1}, {0.5, 0.5, 0.5, 0.5}, {0.2, 0.2, 0.2, 0.2}}};
+    static constexpr double kTailMemory = 1 - 1.0 / 96;
+    std::vector<double> expect_;
+    std::vector<int> learn_;
     // lever 56 (mtp_auto): acceptance tables, verify step time by total rows, a deeper draft pass by its rows (a prior
     // for one row until measured), the rate of rounds without copy windows (tokens, ms, decayed); a round's draft
     // probabilities [slots][mtp], drafts made, chance kept so far, ThinkControl slots, the pass being chosen and its
@@ -2899,6 +3232,10 @@ private:
         return a;
     }();
     const bool rule_double_ = std::getenv("NIBBLER_NANO_COPY_RULE") && std::string_view(std::getenv("NIBBLER_NANO_COPY_RULE")) == "double";
+    std::FILE* dtrace_ = std::getenv("NIBBLER_NANO_DRAFT_TRACE") ? std::fopen(std::getenv("NIBBLER_NANO_DRAFT_TRACE"), "w") : nullptr;
+    const bool coupled_ = std::getenv("NIBBLER_NANO_DRAFT_U") != nullptr;   // sampled slots' drafts drawn with the token's own u
+    std::vector<float> dro_;                 // a draft row on the host
+    std::vector<Top> dlook_;                 // dtrace_: the round's draft candidates (N places per slot)
     const bool pow2d_ = std::getenv("NIBBLER_NANO_COPY_POW2D") && std::getenv("NIBBLER_NANO_COPY_POW2D")[0] == '1';
     // lever 15: wide copy windows' rows (0 off), the most drafts a proposal holds, a step's rows at most (wide_of and
     // the others above, which fit_start sizes the step with), the copy runs seen end

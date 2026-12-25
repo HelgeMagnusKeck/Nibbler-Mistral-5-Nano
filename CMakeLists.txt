@@ -68,6 +68,12 @@ if(NIBBLER_RELEASE)
 else()
     add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-O3> $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 endif()
+# The Mistral 5 core's model (src/nano/profile.h): Nano by default, Flash 422B-A24B with this on (its own build folder:
+# the kernels are compiled for one model's sizes).
+option(NIBBLER_FLASH "Build the Mistral 5 core for Flash 422B-A24B instead of Nano 95B-A7B" OFF)
+if(NIBBLER_FLASH)
+    add_compile_definitions(FP4_FLASH=1)
+endif()
 # Exact arithmetic (design A1): no contraction of a*b+c into one rounding unless the code asks for fmaf.
 add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
 

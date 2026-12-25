@@ -41,12 +41,14 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <span>
 #include <string>
 #include <vector>
 
+#include "src/nano/profile.h"
 #include "src/nano/ctx_fit.h"
 #include "src/server/engine_api.h"
 
@@ -68,14 +70,18 @@ struct EngineOptions {
                                          // its work memory (about 1.2-1.5 GiB more), else 4,096
     int prompt_budget = 0;               // prompt rows per round while any slot writes (0: a whole chunk; option, default off)
     int slots = 4;                       // requests at once (1..32)
-    int end_block = 40;                  // < 40: a truncated model for tests (blocks 0..end_block-1, then the head)
+    int end_block = profile::kBlocks;    // fewer: a truncated model for tests (blocks 0..end_block-1, then the head)
     std::vector<int32_t> end_ids = {2};  // always stop (Nano's </s>), besides RequestSpec::stop_ids
     bool trunk8 = false;                 // the block linears as K8 int8 rows (half the bytes; option, default off)
     bool head8 = false;                  // the output head as K8
     unsigned trunk4 = 0;                 // weights.h kT4* groups of block linears as NVFP4 (option, default off; before trunk8)
     uint64_t trunk4_skip = 0;            // trunk4: blocks left out (bit b = block b; weights.h parse_blocks)
     std::string trunk4_file;             // trunk4: calibrated side file (weights.h PlanOptions::trunk4_file), empty: rounded at load
+    std::string vq_dir;                  // Flash: the hVQ experts' folder (PlanOptions::vq_dir)
+    bool vq_residual = true;             // Flash: the release's residuals (false: R13 everywhere)
+    std::filesystem::path vq_hot;        // Flash: residuals only for the experts this file marks (weights.h)
     int prompt_a8 = 0;                   // with trunk8: prompt chunks' K8 linears on int8 rows (forward.h; 1 row scales, 2 per 32 values)
+    bool prompt_moe8 = false;            // Flash: large prompt chunks' experts on E4M3 rows (forward.h; option, default off)
     bool prompt_moe4 = false;            // prompt chunks' routed experts on two-term FP4 rows (forward.h; option, default off)
     bool kv8 = false;                    // attention K|V caches in the trained FP8 form (forward.h; option, default off)
     bool moe_sparse = false;             // routed experts' w2 over the hidden units in use (forward.h; option, default off)
@@ -84,13 +90,16 @@ struct EngineOptions {
     uint64_t experts_host = 0;           // with moe_sparse and expert_s2: bytes of the least chosen routed experts' codes in
                                          // pinned mapped host memory (weights.h PlanOptions::experts_host, lever 58; option, 0 off)
     bool prompt_t4x2 = false;            // with trunk4: prompt chunks' NVFP4 block linears on two-term FP4 rows (forward.h; option, default off)
-    int mtp = 0;                        // MTP draft tokens per round (0..3; option, default off)
+    int mtp = 0;                         // MTP draft tokens per round (0..8; option, default off)
     // with mtp: the drafts per round and slot (0 .. mtp) chosen from each draft's own probability under the head
     // (lever 56: acceptance tables by probability, learned during the run, against the measured costs of a deeper draft
     // pass and a verify row at the recent rate of tokens per ms; README "Draft depth by the drafts' probability"). The
     // copy windows are chosen as with mtp 1. Tokens unchanged (option, default off)
     bool mtp_auto = false;
     int mtp_hot = 0;                     // with mtp: drafts over this many hot ids (forward.h; 0 = the whole head)
+    int mtp_depth = -1;                  // with mtp: 0 every round makes and verifies mtp drafts per slot; 1 up to mtp, as many as
+                                         // pay (draft_depth.h); -1: NIBBLER_NANO_MTP_DEPTH (fixed | auto), else the
+                                         // profile's kMtpAdaptive (Nano fixed, Flash adaptive). The tokens are the same
     int copy = 0;                        // copy drafts per round and slot at most (0 off, 2..32; option, default off):
                                          // windows of up to copy + 1 rows (slots x (max(mtp, copy) + 1) <= 288); the
                                          // widths are 4, 8, 16, 32 rows (3, 7, 15, 31 drafts: a step of 33 rows reads
@@ -99,6 +108,7 @@ struct EngineOptions {
     // 64 or 128 rows (this value at most: 0 off, 64, 128) when the copy's expected length (a survival model of the copy
     // runs seen so far) gives the round more tokens per ms. Decode-form rows, so the tokens never change (option).
     int copy_wide = 0;
+    std::string head_basis;              // head_screen in the reduced dimensions of this basis file (head_screen.h; not exact)
     // Copy views (levers 83-85, with copy): submit() makes the prompt's views (copy_views.h) with this tokenizer, on
     // the caller's thread; it must outlive the engine. Null: no views. NIBBLER_NANO_COPY_VIEWS picks them (0: none).
     const text::Tokenizer* tokenizer = nullptr;
@@ -152,6 +162,7 @@ struct EngineOptions {
     // weights that do not fit with a context of 8,192 are an error; elsewhere what cudaMemGetInfo and the share have free.
     bool ctx_strict = false;             // a context that does not fit is an error instead of a smaller one, also where
                                          // none of 8,192 fits (server --ctx-strict: clients set up for a fixed length)
+    double keep_free_gib = -1;           // memory the context fit leaves free (< 0: 0.5, with unified memory 4)
     // Levers 20 / 33 (README "One cache pool shared by all slots"; server --kv-pool): the caches are one pool for all
     // slots instead of max_context rows each. The memory the fixed caches would take (the fit's budget less weights and
     // work memory) becomes the pool; max_context is what one request may hold (n_ctx: at most what the pool holds), so a

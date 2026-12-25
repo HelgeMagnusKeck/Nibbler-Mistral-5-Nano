@@ -365,7 +365,7 @@ __global__ void __launch_bounds__(kThreads, 1) gdp_kernel(const Layer L, const i
                 if (gk == 0) {
                     const float x = g + dtb;
                     const float sp = x > 20.0f ? x : log1pf(expf(x));
-                    sm.sgate[gt][0] = expf(neg_a * sp);
+                    sm.sgate[gt][0] = expf(fmaxf(neg_a * sp, profile::kGdpLogDecayFloor));   // gdp.decay.lower_bound (profile.h)
                 } else {
                     sm.sgate[gt][gk] = sigm(g);
                 }
@@ -825,7 +825,7 @@ __global__ void __launch_bounds__(kThr, 1) split_kernel(const Layer L, const int
                     if (gk == 0) {
                         const float x = g + dtb;
                         const float sp = x > 20.0f ? x : log1pf(expf(x));
-                        sm.gate[b][gt][0] = expf(neg_a * sp);
+                        sm.gate[b][gt][0] = expf(fmaxf(neg_a * sp, profile::kGdpLogDecayFloor));
                     } else {
                         sm.gate[b][gt][gk] = sigm(g);
                     }

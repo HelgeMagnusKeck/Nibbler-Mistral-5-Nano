@@ -5,7 +5,7 @@
 // the FP8 mma with swapped operands, append without queries (L.iq null: the caches only; the long fills use it), the
 // W8A8 group codes (q8) and the A4 rows (a4) of the output against kern/prod's quantizers, then decode timings at 32K and
 // 128K context and prompt timings.
-//   kern_dsa_tests [check] [speed] [pspeed [T=n] [C=ctx] [Q=noise] [Z=1] [X=cap] [P=rows] [K=8|16]] [prof]   (none
+//   kern_dsa_tests [check] [speed] [mtp] [pspeed [T=n] [C=ctx] [Q=noise] [Z=1] [X=cap] [P=rows] [K=8|16]] [prof]   (none
 //   named: check + speed; pspeed Q: correlated selections, one indexer query for all rows + noise x a per-row one; Z=1:
 //   every row's top 2048 a tie at score 0; X: the launches' ctx_cap, P: rows per launch (the engine's form: its whole
 //   context as ctx_cap, a chunk in pieces), K: one KV format, R=T,C,X,P[,S] (repeatable): several such runs in one
@@ -97,8 +97,11 @@ float pow2_scale(float amax) {   // 2^ceil(log2(amax / 448)) from the f32 quotie
 }
 
 // ---- inputs: hash-generated on the device, downloaded for the rows a check needs ----
-constexpr int kOffQ = 0, kOffK = 4096, kOffV = 4352, kOffIk = 4608, kOffIq = 4736, kOffIw = 5248, kIn = 5252;
-constexpr int kLdIn = 5256;
+// Nano: 0, 4096, 4352, 4608, 4736, 5248, 5252 (ld 5256); Flash (32 query, 8 indexer heads): 0, 8192, 8448, 8704,
+// 8832, 9856, 9864 (ld 9864).
+constexpr int kOffQ = 0, kOffK = kQ, kOffV = kOffK + kDim, kOffIk = kOffV + kDim, kOffIq = kOffIk + kIdxDim,
+              kOffIw = kOffIq + kIq, kIn = kOffIw + kIdxHeads;
+constexpr int kLdIn = (kIn + 7) / 8 * 8;
 
 struct GenRow {
     uint32_t seed;
@@ -474,7 +477,7 @@ void check_append(const Dev& D, const HostCache& H, const RowRec& R, Acc& A) {
     for (int i = 0; i < 128; ++i) A.ik_bad += H.ikc[(size_t)p * 128 + i] != e4m3_enc(y[i] / s);
     A.ik_total += 129;
     if (p >= kTopK) {
-        for (int h = 0; h < 4; ++h) {
+        for (int h = 0; h < kIdxHeads; ++h) {
             float qa = 0;
             for (int i = 0; i < 128; ++i) qa = std::max(qa, std::fabs(rbf(R.in[kOffIq + h * 128 + i])));
             const float sq = pow2_scale(std::max(qa, 1e-10f));
@@ -506,8 +509,8 @@ void check_row(const HostCache& H, const RowRec& R, Acc& A) {
     if (n > kTopK) {
         ++A.sel_rows;
         // spec 03 4.4: I = s_k * sum_h w'[h] relu(qc_h . kc)
-        double qv[4][128];
-        for (int h = 0; h < 4; ++h)
+        double qv[kIdxHeads][128];
+        for (int h = 0; h < kIdxHeads; ++h)
             for (int i = 0; i < 128; ++i) qv[h][i] = e4m3_val(R.iq[h * 128 + i]);
         std::vector<double> ref(n);
         double big = 0;
@@ -516,7 +519,7 @@ void check_row(const HostCache& H, const RowRec& R, Acc& A) {
             double kd[128];
             for (int i = 0; i < 128; ++i) kd[i] = e4m3_val(kc[i]);
             double acc = 0;
-            for (int h = 0; h < 4; ++h) {
+            for (int h = 0; h < kIdxHeads; ++h) {
                 double d = 0;
                 for (int i = 0; i < 128; ++i) d += qv[h][i] * kd[i];
                 acc += (double)R.iw[h] * std::max(d, 0.0);
@@ -1091,6 +1094,91 @@ void speed(Dev& D) {
     CK(cudaFree(flush));
 }
 
+// The step of one sequence with MTP: rows consecutive rows at the end of a context, kDsaLayers launches in a graph with an
+// eviction read before each (every layer has its own caches: they are never warm). The eviction alone is timed the same
+// way and subtracted. decode() against prompt() on the same rows (the same bits).
+void mtp_speed(Dev& D) {
+    static const Seq T{"T", 707, 0, 0, 1, 0.1f};   // the rows' selections overlap, as neighbouring tokens' do
+    fill(D, T, 0, kDecCtx);
+    RunOpt o8;
+    o8.kvf = KvFmt::fp8;
+    fill(D, T, 0, kDecCtx, o8);
+    const size_t nflush = (size_t)12 << 20;   // 48 MB
+    float* flush = dalloc<float>(nflush);
+    CK(cudaMemset(flush, 0, nflush * 4));
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    Marks mk;
+    mk.n = 6;
+    for (auto& e : mk.ev) CK(cudaEventCreate(&e));
+    auto med = [](std::vector<float> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    constexpr int kL = fp4::profile::kDsaLayers;
+    auto evict = [&] { read_kernel<<<48 * 8, 256, 0, D.s>>>(reinterpret_cast<const float4*>(flush), nflush / 4, flush); };
+    auto timed = [&](auto&& body) {
+        cudaGraph_t g;
+        cudaGraphExec_t x;
+        CK(cudaStreamBeginCapture(D.s, cudaStreamCaptureModeThreadLocal));
+        for (int l = 0; l < kL; ++l) {
+            evict();
+            body();
+        }
+        CK(cudaStreamEndCapture(D.s, &g));
+        CK(cudaGraphInstantiate(&x, g, 0));
+        CK(cudaGraphDestroy(g));
+        std::vector<float> t;
+        for (int it = 0; it < 25; ++it) {
+            CK(cudaEventRecord(e0, D.s));
+            CK(cudaGraphLaunch(x, D.s));
+            CK(cudaEventRecord(e1, D.s));
+            CK(cudaEventSynchronize(e1));
+            float ms;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            if (it >= 5) t.push_back(ms);
+        }
+        CK(cudaGraphExecDestroy(x));
+        return med(t);
+    };
+    const float base = timed([] {});
+    std::printf("mtp (%d layers per step; the eviction reads alone %.2f ms, %.0f GB/s)\n", kL, base, kL * nflush * 4.0 / base / 1e6);
+    for (KvFmt kvf : {KvFmt::fp8, KvFmt::bf16})
+        for (int ctx : {2000, 32768, 131072})
+            for (int rows : {1, 3}) {
+                std::vector<GenRow> g(rows);
+                for (int r = 0; r < rows; ++r) {
+                    g[r] = gen_row(T, ctx - rows + r);
+                    D.rows[r] = Row{T.base, ctx - rows + r};
+                }
+                gen(D, g);
+                CK(cudaStreamSynchronize(D.s));
+                Layer Ld = make_layer(D, kvf, Fmt::f32, D.sd), Lp = make_layer(D, kvf, Fmt::f32, D.sp);
+                const float d = timed([&] { CK(decode(Ld, D.rows_d, rows, kDecCtx, D.s, true)); }) - base;
+                const float p = timed([&] { CK(prompt(Lp, D.rows_d, rows, kDecCtx, D.s, true)); }) - base;
+                std::printf("  %s ctx %6d, %d rows: decode %.3f ms per step, prompt %.3f;", kvf == KvFmt::fp8 ? "fp8 " : "bf16", ctx, rows, d, p);
+                Ld.marks = &mk;
+                std::vector<float> part[6];
+                for (int it = 0; it < 14; ++it) {
+                    evict();
+                    CK(cudaEventRecord(e0, D.s));
+                    CK(decode(Ld, D.rows_d, rows, kDecCtx, D.s, false));
+                    CK(cudaStreamSynchronize(D.s));
+                    float prev = 0;
+                    for (int i = 0; i < 6; ++i) {
+                        float ms;
+                        CK(cudaEventElapsedTime(&ms, e0, mk.ev[i]));
+                        if (it >= 4) part[i].push_back((ms - prev) * 1000);
+                        prev = ms;
+                    }
+                }
+                std::printf(" a layer's stages, us: append %.0f score %.0f filter %.0f cut %.0f attend %.0f merge %.0f\n", med(part[0]), med(part[1]),
+                            med(part[2]), med(part[3]), med(part[4]), med(part[5]));
+            }
+    CK(cudaFree(flush));
+}
+
 // Prompt timings: one layer, one chunk of T rows at the end of a context of ctx positions (caches before it filled),
 // prompt() as a whole (append, scores, selection, attention). Cold L2 by a 256 MB read before each run.
 // Engine-like options (all 0: the table above): only_t / only_ctx any T <= 8192, ctx <= 131072; cap: the launches'
@@ -1275,7 +1363,7 @@ void prof(Dev& D) {
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    bool do_check = false, do_speed = false, do_prof = false, do_pspeed = false;
+    bool do_check = false, do_speed = false, do_prof = false, do_pspeed = false, do_mtp = false;
     int pspeed_t = 0, pspeed_ctx = 0, qmode = 0;
     float qnoise = -1.0f;
     POpt po;
@@ -1285,6 +1373,7 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "speed")) do_speed = true;
         else if (!std::strcmp(argv[i], "prof")) do_prof = true;
         else if (!std::strcmp(argv[i], "pspeed")) do_pspeed = true;
+        else if (!std::strcmp(argv[i], "mtp")) do_mtp = true;
         else if (!std::strncmp(argv[i], "T=", 2)) pspeed_t = std::atoi(argv[i] + 2);
         else if (!std::strncmp(argv[i], "C=", 2)) pspeed_ctx = std::atoi(argv[i] + 2);
         else if (!std::strncmp(argv[i], "Q=", 2)) qnoise = (float)std::atof(argv[i] + 2);
@@ -1303,12 +1392,12 @@ int main(int argc, char** argv) {
             runs.push_back(v);
         }
         else {
-            std::printf("usage: kern_dsa_tests [check] [speed] [pspeed [T=n] [C=ctx] [Q=noise] [Z=1] [X=ctx_cap] [P=rows "
+            std::printf("usage: kern_dsa_tests [check] [speed] [mtp] [pspeed [T=n] [C=ctx] [Q=noise] [Z=1] [X=ctx_cap] [P=rows "
                         "per launch] [K=8|16] [R=T,C,X,P[,S] ...]] [prof]\n");
             return 1;
         }
     }
-    if (!do_check && !do_speed && !do_prof && !do_pspeed) do_check = do_speed = true;
+    if (!do_check && !do_speed && !do_prof && !do_pspeed && !do_mtp) do_check = do_speed = true;
 
     Dev D;
     D.slots = kSlots;
@@ -1430,6 +1519,7 @@ int main(int argc, char** argv) {
         checks(D);
     }
     if (do_speed) speed(D);
+    if (do_mtp) mtp_speed(D);
     if (do_pspeed && runs.empty()) pspeed(D, pspeed_t, pspeed_ctx, qnoise, qmode, po);
     for (const auto& v : runs) {
         POpt o = po;

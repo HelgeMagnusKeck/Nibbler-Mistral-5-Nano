@@ -336,8 +336,10 @@ __global__ void __launch_bounds__(kA4XThreads) a4x_kernel(const float* __restric
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
     if ((i & 31) == 0) red[i >> 5] = m;
     __syncthreads();
-    m = fmaxf(red[0], fmaxf(red[1], red[2]));
-    static_assert(kA4XThreads == 96);
+    static_assert(kA4XThreads % 32 == 0);
+    m = red[0];   // Nano: 3 warps, Flash: 6 (the same maxima in any order)
+#pragma unroll
+    for (int w = 1; w < kA4XThreads / 32; ++w) m = fmaxf(m, red[w]);
     const float u = m > 0.f ? __fdiv_rn(m, 2688.f) : 1.f;
     if (i == 0) xu[r] = u;
     kern::a4::put(v, u, xq + static_cast<size_t>(r) * kA4X, kLatent, i >> 3, true);

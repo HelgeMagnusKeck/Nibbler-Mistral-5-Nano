@@ -7,8 +7,9 @@
 // The bound. z_v = the K8 product (s_v sum_j q_vj x_j), y_v = the screen's product (scale2 sum_j c_vj x_j), x the row
 // (bf16 values; the screen reads them as f16, exact in f16's range, checked). In exact arithmetic
 // z*_v - y*_v = r_v . x with r_v = s_v q_v - w4_v, so |z*_v - y*_v| <= ||r_v|| ||x|| (Cauchy-Schwarz); each product's
-// f32 sums differ from the exact ones by at most 1e-3 sum_j |a_j| <= 1e-3 ||w|| ||x|| (3,072 additions at <= 2 ulp
-// each would be 7.3e-4). So |z_v - y_v| <= E_v X with E_v = ||r_v|| + 1e-3 (||w8_v|| + ||w4_v||) (rounded up, per id,
+// f32 sums differ from the exact ones by at most c sum_j |a_j| <= c ||w|| ||x||, c = kSumErr of head_screen.cu (1e-3
+// for Nano: 3,072 additions at <= 2 ulp each would be 7.3e-4; 2e-3 for Flash's 5,632: 1.34e-3). So |z_v - y_v| <= E_v X
+// with E_v = ||r_v|| + c (||w8_v|| + ||w4_v||) (rounded up, per id,
 // built at load) and X = max(1, ||x||) (rounded up, per row). A row's threshold is t = L - margin, L the largest exact
 // value of its 4 best screened ids (a lower bound of the row's maximum M); every id with y_v + E_v X >= t is rescored.
 // An id left out has z_v <= y_v + E_v X < t <= M - margin, so it is neither the argmax (margin 0) nor a candidate of
@@ -21,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "src/kern/prod/k8.h"
 #include "src/kern/prod/prod.h"
@@ -35,7 +37,33 @@ namespace fp4::nano {
 struct HeadScreen {
     kern::ProdMatrix m{};
     const float* bound = nullptr;   // [262144]
+    kern::ProdMatrix bx{};          // Reduced: x' = bx x (bf16 [d + kReducedPad][K]), m then [262144][d] and no bound
+    bool reduced() const { return bx.w != nullptr; }
 };
+
+// ---- Reduced (option head_basis, README "Reduced head screen"): the screen in d < K dimensions. A basis file holds the
+// head's mean row w0 and two matrices Bw, Bx ([d][K], Bw^T Bx a projection close to the identity on the model's hidden
+// rows): y_v = (Bw (w_v - w0)) . (Bx x) in NVFP4, z_v = y_v + w0 . x + an error with no useful bound (Cauchy-Schwarz lets
+// every id through). So the ids to rescore are chosen by rank: the best kReducedGreedy (margin 0), kReducedSampled / 2
+// (margin up to kReducedNear) or kReducedSampled screened ids of a row, whole bins of 1/16 below its best. A row whose left-out ids reach within kReducedSlack of its
+// threshold L - margin reads the full head. NOT exact: an id that matters can be missed when its screened rank is
+// worse; how often is measured, not proved. The choice depends on the row alone.
+inline constexpr int kReducedGreedy = 512, kReducedSampled = 2048;
+inline constexpr int kReducedBins = 1024;     // of 1/16
+inline constexpr int kReducedPad = 16;        // rows of bx behind the basis: w0, then zeros
+inline constexpr float kReducedSlack = 2.f;
+inline constexpr float kReducedNear = 3.01f;   // min-p 0.05 at temperature 1
+struct HeadBasis {
+    int d = 0;
+    std::vector<float> mean;           // [K]
+    std::vector<uint16_t> bw, bx;      // bf16 [d][K]
+};
+size_t head_reduced_bytes(int d);
+// The screen's rows of the H given ids (device; H % 16 == 0) as a matrix of their own in dst (H d 9 / 16 bytes): the
+// drafts' hot head. In stream order.
+cudaError_t head_reduced_rows(const HeadScreen& h, const int32_t* ids, int H, uint8_t* dst, kern::ProdMatrix& out, cudaStream_t s);
+// The screen of the K8 head in the basis, into region (256-byte aligned, head_reduced_bytes(d)); synchronises.
+cudaError_t head_reduced_build(const kern::K8Matrix& head, const HeadBasis& b, void* region, HeadScreen& out, cudaStream_t s);
 
 // Device bytes of the screen region (codes, scales, bounds, two words), the same for both forms.
 size_t head_screen_bytes();
@@ -68,6 +96,15 @@ cudaError_t screen_seeds(const float* y, int ldy, int n, void* scratch, int32_t*
 // at most cap; count[r] counts them all). count must be zero before (screen_prep zeroes it).
 cudaError_t screen_collect(const float* y, int ldy, int n, const float* bound, const float* xn, const float* seedz, int ldz,
                            const float* margin, int32_t* list, int cap, int32_t* count, cudaStream_t s);
+// Reduced: zeroes hist [n][kReducedBins] and count [n]; then, after the seeds' exact values, the row's ids by rank into
+// list / count (as screen_collect; count over any cap: the full head), every other y plus the row's shift xr[r][d].
+cudaError_t reduced_seed_prep(int n, int32_t* hist, int32_t* count, cudaStream_t s);
+cudaError_t reduced_pick(float* y, int ldy, int n, const int32_t* seeds, const float* seedz, int ldz, const float* margin, const float* xr, int ldr,
+                         int32_t* hist, float* best, int32_t* cut, int32_t* list, int cap, int32_t* count, cudaStream_t s);
+// A draft's choice: per row the C best of its V screened values into list [n][C] (filled up with the best), the row's
+// shift added to all of them; the caller rescores the C and takes the argmax. A draft only changes the speed.
+inline constexpr int kReducedDraft = 128;
+cudaError_t reduced_draft_pick(float* y, int ldy, int V, int n, const float* xr, int ldr, int C, int32_t* list, cudaStream_t s);
 // Rows r < n with count[r] <= cap: list[r] padded to a multiple of 16 with its first id; counts copied to out (mapped).
 cudaError_t screen_finish(int n, int32_t* list, int cap, const int32_t* count, int32_t* out, cudaStream_t s);
 

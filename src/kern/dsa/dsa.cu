@@ -214,52 +214,56 @@ __global__ void __launch_bounds__(256) append_kernel(const Layer L, const Row* r
         }
     }
 
-    if (warp == 4) {
-        // Indexer key (spec 03 4.2): bf16(wk x) -> LayerNorm (FP32, eps 1e-6, weight and bias) -> bf16 -> e4m3 with
-        // one power-of-two scale per token.
-        float x[4];
+    // Indexer jobs over the 8 warps: query heads 0 .. kIdxHeads - 1, then the key (job kIdxHeads); Nano: warps 0-3 the
+    // heads, warp 4 the key; Flash: warp 0 also the key, after head 0.
+    for (int job = warp; job <= kIdxHeads; job += 8) {
+        if (job == kIdxHeads) {
+            // Indexer key (spec 03 4.2): bf16(wk x) -> LayerNorm (FP32, eps 1e-6, weight and bias) -> bf16 -> e4m3 with
+            // one power-of-two scale per token.
+            float x[4];
 #pragma unroll
-        for (int e = 0; e < 4; ++e) x[e] = load_in(L.ik, L.in, (size_t)r * L.ld_ik + 4 * lane + e);
-        const float mu = warp_sum((x[0] + x[1]) + (x[2] + x[3])) * (1.0f / kIdxDim);
-        float d[4];
+            for (int e = 0; e < 4; ++e) x[e] = load_in(L.ik, L.in, (size_t)r * L.ld_ik + 4 * lane + e);
+            const float mu = warp_sum((x[0] + x[1]) + (x[2] + x[3])) * (1.0f / kIdxDim);
+            float d[4];
 #pragma unroll
-        for (int e = 0; e < 4; ++e) d[e] = x[e] - mu;
-        const float var = warp_sum((d[0] * d[0] + d[1] * d[1]) + (d[2] * d[2] + d[3] * d[3])) * (1.0f / kIdxDim);
-        const float rstd = 1.0f / sqrtf(var + kIdxEps);
-        float y[4];
-        float am = 0.0f;
+            for (int e = 0; e < 4; ++e) d[e] = x[e] - mu;
+            const float var = warp_sum((d[0] * d[0] + d[1] * d[1]) + (d[2] * d[2] + d[3] * d[3])) * (1.0f / kIdxDim);
+            const float rstd = 1.0f / sqrtf(var + kIdxEps);
+            float y[4];
+            float am = 0.0f;
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const int i = 4 * lane + e;
-            y[e] = bf16_round(d[e] * rstd * bf16_val(L.k_norm_w[i]) + bf16_val(L.k_norm_b[i]));
-            am = fmaxf(am, fabsf(y[e]));
-        }
-        am = warp_max(am);
-        const float s = pow2_scale(fmaxf(am, 1e-10f));
-        uint32_t w = 0;
+            for (int e = 0; e < 4; ++e) {
+                const int i = 4 * lane + e;
+                y[e] = bf16_round(d[e] * rstd * bf16_val(L.k_norm_w[i]) + bf16_val(L.k_norm_b[i]));
+                am = fmaxf(am, fabsf(y[e]));
+            }
+            am = warp_max(am);
+            const float s = pow2_scale(fmaxf(am, 1e-10f));
+            uint32_t w = 0;
 #pragma unroll
-        for (int e = 0; e < 4; ++e) w |= e4m3_code(y[e] / s) << (8 * e);
-        *reinterpret_cast<uint32_t*>(L.ikc + slot * kIdxRow + 4 * lane) = w;
-        if (lane == 0) L.iks[slot] = s;
-    } else if (warp < kIdxHeads && row.pos >= kTopK && L.iq) {
-        // Indexer query head `warp` (spec 03 4.3, FP8 form of 4.4): bf16(wq_b xq) -> e4m3 with a power-of-two scale
-        // per (token, head); the scale goes into the head weight, exact since ReLU commutes with a positive scale.
-        float x[4];
-        float am = 0.0f;
+            for (int e = 0; e < 4; ++e) w |= e4m3_code(y[e] / s) << (8 * e);
+            *reinterpret_cast<uint32_t*>(L.ikc + slot * kIdxRow + 4 * lane) = w;
+            if (lane == 0) L.iks[slot] = s;
+        } else if (row.pos >= kTopK && L.iq) {
+            // Indexer query head `job` (spec 03 4.3, FP8 form of 4.4): bf16(wq_b xq) -> e4m3 with a power-of-two scale
+            // per (token, head); the scale goes into the head weight, exact since ReLU commutes with a positive scale.
+            float x[4];
+            float am = 0.0f;
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            x[e] = load_in(L.iq, L.in, (size_t)r * L.ld_iq + warp * kIdxDim + 4 * lane + e);
-            am = fmaxf(am, fabsf(x[e]));
-        }
-        am = warp_max(am);
-        const float s = pow2_scale(fmaxf(am, 1e-10f));
-        uint32_t w = 0;
+            for (int e = 0; e < 4; ++e) {
+                x[e] = load_in(L.iq, L.in, (size_t)r * L.ld_iq + job * kIdxDim + 4 * lane + e);
+                am = fmaxf(am, fabsf(x[e]));
+            }
+            am = warp_max(am);
+            const float s = pow2_scale(fmaxf(am, 1e-10f));
+            uint32_t w = 0;
 #pragma unroll
-        for (int e = 0; e < 4; ++e) w |= e4m3_code(x[e] / s) << (8 * e);
-        *reinterpret_cast<uint32_t*>(L.sc.iq + (size_t)r * kIq + warp * kIdxDim + 4 * lane) = w;
-        if (lane == 0) {
-            const float wi = load_in(L.iw, L.in, (size_t)r * L.ld_iw + warp);
-            L.sc.iw[(size_t)r * kIdxHeads + warp] = wi * kIdxWScale * s;
+            for (int e = 0; e < 4; ++e) w |= e4m3_code(x[e] / s) << (8 * e);
+            *reinterpret_cast<uint32_t*>(L.sc.iq + (size_t)r * kIq + job * kIdxDim + 4 * lane) = w;
+            if (lane == 0) {
+                const float wi = load_in(L.iw, L.in, (size_t)r * L.ld_iw + job);
+                L.sc.iw[(size_t)r * kIdxHeads + job] = wi * kIdxWScale * s;
+            }
         }
     }
 }
@@ -494,8 +498,8 @@ __global__ void __launch_bounds__(kScoreWarps * 32, 1) score_kernel(const ScoreA
     const int p0 = S.spos[s0], p1 = S.spos[s1];
     uint32_t qa[kIdxHeads][4][4];
     float wv[2][kIdxHeads];
-    // Decode: the B operand, column g = query head g (g < 4; zero columns 4..7), words 2 s, 2 s + 1 of bytes 32 t ..
-    // 32 t + 31 for k-step s; the lane's heads 2 (t & 1), + 1 for the head sum.
+    // Decode: the B operand, column g = query head g (g < kIdxHeads; zero columns past them), words 2 s, 2 s + 1 of
+    // bytes 32 t .. 32 t + 31 for k-step s; the lane's heads 2 (t mod kIdxHeads / 2), + 1 for the head sum.
     uint4 bq[2] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0)};
     float dw0 = 0.0f, dw1 = 0.0f;
     if constexpr (MODE == kModeDecode) {
@@ -504,7 +508,8 @@ __global__ void __launch_bounds__(kScoreWarps * 32, 1) score_kernel(const ScoreA
                 const uint4* qp = reinterpret_cast<const uint4*>(a.iq + (size_t)r0 * kIq + g * kIdxDim + 32 * t);
                 bq[0] = qp[0], bq[1] = qp[1];
             }
-            dw0 = a.iw[(size_t)r0 * kIdxHeads + 2 * (t & 1)], dw1 = a.iw[(size_t)r0 * kIdxHeads + 2 * (t & 1) + 1];
+            dw0 = a.iw[(size_t)r0 * kIdxHeads + 2 * (t & (kIdxHeads / 2 - 1))],
+            dw1 = a.iw[(size_t)r0 * kIdxHeads + 2 * (t & (kIdxHeads / 2 - 1)) + 1];
         }
     } else {
         uint4 q[2][kIdxHeads][2];
@@ -584,8 +589,8 @@ __global__ void __launch_bounds__(kScoreWarps * 32, 1) score_kernel(const ScoreA
     };
 
     // Decode, one row: keys as A (16 keys x 32 dims, rows g, g + 8 from the lane's 32-byte pieces), the query heads
-    // as B. c[0], c[1] = key g, heads 2 t, 2 t + 1; c[2], c[3] = key g + 8. Lane t = 0 sums heads 0, 1 and lane t = 1
-    // adds heads 2, 3 in the same operations as the prompt epilogue (w0 x0, then fma per head, then the key scale), so
+    // as B. c[0], c[1] = key g, heads 2 t, 2 t + 1; c[2], c[3] = key g + 8. Lane t = 0 sums heads 0, 1 and each lane
+    // t < kIdxHeads / 2 adds heads 2 t, 2 t + 1 in turn, in the same operations as the prompt epilogue (w0 x0, then fma per head, then the key scale), so
     // with the products and their k order unchanged (an mma entry is the same whichever operand holds which vector;
     // checked by the tests) a score has the prompt kernel's bits.
     const int pd = S.spos[0];   // decode: the row's position (row slot 0)
@@ -605,11 +610,16 @@ __global__ void __launch_bounds__(kScoreWarps * 32, 1) score_kernel(const ScoreA
             mma_e4m3(c, ka[0][1].x, ka[1][1].x, ka[0][1].y, ka[1][1].y, bq[1].x, bq[1].y);
             mma_e4m3(c, ka[0][1].z, ka[1][1].z, ka[0][1].w, ka[1][1].w, bq[1].z, bq[1].w);
             const float x0 = fmaxf(c[0], 0.0f), x1 = fmaxf(c[1], 0.0f), x2 = fmaxf(c[2], 0.0f), x3 = fmaxf(c[3], 0.0f);
-            const float pa = fmaf(dw1, x1, dw0 * x0), pb = fmaf(dw1, x3, dw0 * x2);
-            const float qa0 = __shfl_xor_sync(kFull, pa, 1), qb0 = __shfl_xor_sync(kFull, pb, 1);
-            if (t == 1) {
-                const float sa = fmaf(dw1, x1, fmaf(dw0, x0, qa0)) * sk[m][0];
-                const float sb = fmaf(dw1, x3, fmaf(dw0, x2, qb0)) * sk[m][1];
+            // The head sum as a chain over the lanes t < kIdxHeads / 2 (heads 2 t, 2 t + 1 each), in head order.
+            float pa = fmaf(dw1, x1, dw0 * x0), pb = fmaf(dw1, x3, dw0 * x2);
+#pragma unroll
+            for (int j = 1; j < kIdxHeads / 2; ++j) {
+                const float qa0 = __shfl_up_sync(kFull, pa, 1, 4), qb0 = __shfl_up_sync(kFull, pb, 1, 4);
+                if (t == j) pa = fmaf(dw1, x1, fmaf(dw0, x0, qa0)), pb = fmaf(dw1, x3, fmaf(dw0, x2, qb0));
+            }
+            if (t == kIdxHeads / 2 - 1) {
+                const float sa = pa * sk[m][0];
+                const float sb = pb * sk[m][1];
                 float* out = a.scores + (size_t)r0 * a.ld;
                 const int kA = kt + 16 * m + g, kB = kA + 8;
                 if (kA <= pd) {
@@ -1457,6 +1467,11 @@ __global__ void __launch_bounds__(kSelThreads, 1) ycut_kernel(const PArgs a) {
 // ---------------------------------------------------------------- attention
 
 constexpr int kChunk = 32;        // keys per pipeline step; a group is two chunks
+// Heads per CTA: the 16 rows of the mma tiles. A model with more query heads (Flash: 32) runs kHeadGroups CTAs per
+// row and group (grid z), each over its own 16 heads; K and V are read once per head group.
+constexpr int kAttHeads = 16;
+constexpr int kHeadGroups = kHeads / kAttHeads;
+static_assert(kHeads % kAttHeads == 0);
 constexpr int kAttThreads = 128;
 constexpr int kPStride = 40;      // bf16 per P row (80 B: conflict-free ldmatrix)
 
@@ -1467,12 +1482,12 @@ template <int NST>
 struct AttSmem {
     uint4 K[NST][kChunk][32];
     uint4 V[NST][kChunk][32];
-    float S[kHeads][kChunk];
-    uint16_t Ph[kHeads][kPStride];
-    uint16_t Pl[kHeads][kPStride];
-    float alpha[kHeads];
-    float mg[kHeads];
-    float lg[kHeads];
+    float S[kAttHeads][kChunk];
+    uint16_t Ph[kAttHeads][kPStride];
+    uint16_t Pl[kAttHeads][kPStride];
+    float alpha[kAttHeads];
+    float mg[kAttHeads];
+    float lg[kAttHeads];
     int32_t lst[kTopK];           // the CTA's part of the row's selection (a global read per chunk stalled every issue)
 };
 
@@ -1511,7 +1526,7 @@ __device__ __forceinline__ void store_out(const AttArgs& a, int r, int i, float 
     else if (a.out) *reinterpret_cast<float2*>(a.out + (size_t)r * a.ld_out + i) = make_float2(v0, v1);
 }
 
-// Softmax attention of the 16 heads over a row's key list (its selection, or 0..pos). The list is cut into groups of
+// Softmax attention of 16 heads (h0 .. h0 + 15, h0 = 16 blockIdx.z) over a row's key list (its selection, or 0..pos). The list is cut into groups of
 // 64 keys = 2 chunks of 32; inside a group an online softmax over the chunks, groups merged in ascending order.
 // SPLIT: one CTA per group, the group state to `part` (merge_kernel finishes); else one CTA per row merging in
 // registers. Per chunk (4 warps): S = Q K^T on tensor cores (Q bf16 in registers as A, K by ldmatrix as B; warp w keys
@@ -1527,6 +1542,7 @@ __global__ void __launch_bounds__(kAttThreads, SPLIT ? 1 : 2) attend_kernel(cons
     pdl_trigger();
     pdl_wait();
     const int r = blockIdx.x;
+    const int h0 = blockIdx.z * kAttHeads;   // the CTA's first head
     const Row row = a.rows[r];
     if (row.pos < 0) return;
     const int len = min(row.pos + 1, kTopK);
@@ -1631,7 +1647,7 @@ __global__ void __launch_bounds__(kAttThreads, SPLIT ? 1 : 2) attend_kernel(cons
     // Q as A fragments: k-step s covers dims 16 s .. 16 s + 15; rows = heads.
     uint32_t qf[16][4];
     {
-        const size_t qb = (size_t)r * a.ld_q;
+        const size_t qb = (size_t)r * a.ld_q + (size_t)h0 * kDim;
 #pragma unroll
         for (int s = 0; s < 16; ++s) {
             const int d0 = 16 * s + 2 * t;
@@ -1764,10 +1780,10 @@ __global__ void __launch_bounds__(kAttThreads, SPLIT ? 1 : 2) attend_kernel(cons
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const int d = 64 * warp + 8 * j + 2 * t;
-                    *reinterpret_cast<float2*>(P + g * kDim + d) = make_float2(o[j][0], o[j][1]);
-                    *reinterpret_cast<float2*>(P + (g + 8) * kDim + d) = make_float2(o[j][2], o[j][3]);
+                    *reinterpret_cast<float2*>(P + (h0 + g) * kDim + d) = make_float2(o[j][0], o[j][1]);
+                    *reinterpret_cast<float2*>(P + (h0 + g + 8) * kDim + d) = make_float2(o[j][2], o[j][3]);
                 }
-                if (tid < kHeads) P[kQ + tid] = S.mg[tid], P[kQ + kHeads + tid] = S.lg[tid];
+                if (tid < kAttHeads) P[kQ + h0 + tid] = S.mg[tid], P[kQ + kHeads + h0 + tid] = S.lg[tid];
             } else {
                 float fa, fb, ga, gb;
                 merge_state(Ma, La, S.mg[g], S.lg[g], fa, fb);
@@ -1905,8 +1921,8 @@ __global__ void __launch_bounds__(kAttThreads, SPLIT ? 1 : 2) attend_kernel(cons
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int d = 64 * warp + 8 * j + 2 * t;
-                store_out(a, r, g * kDim + d, ot[j][0] / La, ot[j][1] / La);
-                store_out(a, r, (g + 8) * kDim + d, ot[j][2] / Lb, ot[j][3] / Lb);
+                store_out(a, r, (h0 + g) * kDim + d, ot[j][0] / La, ot[j][1] / La);
+                store_out(a, r, (h0 + g + 8) * kDim + d, ot[j][2] / Lb, ot[j][3] / Lb);
             }
         }
     }
@@ -2075,12 +2091,12 @@ cudaError_t attend(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, b
     const bool kv8 = L.kv_fmt == KvFmt::fp8;
     if (split) {
         const int gy = (std::min(ctx_cap, kTopK) + kGroup - 1) / kGroup;
-        DSA_TRY(launch(kv8 ? attend_kernel<true, true> : attend_kernel<true, false>, dim3(rows_cap, gy), kAttThreads,
+        DSA_TRY(launch(kv8 ? attend_kernel<true, true> : attend_kernel<true, false>, dim3(rows_cap, gy, kHeadGroups), kAttThreads,
                        sizeof(AttSmem<2>), s, pdl, aa));
         mark(L, mk, s);
         DSA_TRY(launch(merge_kernel, dim3(rows_cap, kHeads), kDim, 0, s, pdl, aa));
     } else {
-        DSA_TRY(launch(kv8 ? attend_kernel<false, true> : attend_kernel<false, false>, dim3(rows_cap), kAttThreads,
+        DSA_TRY(launch(kv8 ? attend_kernel<false, true> : attend_kernel<false, false>, dim3(rows_cap, 1, kHeadGroups), kAttThreads,
                        sizeof(AttSmem<1>), s, pdl, aa));
     }
     mark(L, mk, s);

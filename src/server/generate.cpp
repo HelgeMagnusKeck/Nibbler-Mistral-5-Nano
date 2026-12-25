@@ -122,7 +122,7 @@ std::string show(const json::Value& v) {
 struct Params {
     bool stream = false, include_usage = false, return_progress = false, timings_per_token = false;
     int64_t max_tokens = -1;   // -1: all the room the context leaves
-    Sampling sampling = kDefaultSampling;   // a field the request does not set keeps Mistral's recommendation
+    Sampling sampling = default_sampling();   // a field the request does not set keeps Mistral's recommendation
     bool seeded = false;
     bool logprobs = false;
     int32_t top_logprobs = 0;

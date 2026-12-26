@@ -1718,7 +1718,7 @@ Result<void> Forward::gdp_flush(int slot) {
 
 // The cluster size of every kernel in a graph, in node order. cudaGraphExecUpdate reports success but keeps the old cluster
 // size where it changed (driver 580.196.07 on a DGX Spark: 2 -> 4 runs with 2, and 4 -> none lost 2 of 6 blocks), so an
-// exec may take only a graph whose clusters are the same; tests/gpu/graph_update_tests.cu is the check.
+// exec may take only a graph whose clusters are the same; tests/nano/graph_update_tests.cu is the check.
 static std::vector<uint32_t> cluster_shape(cudaGraph_t g) {
     size_t n = 0;
     if (cudaGraphGetNodes(g, nullptr, &n) != cudaSuccess) return {};

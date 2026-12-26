@@ -62,7 +62,11 @@
 #                     lever 60's trace of every row's choices (tools/nano/expert_cache_sim.py)
 #   nano_expert_cache_test  lever 60: the expert cache's look and copy (synthetic experts, no model) checked after every
 #                     look; what they cost
+#   nano_graph_update_test  cudaGraphExecUpdate with changing cluster sizes, under forward.cpp's rule (no model);
+#                     --plain: what this driver does without it
 find_package(CUDAToolkit REQUIRED)
+add_executable(nano_graph_update_test graph_update_tests.cu)
+target_link_libraries(nano_graph_update_test PRIVATE fp4_nano)
 add_executable(nano_load_check load_check.cpp)
 target_link_libraries(nano_load_check PRIVATE fp4_nano)
 

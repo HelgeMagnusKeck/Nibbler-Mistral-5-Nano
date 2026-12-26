@@ -763,6 +763,7 @@ private:
     static constexpr size_t kPromptGraphs = 8;
     struct PromptGraph {
         size_t nodes = 0;
+        std::vector<uint32_t> clusters;   // cluster size per node: an update does not change it (forward.cpp cluster_shape)
         uint64_t used = 0;
         cudaGraphExec_t x = nullptr;
     };
@@ -771,6 +772,7 @@ private:
     bool pcap_ = false;
     Result<void> prompt_graph_launch();
     cudaGraphExec_t a4g_[3] = {};   // qgdp4: the last core + follower graph per set of core forms, updated with each launch's capture
+    std::vector<uint32_t> a4g_clusters_[3];   // their cluster sizes: an update would keep the old ones (forward.cpp cluster_shape)
     int gdp_forms(const int32_t* seqs, int P) const;
     cudaError_t gdp_core(const gdp::Layer& L, const int32_t* seqs, int P, int forms);
     // qgdp4: one GDP core launch (L with done = a4c_, P sequences at seqs) and kern/gdp's a4_follow beside it writing

@@ -1716,6 +1716,25 @@ Result<void> Forward::gdp_flush(int slot) {
     return {};
 }
 
+// The cluster size of every kernel in a graph, in node order. cudaGraphExecUpdate reports success but keeps the old cluster
+// size where it changed (driver 580.196.07 on a DGX Spark: 2 -> 4 runs with 2, and 4 -> none lost 2 of 6 blocks), so an
+// exec may take only a graph whose clusters are the same; tests/gpu/graph_update_tests.cu is the check.
+static std::vector<uint32_t> cluster_shape(cudaGraph_t g) {
+    size_t n = 0;
+    if (cudaGraphGetNodes(g, nullptr, &n) != cudaSuccess) return {};
+    std::vector<cudaGraphNode_t> nodes(n);
+    if (n && cudaGraphGetNodes(g, nodes.data(), &n) != cudaSuccess) return {};
+    std::vector<uint32_t> out(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        cudaGraphNodeType type{};
+        cudaLaunchAttributeValue v{};
+        if (cudaGraphNodeGetType(nodes[i], &type) == cudaSuccess && type == cudaGraphNodeTypeKernel &&
+            cudaGraphKernelNodeGetAttribute(nodes[i], cudaLaunchAttributeClusterDimension, &v) == cudaSuccess)
+            out[i] = v.clusterDim.x | v.clusterDim.y << 8 | v.clusterDim.z << 16;
+    }
+    return out;
+}
+
 // prompt_graph_rows (lever 94): ends the capture of a chunk's blocks and launches them. The exec of a chunk of the same
 // shape takes the new arguments (row counts, positions, places): 0.1-0.8 ms, against 1.3 ms for destroying and 1.9 ms
 // for building one. Both the update and the destruction wait for the GPU, which has nothing to do here but the embedding.
@@ -1725,9 +1744,10 @@ Result<void> Forward::prompt_graph_launch() {
     FP4_TRY(gpu::check(cudaStreamEndCapture(s_, &g), "prompt graph"));
     size_t nodes = 0;
     cudaError_t e = cudaGraphGetNodes(g, nullptr, &nodes);
+    std::vector<uint32_t> clusters = cluster_shape(g);
     PromptGraph* p = &pgraphs_[0];   // the exec of this shape, else a free or the longest unused place
     for (PromptGraph& q : pgraphs_) {
-        if (q.x && q.nodes == nodes) {
+        if (q.x && q.nodes == nodes && q.clusters == clusters) {
             p = &q;
             break;
         }
@@ -1735,7 +1755,7 @@ Result<void> Forward::prompt_graph_launch() {
     }
     if (e == cudaSuccess && p->x) {
         cudaGraphExecUpdateResultInfo info{};
-        if (p->nodes == nodes && cudaGraphExecUpdate(p->x, g, &info) == cudaSuccess) {
+        if (p->nodes == nodes && p->clusters == clusters && cudaGraphExecUpdate(p->x, g, &info) == cudaSuccess) {
             ++prompt_graph_updates;
         } else {   // as many nodes but others, or another shape's place
             (void)cudaGetLastError();
@@ -1747,7 +1767,7 @@ Result<void> Forward::prompt_graph_launch() {
         e = cudaGraphInstantiate(&p->x, g, 0);
         ++prompt_graph_builds;
     }
-    p->nodes = nodes, p->used = ++pgraph_use_;
+    p->nodes = nodes, p->clusters = std::move(clusters), p->used = ++pgraph_use_;
     cudaGraphDestroy(g);
     FP4_TRY(gpu::check(e, "prompt graph"));
     FP4_TRY(gpu::check(cudaGraphLaunch(p->x, s_), "prompt graph"));
@@ -1799,13 +1819,16 @@ Result<void> Forward::core_a4(const gdp::Layer& L, const int32_t* seqs, int P, c
     cudaGraphExec_t& gx = a4g_[forms - 1];
     if (e == cudaSuccess && gx) {
         cudaGraphExecUpdateResultInfo info{};
-        if (cudaGraphExecUpdate(gx, g, &info) != cudaSuccess) {
+        std::vector<uint32_t> clusters = cluster_shape(g);
+        const bool same = clusters == a4g_clusters_[forms - 1];   // else the update would keep the old cluster size (cluster_shape)
+        a4g_clusters_[forms - 1] = std::move(clusters);
+        if (!same || cudaGraphExecUpdate(gx, g, &info) != cudaSuccess) {
             (void)cudaGetLastError();
             cudaGraphExecDestroy(gx);
             gx = nullptr;
         }
     }
-    if (e == cudaSuccess && !gx) e = cudaGraphInstantiate(&gx, g, 0);
+    if (e == cudaSuccess && !gx) e = cudaGraphInstantiate(&gx, g, 0), a4g_clusters_[forms - 1] = cluster_shape(g);
     if (g) cudaGraphDestroy(g);
     FP4_TRY(gpu::check(e, "GDP core graph"));
     FP4_TRY(cu(cudaGraphLaunch(gx, s_), label));

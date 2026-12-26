@@ -42,7 +42,8 @@ struct A4To {
 // prompt_a8 2 (lever 67): the int8 rows of the first read's output, written by the read itself: codes q [n] rows of
 // ldq bytes (ldq >= 3072, % 16 == 0) in kern/prod's group order and the power-of-two scales s [n][96], the bytes
 // kern::prod8g_quantize gives for its bf16 rows. keep16 false: the bf16 rows are not written (no reader but the K8
-// product). A read takes an A4To or a Q8To, never both.
+// product). A read takes an A4To or a Q8To, never both. The second read's rows (router8: the shortcut read, for the
+// router and latent down) take a Q8To of their own, beside either form of the first's.
 struct Q8To {
     int8_t* q = nullptr;
     int ldq = 0;
@@ -62,14 +63,15 @@ cudaError_t embed(const uint16_t* table, const int32_t* ids, int n, uint16_t* R,
 cudaError_t media_rows(const uint64_t* rows, int n, uint16_t* R, cudaStream_t s);
 cudaError_t read(const uint16_t* R, int n, Read3 r, uint16_t* out, cudaStream_t s);
 // q[0 .. nr) (nr <= 2) in one pass over R: the bits of nr read()s. a4 / q8 (optional, at most one): q[0]'s rows also
-// as A4 rows / int8 group rows.
-cudaError_t reads(const uint16_t* R, int n, const ReadTo* q, int nr, cudaStream_t s, const A4To* a4 = nullptr, const Q8To* q8 = nullptr);
+// as A4 rows / int8 group rows; q8b (nr == 2): q[1]'s rows also as int8 group rows.
+cudaError_t reads(const uint16_t* R, int n, const ReadTo* q, int nr, cudaStream_t s, const A4To* a4 = nullptr, const Q8To* q8 = nullptr,
+                  const Q8To* q8b = nullptr);
 // u = bf16(u1) (+ bf16(u2), summed in f32: the MoE's routed + shared, 04 4.4); u2 may be null.
 cudaError_t write(uint16_t* R, int n, const float* u1, int ld1, const float* u2, int ld2, Write3 w, cudaStream_t s);
 // write() and then the reads q[0 .. nr) (nr <= 2) of the streams it made, in one pass over R (not read back): the bits
 // of write() followed by nr read()s.
 cudaError_t write_read(uint16_t* R, int n, const float* u1, int ld1, const float* u2, int ld2, Write3 w, const ReadTo* q,
-                       int nr, cudaStream_t s, const A4To* a4 = nullptr, const Q8To* q8 = nullptr);
+                       int nr, cudaStream_t s, const A4To* a4 = nullptr, const Q8To* q8 = nullptr, const Q8To* q8b = nullptr);
 
 // Sums and RMSNorms of single-stream rows of 3072 (the MTP head's glue, docs/nano/07 section 4). Per row:
 //   v = bf16(bf16(a) + bf16(b)) then bf16(v + c), every term optional (absent: no term; a lone c is used as it is);
@@ -119,6 +121,11 @@ cudaError_t argmax(const float* logits, int ld, int n, int V, int32_t* out, cuda
 // argmax, and prob[r] = the softmax probability of that largest logit over the row's V values (1 / sum exp(l - max)):
 // the MTP drafts' confidence (engine.cpp's draft depth policy). The same index as argmax().
 cudaError_t argmax_p(const float* logits, int ld, int n, int V, int32_t* out, float* prob, cudaStream_t s);
+// A launch without PDL that does nothing: it starts when everything before it on s has ended, so a PDL launch behind it
+// overlaps only this. After every cudaGraphLaunch that no stream sync follows: what a PDL launch right behind a graph
+// waits for is not documented, and a native Linux driver, unlike Windows and WSL, overlaps launches on a stream
+// (issue #8, 2026-12-26).
+cudaError_t after_graph(cudaStream_t s);
 // out[i] = bf16(x[i]) (round to nearest even) for i < count: f32 rows kept as the bf16 values a reader rounds them to.
 cudaError_t round_bf16(const float* x, size_t count, uint16_t* out, cudaStream_t s);
 

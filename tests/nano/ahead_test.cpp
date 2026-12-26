@@ -31,6 +31,8 @@
 // --trunk8 1 --prompt-a8 N --prompt-moe4 1 --moe-sparse 1 --kv8 1 --trunk4 G --prompt-t4x2 1: the prompt-row options
 // (prompt rows with other bits than decode rows): the read ahead reads every row in the prompt form, so R2 and R6 keep
 // a cold read's bits; R3, which goes on from its slot's written rows, keeps only those of the engine without it.
+// --kv-pool 1: the conversations in one pool all slots share (levers 20 / 33 and 31): the same slots, bits and counts, but
+// Y evicts nothing (X's conversation goes on a shelf).
 // Run: pwsh -File tools\gpu.ps1 -TimeoutSec 120 build\l53\bin\nano_ahead_test.exe [--models dir] [--mtp N] [options]
 #include <algorithm>
 #include <atomic>
@@ -340,7 +342,7 @@ bool engine_section(const nano::EngineOptions& base, int mtp, bool row_options) 
                       c2.ahead_used, c2.ahead_dropped));
     const CacheStatus& c = on.end;
     check(c.ahead_reads == 2 && c.ahead_cancelled == 3 && c.ahead_tokens == 32 + 102 + 16 && c.ahead_hits == 3 && c.ahead_used == 32 + 102 + 16 &&
-              c.ahead_dropped == 0 && c.evictions == 1 && off.end.evictions == 1 && c.forks == 1,
+              c.ahead_dropped == 0 && c.evictions == !base.kv_pool && off.end.evictions == !base.kv_pool && c.forks == 1,
           std::format("at the end: {} read aheads ended, {} stopped, {} tokens read (expected 150), {} used by {} requests (expected 150 by 3), "
                       "{} given up, {} evictions (Y; without the read ahead {}), {} copies; {:.1f} ms in all, longest piece {:.2f} ms",
                       c.ahead_reads, c.ahead_cancelled, c.ahead_tokens, c.ahead_used, c.ahead_hits, c.ahead_dropped, c.evictions, off.end.evictions,
@@ -422,6 +424,7 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--models") o.model_dir = argv[++i];
         else if (a == "--mtp") mtp = std::atoi(argv[++i]);
+        else if (a == "--kv-pool") o.kv_pool = std::atoi(argv[++i]) != 0, o.kv_share = 1, o.test_kv_pool = 512ull << 20;
         else if (a == "--trunk8") o.trunk8 = std::atoi(argv[++i]) != 0;
         else if (a == "--prompt-a8") o.prompt_a8 = std::atoi(argv[++i]);
         else if (a == "--prompt-moe4") o.prompt_moe4 = std::atoi(argv[++i]) != 0;

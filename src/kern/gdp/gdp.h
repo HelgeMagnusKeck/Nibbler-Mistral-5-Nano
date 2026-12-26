@@ -109,6 +109,9 @@ struct Layer {
     // when its gated-norm warp starts the next tile's (the stores have long landed, so the fence has little to wait for),
     // the last tile's at its end. Every word of the launch's rows must be 0 at its start: a4_follow sets them back.
     unsigned* done = nullptr;
+    // Prompt forms: a sequence with fewer than rows_min or more than rows_max rows is left alone (as with nrows = 0), so
+    // two launches over one table can each take their sequences (prompt, then prompt_chunked).
+    int rows_min = 0, rows_max = 0x7fffffff;
 };
 
 // One sequence of a prompt launch: rows row0 .. row0 + nrows - 1 are consecutive tokens of the sequence whose state
@@ -145,10 +148,15 @@ static_assert(sizeof(Seq) == 16);
 // prompt_split: a cluster of 2 CTAs of 320 threads per (head, sequence), each owning half the value rows of S[h]
 //         (grid 48 x max_seqs, 91,568 B dynamic shared memory per CTA). The prompt form.
 // prompt_cta: one CTA per (head, sequence), decode's kernel (grid 24 x max_seqs). For tests and comparisons.
+// prompt_chunked: the recurrence 16 tokens at a time on the tensor cores (one CTA per (head, sequence), 384 threads,
+//         77,632 B of dynamic shared memory; README "Chunked form"). Not decode's bits: f16 operands, f32 sums and
+//         state; hist is exact. A sequence's chunks start at its row0, so the values depend on where a prompt is cut.
+//         Everything else as prompt (rows of any count, q8, done, early, rows_min / rows_max).
 cudaError_t decode(const Layer& L, const int32_t* row_state, int rows_cap, cudaStream_t s, bool pdl = true);
 cudaError_t prompt(const Layer& L, const Seq* seqs, int max_seqs, cudaStream_t s, bool pdl = true);
 cudaError_t prompt_split(const Layer& L, const Seq* seqs, int max_seqs, cudaStream_t s, bool pdl = true);
 cudaError_t prompt_cta(const Layer& L, const Seq* seqs, int max_seqs, cudaStream_t s, bool pdl = true);
+cudaError_t prompt_chunked(const Layer& L, const Seq* seqs, int max_seqs, cudaStream_t s, bool pdl = true);
 cudaError_t window(const Layer& L, const Seq* seqs, int max_seqs, const int32_t* row_out, cudaStream_t s, bool pdl = true);
 
 // a4_follow (src/nano lever 47's GDP half): the A4 rows of a prompt launch's out16 rows, as kern/prod's prod_a4_quantize

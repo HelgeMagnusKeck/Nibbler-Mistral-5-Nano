@@ -266,7 +266,8 @@ Result<Plan> make_plan(const std::filesystem::path& dir, int first_block, int en
 namespace {
 
 // The trunk4 group of a block linear (after "layers.N." or "mtp_layers.0.", and mtp_linear; these are the tensors
-// trunk8 stores as K8), 0 for any other tensor (the router gate and the indexer stay BF16). gdp_sub: sublayer -> GDP.
+// trunk8 stores as K8), 0 for any other tensor (the indexer stays BF16; the router gate too, but for router8).
+// gdp_sub: sublayer -> GDP.
 unsigned trunk_group(std::string_view n, const std::vector<char>& gdp_sub) {
     int layer = -1;
     if (n == "mtp_linear.weight") return kT4Mtp;
@@ -458,12 +459,23 @@ Result<Plan> make_plan(const std::filesystem::path& dir, const PlanOptions& o) {
         p.host_experts = static_cast<int>(h);
         device_experts = d;
     }
+    if (o.experts_cache >= kExpertCodes) {
+        if (!p.host_experts) return fail("experts_cache needs experts_host: it holds copies of the experts in host memory");
+        p.cache_places = static_cast<int>(std::min<uint64_t>(o.experts_cache / kExpertCodes, static_cast<uint64_t>(p.host_experts)));
+    }
     p.r_dense = add_region(p, "weights: BF16 trunk as stored", load::Where::device, 0);
     p.r_codes = add_region(p, "weights: expert codes (fragment order)", load::Where::device, device_experts * kExpertCodes);
     if (p.host_experts) {
         p.r_hcodes = add_region(p, "host: cold routed experts' codes (lever 58)", load::Where::mapped,
                                 static_cast<uint64_t>(p.host_experts) * kExpertCodes);
-        p.r_ctab = add_region(p, "weights: routed experts' codes table (lever 58)", load::Where::device, nmoe * kExperts * sizeof(void*));
+        p.r_ctab = add_region(p, "weights: routed experts' codes table (lever 58)", load::Where::device,
+                              nmoe * kExperts * (sizeof(void*) + sizeof(uint16_t)));
+    }
+    if (p.cache_places) {
+        p.r_cache = add_region(p, "experts_cache: copies of the host experts in use (lever 60)", load::Where::device,
+                               static_cast<uint64_t>(p.cache_places) * kExpertCodes);
+        p.r_cachet = add_region(p, "experts_cache: its tables (lever 60)", load::Where::device,
+                                k::expert_cache_table_bytes(static_cast<int>(nmoe) * kExperts, p.cache_places));
     }
     if (p.expert_s2) {
         p.r_scales = add_region(p, "weights: expert scales (2-bit steps, lever 61)", load::Where::device, nmoe * kExperts * kExpertS2);
@@ -513,6 +525,7 @@ Result<Plan> make_plan(const std::filesystem::path& dir, const PlanOptions& o) {
     // 0: BF16 as stored, 1: K8, 2: NVFP4 (trunk4 before trunk8).
     auto fmt_of = [&](std::string_view n) -> int {
         if (n == "output.weight") return o.head8 ? 1 : 0;
+        if (n.ends_with(".gate.weight")) return o.trunk8 && o.router8 ? 1 : 0;
         const unsigned g = trunk_group(n, gdp_sub);
         if (!g) return 0;
         if ((t4 & g) && !t4_skipped(n)) return 2;
@@ -854,16 +867,24 @@ Result<std::unique_ptr<Weights>> load(Plan&& plan, gpu::Arena& arena, cudaStream
         }
     } event_guard{events};
     for (auto& e : events) FP4_CUDA(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
-    // experts_host: every expert slot's codes address, for the load's expert kernels and the forward pass
+    // experts_host: every expert slot's codes address, for the load's expert kernels and the forward pass, and each
+    // layer's experts with those on the host first, for a decode step's grouping
     uint8_t* const* ctab = nullptr;
     if (p.r_ctab != Plan::kNone) {
         std::vector<uint8_t*> tab(p.code_at.size());
+        std::vector<uint16_t> ord;
+        ord.reserve(tab.size());
+        for (size_t s0 = 0; s0 < tab.size(); s0 += kExperts)
+            for (const uint32_t host : {Plan::kHostCodes, 0u})
+                for (int e = 0; e < kExperts; ++e)
+                    if ((p.code_at[s0 + static_cast<size_t>(e)] & Plan::kHostCodes) == host) ord.push_back(static_cast<uint16_t>(e));
         for (size_t s = 0; s < tab.size(); ++s) {
             const uint32_t at = p.code_at[s];
             tab[s] = static_cast<uint8_t*>(p.regions[(at & Plan::kHostCodes) ? p.r_hcodes : p.r_codes].ptr) +
                      (at & ~Plan::kHostCodes) * kExpertCodes;
         }
         FP4_CUDA(cudaMemcpyAsync(p.regions[p.r_ctab].ptr, tab.data(), tab.size() * sizeof(void*), cudaMemcpyHostToDevice, stream));
+        FP4_CUDA(cudaMemcpyAsync(static_cast<uint8_t**>(p.regions[p.r_ctab].ptr) + tab.size(), ord.data(), ord.size() * 2, cudaMemcpyHostToDevice, stream));
         FP4_CUDA(cudaStreamSynchronize(stream));
         ctab = static_cast<uint8_t* const*>(p.regions[p.r_ctab].ptr);
         st.host_experts = p.host_experts;
@@ -1205,9 +1226,13 @@ Result<std::unique_ptr<Weights>> load(Plan&& plan, gpu::Arena& arena, cudaStream
         FP4_TRY(set(m.sh_w2, bf16_mat(F + "shared_experts.w2.weight", kDim, kExpertHidden)));
         const uint64_t first = static_cast<uint64_t>(el) * kExperts;
         m.codes = ctab ? nullptr : static_cast<uint8_t*>(p.regions[p.r_codes].ptr) + first * kExpertCodes;
-        if (ctab) m.ctab = ctab + first;
+        if (ctab) {
+            m.ctab = ctab + first;
+            m.ord = reinterpret_cast<const uint16_t*>(ctab + p.code_at.size()) + first;
+        }
         m.scales = static_cast<uint8_t*>(p.regions[p.r_scales].ptr) + first * kExpertScales;
         m.scale2 = static_cast<float*>(p.regions[p.r_scale2].ptr) + first * 2;
+        if (p.cache_places && el < p.moe_layers) m.cache = &W.expert_cache, m.cache_first = static_cast<int>(first);
         m.scale2_host.assign(scale2_all.begin() + static_cast<ptrdiff_t>(first * 2),
                              scale2_all.begin() + static_cast<ptrdiff_t>((first + kExperts) * 2));
         if (p.expert_s2) {
@@ -1277,6 +1302,13 @@ Result<std::unique_ptr<Weights>> load(Plan&& plan, gpu::Arena& arena, cudaStream
         FP4_TRY(set(m.attn.wo, bf16_mat(M + "attention.wo.weight", kDim, kHeads * kHeadDim)));
         FP4_TRY(indexer_w(M + "attention.", m.attn));
         FP4_TRY(moe_w(M, p.moe_layers, m.moe));
+    }
+    if (p.cache_places) {   // the codes and their table are final; the places fill as the experts are used
+        W.expert_cache = k::expert_cache_view(p.regions[p.r_cachet].ptr, static_cast<uint8_t*>(p.regions[p.r_cache].ptr),
+                                              p.expert_layers() * kExperts, p.cache_places, ctab);
+        const load::Region& hr = p.regions[p.r_hcodes];
+        FP4_CUDA(k::expert_cache_reset(W.expert_cache, static_cast<const uint8_t*>(hr.ptr), hr.bytes, stream));
+        st.cache_places = p.cache_places;
     }
     W.embed = p.first_block == 0 ? static_cast<const uint16_t*>(p.regions[p.r_embed].ptr) : nullptr;
     if (W.has_head()) {

@@ -73,6 +73,8 @@ struct EngineOptions {
     int end_block = 40;                  // < 40: a truncated model for tests (blocks 0..end_block-1, then the head)
     std::vector<int32_t> end_ids = {2};  // always stop (Nano's </s>), besides RequestSpec::stop_ids
     bool trunk8 = false;                 // the block linears as K8 int8 rows (half the bytes; option, default off)
+    bool router8 = false;                // with trunk8: the routers as K8 too, and with prompt_a8 2 prompt chunks run them and
+                                         // latent down on int8 rows (weights.h, forward.h short8; option, default off)
     bool head8 = false;                  // the output head as K8
     unsigned trunk4 = 0;                 // weights.h kT4* groups of block linears as NVFP4 (option, default off; before trunk8)
     uint64_t trunk4_skip = 0;            // trunk4: blocks left out (bit b = block b; weights.h parse_blocks)
@@ -80,18 +82,28 @@ struct EngineOptions {
     int prompt_a8 = 0;                   // with trunk8: prompt chunks' K8 linears on int8 rows (forward.h; 1 row scales, 2 per 32 values)
     bool prompt_moe4 = false;            // prompt chunks' routed experts on two-term FP4 rows (forward.h; option, default off)
     bool kv8 = false;                    // attention K|V caches in the trained FP8 form (forward.h; option, default off)
+    bool prompt_dsa8 = false;            // with kv8: prompt chunks' attention on 8-bit tensor cores (forward.h; option, default off)
     bool moe_sparse = false;             // routed experts' w2 over the hidden units in use (forward.h; option, default off)
     bool expert_s2 = true;               // with moe_sparse: the routed experts' scales as 2-bit steps (weights.h PlanOptions::
                                          // expert_s2, lever 61: the same bits, 4.6 GiB less, faster expert products); false: E4M3
     uint64_t experts_host = 0;           // with moe_sparse and expert_s2: bytes of the least chosen routed experts' codes in
                                          // pinned mapped host memory (weights.h PlanOptions::experts_host, lever 58; option, 0 off)
+    uint64_t experts_cache = 0;          // with experts_host, for a graphics card that does not hold the experts: bytes of GPU
+                                         // memory for copies of the host experts in use (weights.h PlanOptions::
+                                         // experts_cache, lever 60: the same bits; option, 0 off)
     bool prompt_t4x2 = false;            // with trunk4: prompt chunks' NVFP4 block linears on two-term FP4 rows (forward.h; option, default off)
+    bool prompt_gdpc = false;            // prompt chunks' GDP cores in chunks of 16 tokens on tensor cores (forward.h; option, default off)
     int mtp = 0;                        // MTP draft tokens per round (0..3; option, default off)
     // with mtp: the drafts per round and slot (0 .. mtp) chosen from each draft's own probability under the head
     // (lever 56: acceptance tables by probability, learned during the run, against the measured costs of a deeper draft
     // pass and a verify row at the recent rate of tokens per ms; README "Draft depth by the drafts' probability"). The
     // copy windows are chosen as with mtp 1. Tokens unchanged (option, default off)
     bool mtp_auto = false;
+    // with mtp: the drafts of sampled requests (temperature > 0) drawn from the head's own distribution and kept or
+    // refused against the model's (lever 18, README "Sampled drafts"; sample.h DraftQ). The text is distributed exactly
+    // as without drafts, and more drafts are kept, but a fixed seed gives another text than with the option off, and one
+    // that depends on where the drafts lay (option, default off). Greedy requests: the same tokens as ever.
+    bool mtp_sample = false;
     int mtp_hot = 0;                     // with mtp: drafts over this many hot ids (forward.h; 0 = the whole head)
     int copy = 0;                        // copy drafts per round and slot at most (0 off, 2..32; option, default off):
                                          // windows of up to copy + 1 rows (slots x (max(mtp, copy) + 1) <= 288); the
@@ -162,6 +174,12 @@ struct EngineOptions {
     // back (least recently used first), and a reply that finds none left ends with finish reason length. The same
     // tokens otherwise. Option, default off.
     bool kv_pool = false;
+    // Lever 31 (README "Conversations shared by all slots"), part of kv_pool with cache and snapshots: more conversations
+    // than slots are kept (at most slots x snapshots more, in the same pool and snapshot memory), any slot goes on with
+    // any of them, and a request that starts with another conversation's tokens shares its cache rows instead of copying
+    // them. 0: one conversation per slot, as without the pool. < 0: NIBBLER_NANO_KV_SHARE (0 as 0), else on. Off with
+    // slot_keep 0 (the earlier slot choice).
+    int kv_share = -1;
     // Lever 65 (README "Conversations kept across a restart"; server --kv-disk-dir, --kv-disk-gib): a folder where the
     // engine's end writes the conversations its slots hold and the next engine reads one back from when a request goes
     // on from it; the same tokens as without the restart. Empty: off, the default (it stores what users wrote). With
@@ -219,6 +237,7 @@ struct StartPlan {
     uint64_t pinned = 0;          // pinned host memory (Plan::pinned_bytes); of it the mapped tables (embedding, the
     uint64_t pinned_tables = 0;   // K8 head with the head screen, the cold experts' codes with experts_host)
     uint64_t pinned_experts = 0;  // of the tables: experts_host's cold experts' codes
+    uint64_t expert_cache = 0;    // of the weights: experts_cache's copies
     uint64_t least_need = 0;      // weights, staging, buffers and `kept` of the smallest start that goes on (the
     uint64_t asked_need = 0;      // context asked for with --ctx-strict, else at most kFitMin), and of the asked one
 };

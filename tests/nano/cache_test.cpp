@@ -44,9 +44,13 @@
 // --mtp N: the cached engines with MTP rounds (the head's cache follows; the references stay those without MTP), their
 // drafts replaced by the reference tokens with every fifth wrong, so rounds keep several rows and stop inside a window.
 // The head's own drafts (before that) must equal those of an MTP engine without cache: its cache resumed exactly.
-// --tail, or any of --trunk8 1 --prompt-a8 N --prompt-moe4 1 --moe-sparse 1 --kv8 1 --trunk4 G --prompt-t4x2 1: only
-// the tail, lever 69, exact repeat and read order sections, with those options (their requests resume from snapshots
+// --tail, or any of --trunk8 1 --prompt-a8 N --prompt-moe4 1 --moe-sparse 1 --kv8 1 --prompt-dsa8 1 --trunk4 G --prompt-t4x2 1:
+// only the tail, lever 69, exact repeat and read order sections, with those options (their requests resume from snapshots
 // only, so the prompt-row options keep the bits of a cold read there), and live_section when no prompt-row option is on.
+// --kv-pool 1: the cached engines keep their conversations in one pool that all slots share (levers 20 / 33 and 31), with
+// the default slot choice. Every check of the bits stays; a request may find more in the cache than with one
+// conversation a slot, never less; which slots, how many copies and snapshots is then nano_pool_test's to check, and
+// not run are the divergence section (its counts are of slots) and the slot choice section.
 // Run: pwsh -File tools\gpu.ps1 -TimeoutSec 120 build\nanoeng\bin\nano_cache_test.exe [--models dir] [--mtp N] [--tail ...]
 #include <algorithm>
 #include <array>
@@ -185,6 +189,10 @@ const std::vector<int32_t>* g_oracle = nullptr;
 int g_oracle_calls = 0;
 std::vector<int32_t>* g_record = nullptr;   // the head's drafts of the running request, as it made them
 
+bool g_pool = false;   // --kv-pool 1
+// the tokens a request takes from the cache: as many as expected, with the shared pool at least
+bool cached_ok(int got, int want) { return g_pool ? got >= want : got == want; }
+
 int failures = 0, checks = 0;
 void check(bool ok, const std::string& what) {
     ++checks;
@@ -312,6 +320,7 @@ bool run_part(const nano::EngineOptions& base, int mtp, Part& part) {
     nano::EngineOptions o = base;
     o.prompt_chunk = part.chunk, o.snap_stride = part.stride, o.snapshots = part.snapshots, o.mtp = 0;
     if (part.keep != -2) o.slot_keep = part.keep;
+    if (g_pool) part.slots.clear(), part.forks = part.taken = -1;
     if (part.ctx > 0) o.max_context = part.ctx;
     if (part.blocks > 0) o.end_block = part.blocks;
     const size_t N = part.reqs.size();
@@ -319,7 +328,7 @@ bool run_part(const nano::EngineOptions& base, int mtp, Part& part) {
     std::vector<std::vector<int32_t>> dref(N), drafts(N);
     {
         nano::EngineOptions r = o;
-        r.cache = false;
+        r.cache = r.kv_pool = false;
         auto e = nano::open_engine(r);
         if (!e) return std::printf("FAIL open (%s, cache off): %s\n", part.tag, e.error().message.c_str()), false;
         for (size_t k = 0; k < N; ++k) {
@@ -330,7 +339,7 @@ bool run_part(const nano::EngineOptions& base, int mtp, Part& part) {
     o.mtp = mtp;
     if (mtp > 0) {
         nano::EngineOptions r = o;
-        r.cache = false;
+        r.cache = r.kv_pool = false;
         auto e = nano::open_engine(r);
         if (!e) return std::printf("FAIL open (%s, mtp, cache off): %s\n", part.tag, e.error().message.c_str()), false;
         for (size_t k = 0; k < N; ++k) {
@@ -375,7 +384,7 @@ bool run_part(const nano::EngineOptions& base, int mtp, Part& part) {
         else
             check(same_bits(g, mtp > 0 ? mref[k] : ref[k]),
                   std::format("{}: {} ({} ids{}): the tokens and logprob bits of a fresh read", part.tag, q.name, T, paired[k] ? ", at once" : ""));
-        check(g.fin.cached_tokens == part.expect[k] && g.first.cached == part.expect[k] && g.last.processed == T,
+        check(cached_ok(g.fin.cached_tokens, part.expect[k]) && g.first.cached == g.fin.cached_tokens && g.last.processed == T,
               std::format("{}: {}: {} tokens from the cache (expected {}: {}), slot {}", part.tag, q.name, g.fin.cached_tokens, part.expect[k],
                           part.why[k], g.fin.slot));
     }
@@ -747,9 +756,9 @@ bool repeat_part(const nano::EngineOptions& base, int mtp, int chunk, int snapsh
     std::vector<std::vector<int32_t>> drafts[3];
     for (int v = 0; v < 3; ++v) {   // 0: the option on, 1: off, 2: the cache off
         nano::EngineOptions o = base;
-        o.prompt_chunk = chunk, o.snapshots = snapshots, o.snap_stride = 0, o.mtp = mtp, o.slot_keep = keep;
+        o.prompt_chunk = chunk, o.snapshots = snapshots, o.snap_stride = 0, o.mtp = mtp, o.slot_keep = g_pool ? -1 : keep;
         o.repeat = v == 0 ? 1 : 0;
-        o.cache = v != 2;
+        o.cache = v != 2, o.kv_pool = g_pool && v != 2;
         auto e = nano::open_engine(o);
         if (!e) return std::printf("FAIL open (%s, %s): %s\n", tag, v == 0 ? "on" : v == 1 ? "off" : "cache off", e.error().message.c_str()), false;
         got[v].resize(N);
@@ -794,7 +803,8 @@ bool repeat_part(const nano::EngineOptions& base, int mtp, int chunk, int snapsh
                   std::format("{}: {}: the head's {} drafts equal those of the option off ({}) and of a fresh read ({})", tag, q.name,
                               drafts[0][k].size(), drafts[1][k].size(), drafts[2][k].size()));
         const int want = q.repeat ? T : off.fin.cached_tokens;
-        check(on.fin.cached_tokens == want && on.first.cached == want && on.last.processed == T && on.last.total == T,
+        // (with the shared pool P9 finds P's conversation, whole, beside Q2's)
+        check((q.salt.empty() ? cached_ok(on.fin.cached_tokens, want) : on.fin.cached_tokens == want) && on.first.cached == on.fin.cached_tokens && on.last.processed == T && on.last.total == T,
               std::format("{}: {}: {} tokens from the cache with the option (expected {}: {}), {} without, progress {} .. {} of {}", tag, q.name,
                           on.fin.cached_tokens, want, q.repeat ? "the shortcut, the whole prompt" : "as without the option", off.fin.cached_tokens,
                           on.first.cached, on.last.processed, on.last.total));
@@ -909,7 +919,7 @@ bool order_section(const nano::EngineOptions& base, int mtp) {
     std::vector<std::vector<Got>> ref(groups.size());
     {   // references: the cache off, one request at a time
         nano::EngineOptions r = o;
-        r.cache = false;
+        r.cache = r.kv_pool = false;
         auto e = nano::open_engine(r);
         if (!e) return std::printf("FAIL open (read order, cache off): %s\n", e.error().message.c_str()), false;
         for (size_t g = 0; g < groups.size(); ++g)
@@ -1021,6 +1031,9 @@ int run(int argc, char** argv) {
     o.repeat = 1;   // exact repeats on (the default unless NIBBLER_NANO_REPEAT=0), whatever the environment says
     int mtp = 0;
     bool tail_only = false;
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::string(argv[i]) == "--kv-pool") g_pool = std::atoi(argv[i + 1]) != 0;
+    if (g_pool) o.kv_pool = true, o.kv_share = 1, o.slot_keep = -1, o.test_kv_pool = 512ull << 20;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--tail") tail_only = true;
@@ -1029,8 +1042,10 @@ int run(int argc, char** argv) {
         else if (a == "--mtp") mtp = std::atoi(argv[++i]);
         // the prompt-row options (and what they need) for the tail section, whose requests all resume from snapshots
         else if (a == "--trunk8") o.trunk8 = std::atoi(argv[++i]) != 0, tail_only = true;
+        else if (a == "--router8") o.router8 = std::atoi(argv[++i]) != 0, tail_only = true;   // with --trunk8 1
         else if (a == "--prompt-a8") o.prompt_a8 = std::atoi(argv[++i]), tail_only = true;
         else if (a == "--prompt-moe4") o.prompt_moe4 = std::atoi(argv[++i]) != 0, tail_only = true;
+        else if (a == "--prompt-dsa8") o.prompt_dsa8 = std::atoi(argv[++i]) != 0, tail_only = true;
         else if (a == "--moe-sparse") o.moe_sparse = std::atoi(argv[++i]) != 0, tail_only = true;
         else if (a == "--kv8") o.kv8 = std::atoi(argv[++i]) != 0, tail_only = true;
         else if (a == "--trunk4") o.trunk4 = static_cast<unsigned>(std::atoi(argv[++i])), tail_only = true;
@@ -1046,11 +1061,11 @@ int run(int argc, char** argv) {
         }
     };
     // prompt rows with other bits than decode rows: a conversation that goes on from the slot's own state is not exact
-    const bool row_options = o.prompt_a8 > 0 || o.prompt_moe4 || (o.trunk4 != 0 && o.prompt_t4x2);
+    const bool row_options = o.prompt_a8 > 0 || o.prompt_moe4 || o.prompt_dsa8 || (o.trunk4 != 0 && o.prompt_t4x2);
     if (tail_only) {
-        std::printf("tail and lever 69 sections only (trunk8 %d, prompt_a8 %d, prompt_moe4 %d, moe_sparse %d, kv8 %d, trunk4 %u, prompt_t4x2 %d, "
+        std::printf("tail and lever 69 sections only (trunk8 %d, prompt_a8 %d, prompt_moe4 %d, moe_sparse %d, kv8 %d, prompt_dsa8 %d, trunk4 %u, prompt_t4x2 %d, "
                     "mtp %d)\n",
-                    o.trunk8, o.prompt_a8, o.prompt_moe4, o.moe_sparse, o.kv8, o.trunk4, o.prompt_t4x2, mtp);
+                    o.trunk8, o.prompt_a8, o.prompt_moe4, o.moe_sparse, o.kv8, o.prompt_dsa8, o.trunk4, o.prompt_t4x2, mtp);
         if (!tail_section(o, mtp) || !sys_section(o, mtp) || (!row_options && !live_section(o, mtp)) || !repeat_section(o, mtp) ||
             !order_section(o, mtp))
             return 1;
@@ -1065,7 +1080,7 @@ int run(int argc, char** argv) {
     std::vector<Got> ref;
     {   // references: the cache off, every prompt read from 0; the later prompts are built from the earlier answers
         nano::EngineOptions r = o;
-        r.cache = false;
+        r.cache = r.kv_pool = false;
         auto e = nano::open_engine(r);
         if (!e) return std::printf("FAIL open (cache off): %s\n", e.error().message.c_str()), 1;
         Engine& E = **e;
@@ -1104,7 +1119,7 @@ int run(int argc, char** argv) {
     std::vector<Got> mref;   // with MTP: every prompt read from 0, the rounds the cached engines run (oracle drafts)
     if (mtp > 0) {   // the head's drafts with every prompt read from 0
         nano::EngineOptions r = o;
-        r.cache = false;
+        r.cache = r.kv_pool = false;
         auto e = nano::open_engine(r);
         if (!e) return std::printf("FAIL open (mtp, cache off): %s\n", e.error().message.c_str()), 1;
         mref.resize(reqs.size());
@@ -1135,14 +1150,15 @@ int run(int argc, char** argv) {
             const int T = static_cast<int>(q.ids.size());
             check(same_bits(g, cold(static_cast<size_t>(k))),
                   std::format("{} ({} ids{}): the tokens and logprob bits of a fresh read", q.name, T, q.salt.empty() ? "" : ", salted"));
-            check(g.fin.cached_tokens == expect[k] && g.first.cached == expect[k] && g.last.processed == T && g.last.total == T,
+            check(cached_ok(g.fin.cached_tokens, expect[k]) && g.first.cached == g.fin.cached_tokens && g.last.processed == T && g.last.total == T,
                   std::format("{}: {} tokens from the cache (expected {}), progress cached {} .. processed {} of {}, slot {}", q.name,
                               g.fin.cached_tokens, expect[k], g.first.cached, g.last.processed, g.last.total, g.fin.slot));
+            if (g_pool) continue;
             if (k == 3) slot_d = g.fin.slot;
             if (k == 4) check(g.fin.slot != slot_d, std::format("E (another prompt) in an empty slot ({}), not D's ({})", g.fin.slot, slot_d));
             if (k == 5) check(g.fin.slot == slot_d, std::format("F (D's conversation) in D's slot ({})", g.fin.slot));
         }
-        if (!divergence_section(E)) return 1;
+        if (!g_pool && !divergence_section(E)) return 1;
     }
     {
         nano::EngineOptions s = o;
@@ -1159,7 +1175,7 @@ int run(int argc, char** argv) {
         if (!ask(E, reqs[7], g)) return 1;
         if (mtp > 0) check(drafts[7] == dref[7], std::format("stride 8: X: the head's {} drafts equal those without cache", drafts[7].size()));
         check(same_bits(g, cold(7)), std::format("stride 8: X ({} ids, leaves A at 12): the tokens and logprob bits of a fresh read", reqs[7].ids.size()));
-        check(g.fin.cached_tokens == 8, std::format("stride 8: X resumed from the snapshot at 8 ({} cached)", g.fin.cached_tokens));
+        check(cached_ok(g.fin.cached_tokens, 8), std::format("stride 8: X resumed from the snapshot at 8 ({} cached)", g.fin.cached_tokens));
     }
     {   // snapshots along a long read: resumes from mid-read, fork and thinned snapshots give the tokens of a fresh read
         nano::EngineOptions s = o;
@@ -1181,13 +1197,13 @@ int run(int argc, char** argv) {
             if (!ask(E, reqs[q], g)) return 1;
             if (mtp > 0) check(drafts[q] == dref[q], std::format("long read: {}: the head's {} drafts equal those without cache", reqs[q].name, drafts[q].size()));
             check(same_bits(g, cold(q)), std::format("long read: {} ({} ids): the tokens and logprob bits of a fresh read", reqs[q].name, reqs[q].ids.size()));
-            check(g.fin.cached_tokens == expect[k],
+            check(cached_ok(g.fin.cached_tokens, expect[k]),
                   std::format("long read: {}: {} tokens from the cache (expected {}: {})", reqs[q].name, g.fin.cached_tokens, expect[k], why[k]));
         }
         const CacheStatus c = E.status().cache;
-        check(c.snapshots_thinned >= 3, std::format("long read: {} snapshots taken, {} thinned", c.snapshots_taken, c.snapshots_thinned));
+        check(g_pool || c.snapshots_thinned >= 3, std::format("long read: {} snapshots taken, {} thinned", c.snapshots_taken, c.snapshots_thinned));
     }
-    {   // the slot choice (slot_pick.h, keep 4): another conversation behind a shared part takes an empty slot instead of
+    if (!g_pool) {   // the slot choice (slot_pick.h, keep 4): another conversation behind a shared part takes an empty slot instead of
         // cutting an idle one; the idle one goes on in its own slot; a new version of it (an edit, the same end) takes it
         nano::EngineOptions s = o;
         s.snap_stride = 32;

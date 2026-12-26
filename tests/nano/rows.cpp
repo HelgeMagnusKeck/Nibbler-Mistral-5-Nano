@@ -9,8 +9,8 @@
 //      [--trunk4 gdp,dsa,dense,shared,mtp] [--mtp-hot 32768] [--bytes 0] [--rounds 0] [--prompts file] [--mk-ab 0]
 //      [--place-ab P,S[,R[,F]][/P,S[,R[,F]]..]] [--fuse-ab A,B[/A,B..]] [--side-ab 0] [--ablate-ab N] [--lazy-ab 0 [--lazy-keep 0,1]] [--dump-w2 <prefix>] [--ctalog <prefix>] [--l2probe 0]
 //      [--mtp 1] [--mtp-prob 0] [--prompts-esc 0] [--record file] [--rec-tokens 512] [--temp 0] [--seed 1000] [--costs 0]
-//      [--cost-slots 1] [--hot-extra 1024] [--hot-fresh 0] [--top2 0]
-//      [--expert-s2 1 (with --moe-sparse 1: the experts' 2-bit scales, lever 61)]
+//      [--cost-slots 1] [--hot-extra 1024] [--hot-fresh 0] [--top2 0] [--pend 1,2,4 [--pend-slots 1,8] [--pend-ctx 128] [--pend-reps 24]]
+//      [--expert-s2 1 (with --moe-sparse 1: the experts' 2-bit scales, lever 61)] [--router8 1 (the gates as K8, lever 9)]
 //      (--shapes none: no step shapes)
 // --fuse-ab: steps alternating between Forward::fuse = A and B (the fused small kernels, forward.h), timed on the GPU
 // (Forward::timer around the cached graph, a 256 MB memset queued before each step so that the host's preparation is not
@@ -46,6 +46,10 @@
 // --costs R: what the parts of a round cost (lever 56's replay): for --cost-slots S slots (default 1), every draft depth
 // d 0 .. --mtp and every keep 1 .. d + 1, R rounds of draft (pending rows = the keep before), verify window of d + 1
 // rows + argmax, accept; medians in ms, a line each ("cost ...").
+// --pend P[,P..] (lever 95): a draft of depth --mtp after P rows of every slot were kept (P pending rows of the head), for
+// each --pend-slots S, behind --pend-ctx tokens, --pend-reps drafts each; with and without Forward::dead_end (A B B A, the slots read again before
+// each): the draft's time (medians), and whether drafts, probabilities and the last pass's logits are the same bits. Then
+// the same drafts drawn as for sampled requests (lever 18: temperature 1, min-p 0.005): the time.
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -123,7 +127,7 @@ void print_bytes(const nano::Weights& W, const nano::Forward& F, int hot) {
         {"dsa in", W.dsa.empty() ? "-" : lin_fmt(W.dsa[0].in), din}, {"dsa wo", W.dsa.empty() ? "-" : lin_fmt(W.dsa[0].wo), dwo},
         {"dsa indexer products", "BF16", didx},
         {"dense w1", W.dense.empty() ? "-" : lin_fmt(W.dense[0].w1), dw1}, {"dense w2", W.dense.empty() ? "-" : lin_fmt(W.dense[0].w2), dw2},
-        {"moe router", "BF16", rt}, {"moe latent down", W.moe.empty() ? "-" : lin_fmt(W.moe[0].down), ld},
+        {"moe router", W.moe.empty() ? "-" : lin_fmt(W.moe[0].gate), rt}, {"moe latent down", W.moe.empty() ? "-" : lin_fmt(W.moe[0].down), ld},
         {"moe latent up", W.moe.empty() ? "-" : lin_fmt(W.moe[0].up), lu},
         {"shared w1", W.moe.empty() ? "-" : lin_fmt(W.moe[0].sh_w1), s1}, {"shared w2", W.moe.empty() ? "-" : lin_fmt(W.moe[0].sh_w2), s2},
         {"head (screen)", "NVFP4", screen},
@@ -155,6 +159,7 @@ int run(int argc, char** argv) {
     std::vector<int> ablates;  // also wall times with Forward::ablate set to each (forward.h: the bits), A B B A against 0
     bool sparsity = false;     // the experts' hidden rows: how many values are zero (ReLU), per value and per block
     bool moe_sparse = false;   // the option moe_sparse (weights and forward pass)
+    bool router8 = false;      // --router8 1: the gates as K8 (weights.h)
     bool expert_s2 = false;    // --expert-s2 1 (with --moe-sparse 1): the experts' 2-bit scales (weights.h, lever 61)
     std::string t4groups = "gdp,dsa,dense,shared,mtp";   // start-nano.ps1 -Best's
     int mtp_hot = 32768, rounds = 0;
@@ -179,6 +184,17 @@ int run(int argc, char** argv) {
     std::string record;
     double temp = 0;
     unsigned long long seed = 1000;
+    std::vector<int> pends, pend_slots{1};   // --pend, --pend-slots
+    int pend_ctx = 128, pend_reps = 24;
+    const auto int_list = [](const std::string& t) {
+        std::vector<int> l;
+        for (size_t p = 0; p < t.size();) {
+            l.push_back(std::atoi(t.c_str() + p));
+            const size_t q = t.find(',', p);
+            p = q == std::string::npos ? t.size() : q + 1;
+        }
+        return l;
+    };
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string a = argv[i], v = argv[i + 1];
         if (a == "--models") models = v;
@@ -196,6 +212,7 @@ int run(int argc, char** argv) {
         }
         else if (a == "--sparsity") sparsity = std::atoi(v.c_str()) != 0;
         else if (a == "--moe-sparse") moe_sparse = std::atoi(v.c_str()) != 0;
+        else if (a == "--router8") router8 = std::atoi(v.c_str()) != 0;
         else if (a == "--expert-s2") expert_s2 = std::atoi(v.c_str()) != 0;
         else if (a == "--trunk4") t4groups = v;
         else if (a == "--mtp-hot") mtp_hot = std::atoi(v.c_str());
@@ -225,6 +242,10 @@ int run(int argc, char** argv) {
         else if (a == "--cost-slots") cost_slots = std::atoi(v.c_str());
         else if (a == "--hot-extra") hot_extra = std::atoi(v.c_str());
         else if (a == "--hot-fresh") hot_fresh = std::atoi(v.c_str()) != 0;
+        else if (a == "--pend") pends = int_list(v);
+        else if (a == "--pend-slots") pend_slots = int_list(v);
+        else if (a == "--pend-ctx") pend_ctx = std::atoi(v.c_str());
+        else if (a == "--pend-reps") pend_reps = std::atoi(v.c_str());
         else if (a == "--top2") top2 = std::atoi(v.c_str()) != 0;
         else if (a == "--side-ab") sideab = std::atoi(v.c_str()) != 0;
         else if (a == "--ablate-ab") ablateab = std::atoi(v.c_str());
@@ -321,6 +342,7 @@ int run(int argc, char** argv) {
     po.h16_rows = 512;
     po.moe_sparse = moe_sparse;
     po.expert_s2 = expert_s2;
+    po.router8 = router8;
     auto plan = nano::make_plan(models, po);
     if (!plan) return std::printf("FAIL %s\n", plan.error().message.c_str()), 1;
     nano::ForwardOptions fo;
@@ -977,6 +999,96 @@ int run(int argc, char** argv) {
             }
         }
     }
+    bool pend_same = true;
+    for (const int PS : pend_slots) {
+        // drafts behind P kept rows per slot, the older ones cache-only (dead_end) or through the whole head
+        if (pends.empty()) break;
+        if (PS < 1 || PS > 8 || pend_ctx < 64 || pend_ctx > 3600) return std::printf("FAIL --pend-slots 1..8, --pend-ctx 64..3600\n"), 1;
+        const size_t pps = static_cast<size_t>(PS);
+        std::vector<int> sl(pps);
+        std::vector<std::vector<int32_t>> text(pps);   // per slot: its prompt and continuation, over and over
+        for (int i = 0; i < PS; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            sl[si] = i;
+            while (text[si].size() < 4096) {
+                text[si].insert(text[si].end(), prompts[si].begin(), prompts[si].end());
+                text[si].insert(text[si].end(), cont[si].begin(), cont[si].end());
+            }
+        }
+        const size_t cols = static_cast<size_t>(F.mtp_hot() > 0 ? F.mtp_hot() : nano::kVocab);
+        std::vector<float> lg(cols * pps);
+        nano::Sampler smp;
+        nano::SampleParams sp;
+        nano::DraftQ dq;
+        sp.temperature = 1.0f, sp.top_p = 1.0f, sp.top_k = 0, sp.min_p = 0.005f;
+        nano::CandBuffers qc;
+        if (qc.alloc(PS) != cudaSuccess) return std::printf("FAIL pinned memory\n"), 1;
+        const std::vector<float> qT(pps, sp.temperature), qrel(pps, nano::Sampler::draft_rel(sp));
+        const nano::DraftPick pick{qc, qT, qrel, [&](int, int k, std::span<const float> vals, std::span<const int32_t> ids, float m) {
+                                       return smp.draft(vals, ids, m, sp, 1000, k, dq);
+                                   }};
+        for (const int P : pends) {
+            const int R = std::min(pend_reps, (4000 - pend_ctx) / P);
+            if (P < 1 || P > 33 || P * PS > 8 * 33 || R < 4) return std::printf("FAIL --pend %d\n", P), 1;
+            std::vector<double> tm[3];
+            uint64_t dig[5] = {};
+            const long long cap0 = F.graph_stats().captures;
+            const double capms0 = F.graph_stats().capture_ms;
+            size_t free0 = 0, free1 = 0, total = 0;
+            cudaMemGetInfo(&free0, &total);
+            for (int leg = 0; leg < 5; ++leg) {   // A B B A: with the dead ends, without, without, with; then drawn drafts
+                F.dead_end = leg == 0 || leg >= 3;
+                uint64_t h = 14695981039346656037ull;
+                auto mix = [&](const void* x, size_t bytes) {
+                    const auto* b = static_cast<const uint8_t*>(x);
+                    for (size_t k = 0; k < bytes; ++k) h = (h ^ b[k]) * 1099511628211ull;
+                };
+                F.hot_reset();
+                for (int i : sl) {
+                    if (auto r = F.reset(i); !r) return std::printf("FAIL reset\n"), 1;
+                    if (auto r = F.run(i, std::span<const int32_t>(text[static_cast<size_t>(i)].data(), static_cast<size_t>(pend_ctx)), 1); !r)
+                        return std::printf("FAIL prompt: %s\n", r.error().message.c_str()), 1;
+                }
+                std::vector<int32_t> win(pps * static_cast<size_t>(P)), nx(pps), d(pps * static_cast<size_t>(mtp));
+                std::vector<float> pr(d.size());
+                for (size_t i = 0; i < pps; ++i) nx[i] = text[i][static_cast<size_t>(pend_ctx)];
+                if (auto r = F.draft(sl, nx, 0, {}); !r)   // the prompt's last row out of the head's pending ones
+                    return std::printf("FAIL draft: %s\n", r.error().message.c_str()), 1;
+                for (int rep = 0; rep < R; ++rep) {
+                    const size_t at = static_cast<size_t>(pend_ctx + rep * P);
+                    for (size_t i = 0; i < pps; ++i) {
+                        for (size_t j = 0; j < static_cast<size_t>(P); ++j) win[i * static_cast<size_t>(P) + j] = text[i][at + j];
+                        nx[i] = text[i][at + static_cast<size_t>(P)];
+                    }
+                    if (auto r = F.step(sl, win, P); !r) return std::printf("FAIL step: %s\n", r.error().message.c_str()), 1;
+                    for (int i : sl)
+                        if (auto r = F.accept(i, P); !r) return std::printf("FAIL accept: %s\n", r.error().message.c_str()), 1;
+                    if (cudaStreamSynchronize(F.stream()) != cudaSuccess) return std::printf("FAIL sync\n"), 1;
+                    const auto t0 = Clock::now();
+                    if (auto r = F.draft(sl, nx, mtp, d, mtp_prob ? std::span<float>(pr) : std::span<float>(), {}, {}, leg == 4 ? &pick : nullptr); !r)
+                        return std::printf("FAIL draft: %s\n", r.error().message.c_str()), 1;
+                    if (rep > 1) tm[leg == 4 ? 2 : F.dead_end ? 0 : 1].push_back(ms_since(t0));
+                    mix(d.data(), d.size() * 4), mix(pr.data(), pr.size() * 4);
+                    // the last pass's logits: with one pass and no dead ends the slots' rows lie behind their older rows
+                    const size_t r0 = mtp == 1 && !F.dead_end ? pps * static_cast<size_t>(P - 1) : 0;
+                    if (cudaMemcpy(lg.data(), F.logits() + r0 * cols, lg.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return std::printf("FAIL logits\n"), 1;
+                    mix(lg.data(), lg.size() * 4);
+                }
+                dig[leg] = h;
+            }
+            F.dead_end = true;
+            cudaMemGetInfo(&free1, &total);
+            const bool same = dig[0] == dig[1] && dig[0] == dig[2] && dig[0] == dig[3];
+            pend_same = pend_same && same;
+            const double a = median(tm[0]), b = median(tm[1]);
+            std::printf("pend slots %d, %2d rows each (%3d in all), depth %d, behind %d tokens: draft %.3f ms, without the dead ends %.3f (%+.3f ms); "
+                        "drafts, probabilities, logits %016llx %s; %lld graphs captured in %.1f ms, %.1f MiB; drawn %.3f ms\n",
+                        PS, P, PS * P, mtp, pend_ctx, a, b, a - b, static_cast<unsigned long long>(dig[0]), same ? "the same bits" : "DIFFER",
+                        F.graph_stats().captures - cap0, F.graph_stats().capture_ms - capms0,
+                        (static_cast<double>(free0) - static_cast<double>(free1)) / 1048576.0, median(tm[2]));
+            std::fflush(stdout);
+        }
+    }
     if (rounds > 0) {
         // greedy MTP rounds of slot 0 on each prompt: draft, verify step [t, d], keep 1 + (d taken), as the engine does
         std::vector<double> tdraft, tstep, tacc, tround;
@@ -1066,7 +1178,8 @@ int run(int argc, char** argv) {
     }
     const auto& ss = F.screen_stats();
     std::printf("screen: %lld steps, %lld rows, %lld fallback steps, %lld rescored\n", ss.steps, ss.rows, ss.fallback_steps, ss.rescored);
-    std::printf("PASS (a measurement; nothing checked but that every step ran)\n");
+    if (!pend_same) return std::printf("FAIL --pend: the drafts differ\n"), 1;
+    std::printf("PASS (a measurement; nothing checked but that every step ran%s)\n", pends.empty() ? "" : ", and --pend's bits");
     return 0;
 }
 

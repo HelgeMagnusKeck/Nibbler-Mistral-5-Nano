@@ -40,13 +40,16 @@ size_t moe_group_bytes(int max_pairs);
 MoeGroup moe_group(void* base, int max_pairs);
 
 // ids [npairs] (device, 0..511) -> the groups: one CTA counts, scans and scatters.
-cudaError_t moe_group_build(const int32_t* ids, int npairs, const MoeGroup& g, cudaStream_t s);
+// ord (decode with experts_host, lever 58; nullptr: ascending): device [512], the experts in the order they are grouped,
+// which is the order of the tiles, the slots and the products' work. No value depends on it: a pair's h and y depend on
+// the pair alone, and the combine reads y by pair.
+cudaError_t moe_group_build(const int32_t* ids, int npairs, const MoeGroup& g, cudaStream_t s, const uint16_t* ord = nullptr);
 // Decode steps (lever 1): route() and moe_group_build() of n rows in one launch, the same ids, weights and groups (the
 // pairs inside an expert's range in an order of the atomics, as moe_group_build's). A CTA per row; the last one to
 // finish groups. ticket: one device int, zero before the first launch; every launch leaves it zero (n = 1 needs none).
 // x (optional, f32 [n][768]): also x16[r][c] = f16(bf16(x[r][c])), gather_f16(x, 768, 768, nullptr, n, x16)'s value.
 cudaError_t route_group(const float* z, int n, const float* bias, int32_t* ids, float* wts, const MoeGroup& g, int* ticket, cudaStream_t s,
-                        const float* x = nullptr, uint16_t* x16 = nullptr);
+                        const float* x = nullptr, uint16_t* x16 = nullptr, const uint16_t* ord = nullptr);
 
 // a16[slot][4096] = f16(sqrelu(W1[e] x[pair / 10])) for every slot; x f16 rows [npairs / 10][768].
 cudaError_t experts_w1_grouped(const ExpertSet& e, const MoeGroup& g, const uint16_t* x, uint16_t* a16, cudaStream_t s);

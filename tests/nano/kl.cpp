@@ -6,13 +6,24 @@
 // config: [--models dir] [--trunk8] [--head8] [--trunk4 G] [--trunk4-file F] [--trunk4-skip B] [--kv8] [--mtp N] [--mtp-hot K] [--moe-sparse]
 //         [--prompt-moe4] (the prompt rows' routed experts on two-term FP4 rows: not decode's bits) [--w2a4 0] (with
 //         --moe-sparse --prompt-moe4: h f16 and w2 on f16 tiles instead of A4 rows, Forward::w2a4)
+//         [--prompt-gdpc] the texts twice in one load: first with the GDP cores' scan (what the other options give; this is
+//         what --dump writes), then with every chunk's GDP cores in chunks on tensor cores (forward.h prompt_gdpc, here
+//         from 1 row on) against each --ref and against the --dump file just written
+//         [--prompt-a8 1|2] (with --trunk8: the prompt rows' K8 linears on int8 rows) [--router8] (with --trunk8: the routers
+//         as K8, and with --prompt-a8 2 the prompt's router and latent down on int8 rows) [--short8 0] (those two on bf16
+//         rows all the same, Forward::short8)
+//         [--prompt-t4x2] (with --trunk4: the prompt rows' NVFP4 linears on A4 rows, forward.h)
+//         [--prompt-dsa8] (with --kv8: the prompt's attention in 8 bits)
 //         [--ref-mx8] the release as Mistral serves it (PlanOptions::ref_mx8: the qscale'd linears and the experts' inputs
 //         as MXFP8; give --kv8 too for its FP8 K|V) [--kplan-alt] every BF16 product summed in another order (the noise
 //         floor: the same configuration against its own dump). Both are reference stages, never served (lever 59);
 //         --ref-mx8 first checks its rounding against a host model of the rule (FAIL if a value differs).
+// --long FILE (may be given several times): also the first --long-n (32768) tokens of that text file, read in the server's
+// chunks of 8,192 rows, its last --long-k (512) positions compared: the attention's top-2048 selection far behind the
+// short texts. A reference dumped with the same --long arguments holds them too.
 // --timed N: afterwards N decode steps through the graph (one row), median wall time per step (the trunk's bytes show here)
 // The positions are prompt rows (run() with every row's logits), which have decode steps' bits unless a prompt_* option
-// (--prompt-moe4) or --moe-sparse is given (its prompt w2 sums in tensor-core tiles, decode's in f32 chains: src/nano
+// (--prompt-moe4, --prompt-a8, --prompt-dsa8, ..) or --moe-sparse is given (its prompt w2 sums in tensor-core tiles, decode's in f32 chains: src/nano
 // README "Prompt and decode rows with moe_sparse"). --mtp loads the MTP head and its cache (the trunk's logits do not
 // change). Run it through tools\gpu.ps1 -TimeoutSec 600 (the load takes minutes).
 #include <algorithm>
@@ -116,6 +127,18 @@ struct Text {
     const char* text;
 };
 constexpr Text kTexts[] = {{"prose", kProse}, {"code", kCode}, {"thinking", kThinking}};
+
+// --long F: BOS and the file's tokens, cut to --long-n ids: the last --long-k + 1 rows' logits are compared
+bool read_text(const std::string& path, std::string& out) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char b[65536];
+    for (size_t n; (n = std::fread(b, 1, sizeof b, f)) > 0;)
+        for (size_t i = 0; i < n; ++i)
+            if (b[i] != '\r') out += b[i];
+    std::fclose(f);
+    return true;
+}
 
 // log-softmax of a row, in place, as f64 sums
 void log_softmax(std::vector<float>& v) {
@@ -227,17 +250,19 @@ int run(int argc, char** argv) {
 #else
     std::string models = "/mnt/d/Models/Mistral-5-Nano-95B-A7B-Preview";
 #endif
-    std::string dump;
-    std::vector<std::string> refs;
+    std::string dump_to;
+    std::vector<std::string> ref_files;
     nano::PlanOptions po;
-    bool kv8 = false, prompt_moe4 = false;
-    int mtp = 0, mtp_hot = 0, timed = 0, w2a4 = 1;
+    bool kv8 = false, prompt_moe4 = false, prompt_gdpc = false, prompt_t4x2 = false, prompt_dsa8 = false, short8 = true;
+    int prompt_a8 = 0;
+    int mtp = 0, mtp_hot = 0, timed = 0, w2a4 = 1, long_n = 32768, long_k = 512;
+    std::vector<std::string> longs;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : std::string(); };
         if (a == "--models") models = next();
-        else if (a == "--dump") dump = next();
-        else if (a == "--ref") refs.push_back(next());
+        else if (a == "--dump") dump_to = next();
+        else if (a == "--ref") ref_files.push_back(next());
         else if (a == "--ref-mx8") po.ref_mx8 = true;
         else if (a == "--kplan-alt") po.kplan_alt = true;
         else if (a == "--trunk8") po.trunk8 = true;
@@ -249,22 +274,46 @@ int run(int argc, char** argv) {
         else if (a == "--kv8") kv8 = true;
         else if (a == "--moe-sparse") po.moe_sparse = true;
         else if (a == "--prompt-moe4") prompt_moe4 = true;
+        else if (a == "--prompt-a8") prompt_a8 = std::atoi(next().c_str());
+        else if (a == "--router8") po.router8 = true;
+        else if (a == "--short8") short8 = std::atoi(next().c_str()) != 0;
+        else if (a == "--prompt-gdpc") prompt_gdpc = true;
+        else if (a == "--prompt-t4x2") prompt_t4x2 = true;
+        else if (a == "--prompt-dsa8") prompt_dsa8 = true;
+        else if (a == "--long") longs.push_back(next());
+        else if (a == "--long-n") long_n = std::max(64, std::atoi(next().c_str()));
+        else if (a == "--long-k") long_k = std::max(1, std::atoi(next().c_str()));
         else if (a == "--w2a4") w2a4 = std::atoi(next().c_str());
         else if (a == "--mtp") mtp = std::atoi(next().c_str());
         else if (a == "--mtp-hot") mtp_hot = std::atoi(next().c_str());
         else return std::printf("FAIL unknown argument %s\n", a.c_str()), 1;
     }
-    if (dump.empty() && refs.empty()) return std::printf("FAIL give --dump FILE (reference) and / or --ref FILE (compare)\n"), 1;
+    if (dump_to.empty() && ref_files.empty()) return std::printf("FAIL give --dump FILE (reference) and / or --ref FILE (compare)\n"), 1;
 
     text::Tokenizer tok;
     std::string terr;
     if (!tok.load(models, &terr)) return std::printf("FAIL tokenizer: %s\n", terr.c_str()), 1;
     std::vector<std::vector<int32_t>> ids;
+    std::vector<std::string> names;
     int longest = 0;
     for (const Text& t : kTexts) {
         ids.emplace_back();
         tok.encode_with_special(t.text, ids.back());
+        names.push_back(t.name);
         longest = std::max(longest, static_cast<int>(ids.back().size()));
+    }
+    const size_t shorts = ids.size();
+    for (const std::string& path : longs) {
+        std::string t;
+        if (!read_text(path, t)) return std::printf("FAIL cannot read %s\n", path.c_str()), 1;
+        ids.emplace_back(1, tok.special_id("<s>"));
+        tok.encode(t, ids.back());
+        if (static_cast<int>(ids.back().size()) < long_n)
+            return std::printf("FAIL %s has %zu tokens, --long-n %d\n", path.c_str(), ids.back().size(), long_n), 1;
+        ids.back().resize(static_cast<size_t>(long_n));
+        const size_t cut = path.find_last_of("/\\");
+        names.push_back("long " + path.substr(cut == std::string::npos ? 0 : cut + 1));
+        longest = std::max(longest, long_n);
     }
 
     auto dev = gpu::start();
@@ -275,14 +324,18 @@ int run(int argc, char** argv) {
     if (!plan) return std::printf("FAIL %s\n", plan.error().message.c_str()), 1;
     constexpr int kChunk = 512;
     nano::ForwardOptions fo;
-    fo.max_chunk = kChunk;
-    fo.max_logit_rows = kChunk;
+    fo.max_chunk = longs.empty() ? kChunk : 8192;   // the long texts in the server's chunks
+    fo.max_logit_rows = longs.empty() ? kChunk : std::max(kChunk, long_k + 1);
     fo.max_context = std::max(nano::kTopK, longest + 8);
     fo.mtp = mtp;
     fo.mtp_hot = mtp_hot;
     fo.kv8 = kv8;
     fo.moe_sparse = po.moe_sparse;
     fo.prompt_moe4 = prompt_moe4;
+    fo.prompt_gdpc = prompt_gdpc;
+    fo.prompt_dsa8 = prompt_dsa8;
+    fo.prompt_a8 = po.trunk8 ? prompt_a8 : 0;
+    fo.prompt_t4x2 = po.trunk4 != 0 && prompt_t4x2;
     auto arena = gpu::Arena::create(plan->device_bytes() + nano::Forward::device_bytes(fo));
     if (!arena) return std::printf("FAIL %s\n", arena.error().message.c_str()), 1;
     auto stream = gpu::Stream::create();
@@ -292,80 +345,105 @@ int run(int argc, char** argv) {
     auto f = nano::Forward::create(**w, **arena, fo, stream->get());
     if (!f) return std::printf("FAIL %s\n", f.error().message.c_str()), 1;
     (*f)->w2a4 = w2a4 != 0;
-    std::printf("config: trunk8 %d, head8 %d, trunk4 %s%s, skip %s, kv8 %d, mtp %d, moe_sparse %d, prompt_moe4 %d, w2a4 %d%s%s; GPU arena %.2f GiB\n",
+    (*f)->short8 = short8;
+    std::printf("config: trunk8 %d, head8 %d, trunk4 %s%s, skip %s, kv8 %d, mtp %d, moe_sparse %d, prompt_moe4 %d, router8 %d, short8 %d, w2a4 %d%s%s, prompt_a8 %d, prompt_t4x2 %d, prompt_gdpc %d, prompt_dsa8 %d; GPU arena %.2f GiB\n",
                 po.trunk8, po.head8, po.trunk4 ? nano::trunk4_text(po.trunk4).c_str() : "-", po.trunk4_file.empty() ? "" : " (calibrated file)",
-                nano::blocks_text(po.trunk4_skip).c_str(), kv8, mtp, po.moe_sparse, prompt_moe4, w2a4, po.ref_mx8 ? ", ref_mx8" : "",
-                po.kplan_alt ? ", kplan_alt" : "", (*arena)->device_used() / 1073741824.0);
+                nano::blocks_text(po.trunk4_skip).c_str(), kv8, mtp, po.moe_sparse, prompt_moe4, po.router8, short8, w2a4, po.ref_mx8 ? ", ref_mx8" : "",
+                po.kplan_alt ? ", kplan_alt" : "", fo.prompt_a8, fo.prompt_t4x2, prompt_gdpc, prompt_dsa8, (*arena)->device_used() / 1073741824.0);
 
-    std::FILE* out = nullptr;
-    if (!dump.empty() && !(out = std::fopen(dump.c_str(), "wb"))) return std::printf("FAIL cannot open %s\n", dump.c_str()), 1;
-    std::vector<std::FILE*> ins;
-    for (const std::string& r : refs) {
-        ins.push_back(std::fopen(r.c_str(), "rb"));
-        if (!ins.back()) return std::printf("FAIL cannot open %s\n", r.c_str()), 1;
-    }
-    const size_t V = nano::kVocab, R = refs.size();
-    std::vector<float> rows(kChunk * V), row(V), rrow(V);
-    // per reference: KL(ref || this), its largest, KL(this || ref), top-1 agreement; per text and over all texts
-    struct Acc {
-        double kl = 0, klmax = 0, rev = 0;
-        long long n = 0, top = 0;
-    };
-    std::vector<Acc> all(R);
-    bool ok = true;
-    for (size_t t = 0; t < ids.size() && ok; ++t) {
-        const auto& seq = ids[t];
-        if (auto r = (*f)->reset(0); !r) return std::printf("FAIL reset: %s\n", r.error().message.c_str()), 1;
-        std::vector<Acc> acc(R);
-        long long n = 0;
-        // every position but the last predicts the next id
-        for (size_t p0 = 0; p0 < seq.size() && ok; p0 += kChunk) {
-            const int m = static_cast<int>(std::min<size_t>(kChunk, seq.size() - p0));
-            if (auto r = (*f)->run(0, std::span<const int32_t>(seq.data() + p0, static_cast<size_t>(m)), m); !r)
-                return std::printf("FAIL run: %s\n", r.error().message.c_str()), 1;
-            if (cudaMemcpy(rows.data(), (*f)->logits(), static_cast<size_t>(m) * V * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
-                return std::printf("FAIL logits copy\n"), 1;
-            for (int i = 0; i < m && p0 + static_cast<size_t>(i) + 1 < seq.size() && ok; ++i) {
-                std::copy_n(rows.data() + static_cast<size_t>(i) * V, V, row.data());
-                log_softmax(row);
-                ++n;
-                if (out) std::fwrite(row.data(), 4, V, out);
-                const int top = argmax(row);
-                for (size_t j = 0; j < R; ++j) {
-                    if (std::fread(rrow.data(), 4, V, ins[j]) != V) {
-                        std::printf("FAIL %s ends early (another text set?)\n", refs[j].c_str());
-                        ok = false;
-                        break;
+    // one pass over the texts: writes `dump` (when named), compares with each of `refs`
+    const auto measure = [&](const std::string& dump, const std::vector<std::string>& refs) -> int {
+        std::FILE* out = nullptr;
+        if (!dump.empty() && !(out = std::fopen(dump.c_str(), "wb"))) return std::printf("FAIL cannot open %s\n", dump.c_str()), 1;
+        std::vector<std::FILE*> ins;
+        for (const std::string& r : refs) {
+            ins.push_back(std::fopen(r.c_str(), "rb"));
+            if (!ins.back()) return std::printf("FAIL cannot open %s\n", r.c_str()), 1;
+        }
+        const size_t V = nano::kVocab, R = refs.size();
+        std::vector<float> rows(static_cast<size_t>(fo.max_logit_rows) * V), row(V), rrow(V);
+        // per reference: KL(ref || this), its largest, KL(this || ref), top-1 agreement; per text and over all texts
+        struct Acc {
+            double kl = 0, klmax = 0, rev = 0;
+            long long n = 0, top = 0;
+        };
+        std::vector<Acc> all(R);
+        bool ok = true;
+        for (size_t t = 0; t < ids.size() && ok; ++t) {
+            const auto& seq = ids[t];
+            if (auto r = (*f)->reset(0); !r) return std::printf("FAIL reset: %s\n", r.error().message.c_str()), 1;
+            std::vector<Acc> acc(R);
+            long long n = 0;
+            // every position but the last predicts the next id
+            // (a long text: only the last long_k of them, read by one run() after the rest of the text)
+            const bool lng = t >= shorts;
+            const size_t from = lng ? seq.size() - std::min(seq.size(), static_cast<size_t>(long_k) + 1) : 0;
+            if (lng && from > 0) {
+                const auto t1 = std::chrono::steady_clock::now();
+                if (auto r = (*f)->run(0, std::span<const int32_t>(seq.data(), from), 1); !r)
+                    return std::printf("FAIL run: %s\n", r.error().message.c_str()), 1;
+                (void)cudaStreamSynchronize(stream->get());
+                std::printf("%s: the first %zu tokens read in %.2f s\n", names[t].c_str(), from, std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count());
+            }
+            const size_t step = lng ? seq.size() - from : static_cast<size_t>(kChunk);
+            for (size_t p0 = from; p0 < seq.size() && ok; p0 += step) {
+                const int m = static_cast<int>(std::min<size_t>(step, seq.size() - p0));
+                if (auto r = (*f)->run(0, std::span<const int32_t>(seq.data() + p0, static_cast<size_t>(m)), m); !r)
+                    return std::printf("FAIL run: %s\n", r.error().message.c_str()), 1;
+                if (cudaMemcpy(rows.data(), (*f)->logits(), static_cast<size_t>(m) * V * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+                    return std::printf("FAIL logits copy\n"), 1;
+                for (int i = 0; i < m && p0 + static_cast<size_t>(i) + 1 < seq.size() && ok; ++i) {
+                    std::copy_n(rows.data() + static_cast<size_t>(i) * V, V, row.data());
+                    log_softmax(row);
+                    ++n;
+                    if (out) std::fwrite(row.data(), 4, V, out);
+                    const int top = argmax(row);
+                    for (size_t j = 0; j < R; ++j) {
+                        if (std::fread(rrow.data(), 4, V, ins[j]) != V) {
+                            std::printf("FAIL %s ends early (another text set?)\n", refs[j].c_str());
+                            ok = false;
+                            break;
+                        }
+                        double d = 0, e = 0;
+                        for (size_t v = 0; v < V; ++v) {
+                            const double lp = rrow[v], lq = row[v];
+                            if (lp > -40) d += std::exp(lp) * (lp - lq);
+                            if (lq > -40) e += std::exp(lq) * (lq - lp);
+                        }
+                        Acc& a = acc[j];
+                        a.kl += d, a.klmax = std::max(a.klmax, d), a.rev += e, a.top += argmax(rrow) == top, ++a.n;
                     }
-                    double d = 0, e = 0;
-                    for (size_t v = 0; v < V; ++v) {
-                        const double lp = rrow[v], lq = row[v];
-                        if (lp > -40) d += std::exp(lp) * (lp - lq);
-                        if (lq > -40) e += std::exp(lq) * (lq - lp);
-                    }
-                    Acc& a = acc[j];
-                    a.kl += d, a.klmax = std::max(a.klmax, d), a.rev += e, a.top += argmax(rrow) == top, ++a.n;
                 }
             }
+            if (!ok) break;
+            if (out) std::printf("%-9s %5zu tokens, %lld positions written to %s\n", names[t].c_str(), seq.size(), n, dump.c_str());
+            for (size_t j = 0; j < R; ++j) {
+                const Acc& a = acc[j];
+                const double k = static_cast<double>(std::max(1LL, a.n));
+                std::printf("%-9s %5zu tokens: mean KL %.5f (largest %.4f), reverse %.5f, top-1 agreement %.2f %%%s%s\n", names[t].c_str(), seq.size(),
+                            a.kl / k, a.klmax, a.rev / k, 100.0 * a.top / k, R > 1 ? "  ref " : "", R > 1 ? refs[j].c_str() : "");
+                all[j].kl += a.kl, all[j].klmax = std::max(all[j].klmax, a.klmax), all[j].rev += a.rev, all[j].n += a.n, all[j].top += a.top;
+            }
+            std::fflush(stdout);
         }
-        if (!ok) break;
-        if (out) std::printf("%-9s %5zu tokens, %lld positions written to %s\n", kTexts[t].name, seq.size(), n, dump.c_str());
+        if (out) std::fclose(out);
+        for (std::FILE* x : ins) std::fclose(x);
+        if (!ok) return 1;
         for (size_t j = 0; j < R; ++j) {
-            const Acc& a = acc[j];
-            const double k = static_cast<double>(std::max(1LL, a.n));
-            std::printf("%-9s %5zu tokens: mean KL %.5f (largest %.4f), reverse %.5f, top-1 agreement %.2f %%%s%s\n", kTexts[t].name, seq.size(),
-                        a.kl / k, a.klmax, a.rev / k, 100.0 * a.top / k, R > 1 ? "  ref " : "", R > 1 ? refs[j].c_str() : "");
-            all[j].kl += a.kl, all[j].klmax = std::max(all[j].klmax, a.klmax), all[j].rev += a.rev, all[j].n += a.n, all[j].top += a.top;
+            const double k = static_cast<double>(std::max(1LL, all[j].n));
+            std::printf("all       %lld positions: mean KL %.5f (largest %.4f), reverse %.5f, top-1 agreement %.2f %%  ref %s\n", all[j].n,
+                        all[j].kl / k, all[j].klmax, all[j].rev / k, 100.0 * all[j].top / k, refs[j].c_str());
         }
-        std::fflush(stdout);
-    }
-    if (out) std::fclose(out);
-    for (std::FILE* x : ins) std::fclose(x);
-    if (!ok) return 1;
-    for (size_t j = 0; j < R; ++j) {
-        const double k = static_cast<double>(std::max(1LL, all[j].n));
-        std::printf("all       %lld positions: mean KL %.5f (largest %.4f), reverse %.5f, top-1 agreement %.2f %%  ref %s\n", all[j].n,
-                    all[j].kl / k, all[j].klmax, all[j].rev / k, 100.0 * all[j].top / k, refs[j].c_str());
+        return 0;
+    };
+    (*f)->gdpc_rows = 0;
+    if (const int e = measure(dump_to, ref_files); e != 0) return e;
+    if (prompt_gdpc) {
+        std::printf("the same with the GDP cores in chunks (prompt_gdpc):\n");
+        (*f)->gdpc_rows = 1;
+        std::vector<std::string> r2 = ref_files;
+        if (!dump_to.empty()) r2.push_back(dump_to);
+        if (const int e = measure("", r2); e != 0) return e;
     }
     if (timed > 0) {   // decode steps after the code text's first 64 ids, fed the text's next ids
         using clk = std::chrono::steady_clock;

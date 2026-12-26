@@ -253,6 +253,7 @@ int run(int argc, char** argv) {
         else if (a == "--mtp") mtp = std::atoi(v);
         else if (a == "--blocks") o.end_block = std::atoi(v);
         else if (a == "--trunk8") o.trunk8 = std::atoi(v) != 0;
+        else if (a == "--router8") o.router8 = std::atoi(v) != 0;   // with --trunk8 1
         else if (a == "--head8") o.head8 = std::atoi(v) != 0;
         else if (a == "--prompt-a8") o.prompt_a8 = std::atoi(v);
         else if (a == "--prompt-moe4") o.prompt_moe4 = std::atoi(v) != 0;

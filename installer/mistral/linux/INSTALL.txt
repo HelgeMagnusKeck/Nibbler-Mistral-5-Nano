@@ -1,9 +1,9 @@
-Nibbler for Mistral 5 Nano - a server for Mistral 5 Nano 95B-A7B on the NVIDIA DGX Spark (untested)
-===================================================================================================
+Nibbler for Mistral 5 Nano - a server for Mistral 5 Nano 95B-A7B on the NVIDIA DGX Spark
+========================================================================================
 https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano
 
-The Linux version is built for the DGX Spark (GB10) but has NOT been run on one yet: it is tested on Windows (RTX
-Spark laptop) only. Reports are welcome as GitHub issues.
+The Linux version is built for the DGX Spark (GB10). We test it under WSL 2 on an RTX Spark laptop, not on a DGX Spark;
+a user runs it on one (issue #8). Reports are welcome as GitHub issues.
 
 What it needs
   - An NVIDIA DGX Spark (or another GB10 machine) with DGX OS and the stock NVIDIA driver (580 or newer)
@@ -25,8 +25,8 @@ By hand
   3. In the unpacked folder:
 
      bin/nibbler --models ~/models/Mistral-5-Nano --port 8086 --slots 8 --ctx 262144 --trunk8 --head8 \
-         --head-screen --prompt-a8 2 --prompt-moe4 --kv8 --moe-sparse --mtp 1 --mtp-hot 32768 \
-         --copy 32 --copy-wide 128 --snapshots 3 --snap-stride 8192
+         --head-screen --prompt-a8 2 --prompt-moe4 --kv8 --moe-sparse --mtp 3 --mtp-auto \
+         --mtp-hot 32768 --copy 32 --copy-wide 128 --snapshots 5 --snap-stride 8192
 
      The server answers on http://127.0.0.1:8086 with the OpenAI and Anthropic APIs. Ctrl+C stops it.
   Memory: the context is fitted to the memory free at start. On the DGX Spark, where the GPU and the programs share

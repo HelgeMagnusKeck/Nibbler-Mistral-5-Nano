@@ -27,6 +27,9 @@ the read, the gated RMSNorm `rmsnorm(o * silu(z)) * o_norm`. Library `fp4_kern_g
   state written once at the end; `nrows = 0` = idle. Any length. Runs `prompt_split` (grid 48 x max_seqs, clusters of
   2, below); `prompt_cta` is the one-CTA kernel (grid 24 x max_seqs) with the same bits, and `prompt` takes it when
   `NIBBLER_GDP_SPLIT=0` is set at its first call (A B runs of one binary).
+- `prompt_chunked(L, seqs, max_seqs, s, pdl)`: `prompt` with other bits (grid 24 x max_seqs; "Chunked form" below).
+  `Layer::rows_min` / `rows_max` (prompt forms): a sequence with fewer or more rows is left alone, so `prompt` and
+  `prompt_chunked` over one table can each take their sequences.
 - `window(L, seqs, max_seqs, row_out, s, pdl)`: `prompt`, but the state after row r (S and hist) goes to state index
   `row_out[r]` (by launch row; `< 0`: not stored) and nothing is written back to the sequence's own state, which may be
   one of its rows' targets (each CTA reads its part first). For speculative decoding: the engine keeps W states per
@@ -104,7 +107,57 @@ producers alone 0.34, no cross-CTA waits 0.47), the waits on the sibling cost mo
 sibling's half of q/k. Computing all four vectors in both CTAs (inputs read twice, from L2) and moving the gated norm
 behind the tile's FULL arrival: 0.54 (A B B A in one run: one-CTA 0.990 / split 0.546, 0.542 / one-CTA 0.987).
 
-## Tests (`kern_gdp_tests [check] [speed] [prof] [follow]`, 2026-12-18; 2026-12-24 1830 checks with section 10, PASS)
+## Chunked form (`prompt_chunked`, src/nano lever 76, 2026-12-26)
+
+The recurrence of 16 tokens at once on the tensor cores: src/nano's option `prompt_gdpc`. Not decode's bits; `prompt`,
+`decode` and `window` are unchanged.
+
+**Why it is allowed.** Within a token the three updates are plain delta-rule steps on the same S (decay once, then S
+<- S + beta_j (v_j - S k_j) k_j^T), with nothing nonlinear between tokens: q, k, v and the gates come from the inputs
+alone, S enters only as S q and S k. So T tokens are 3T rank-1 steps, a GDN over a three times longer sequence (spec
+02 6.2), and 16 tokens are one block update of rank 48. With G_t the product of the decays up to token t, P[t][r] the
+one from r + 1 to t, t(s) the token of step s, S0 the state before the run:
+
+- X_Q = S0 Q^T, X_K = S0 K^T (the only products with the state);
+- the 48 steps' differences D, column s = beta_s (v_s - S_s k_s), solve D (I + A)^T = (V - G X_K) diag(beta), A
+  strictly lower triangular from the keys' products: three blocks of 16 (T_B = (I + A_BB)^-1 diag(beta) by forward
+  substitution in f32, the parts between blocks as products);
+- o_t = G_t X_Q[t] + the steps up to t; S = G_15 S0 + D diag(P[15]) K.
+
+P is built from products of the decays, never quotients: a head whose exp(g) underflows to 0 is exact.
+
+**The kernel.** One CTA of 12 warps per (head, sequence), 77,632 B of shared memory, two run stages. Four consumer
+warps own 16 value rows each; their part of S stays in the f32 accumulators of m16n8k16 products for the whole launch,
+so the state is read and written once and a pair of accumulator tiles, rounded to f16, is directly the A operand of
+the next run's S0 K^T (no shuffles). 129 products per warp and run. Eight producer warps fill a stage ahead: q and
+k_0..2 (conv, SiLU, norm; 4 channels per lane), v_0..2 (2 channels per lane), the gates and P; then the key products
+M, N and T_B; and the gated norm of the run finished two runs ago. The values going in are the scan's (the same bf16
+rounding points; a tie may fall the other way).
+
+**Error** (`kern_gdp_tests`, random weights; relative to the largest value, max / rms): against FP64 after 300 rows
+from zero o 5.3e-4 / 5.3e-4, out 3.3e-3 / 1.3e-3, S 6.4e-4 / 5.2e-4; the scan there o 1.8e-4 / 1.1e-5, out 1.4e-3 /
+6.7e-5, S 1.6e-5 / 1.3e-6. Against the scan after 970 rows from a warm state o 6.5e-4 / 5.4e-4, S 4.6e-4 / 5.3e-4: it
+does not grow with the length (every run rounds S0 afresh, the state itself stays f32). hist is exact. The values
+depend on where a launch starts a run, so on how a prompt is cut; the same launch gives the same bits.
+
+**Speed.** `kern_gdp_tests wy`, one sequence of 8,192 rows, us per token and layer, the two forms in turn in one run:
+
+| rows in | scan, median (best) | chunked, median (best) | read by the chunked form |
+| --- | ---: | ---: | ---: |
+| f32 (what src/nano's input product writes: 74 KB per row) | 1.337 (1.259) | 0.404 (0.369) | 183 GB/s |
+| bf16 (37 KB per row) | 1.130 (1.043) | 0.295 (0.284) | 126 GB/s |
+
+The machine was loaded by other builds and its GPU clock low there. At nearly the full clock (1,024 rows, a later run):
+f32 rows 0.554 (0.547) -> 0.334 (0.318), bf16 rows 0.690 (0.539) -> 0.226 (0.207). The f32 rows alone take about
+0.28 us per token at 270 GB/s, so the chunked form ends at the bytes of its input rows, not at its arithmetic.
+
+Steps: the first version 0.742 against the scan's 1.349 (f32 rows, the machine loaded as above): the producers waited,
+not the products. `row < n ? .. : 0` and the slow paths of expf, 1 / x and sqrtf put every conv value into a branch of
+its own, so a lane's 64 values of a run ran one latency chain after the other. Without branches (approximate exp,
+reciprocal and root, the rows past the end masked, the last inputs read again at the end) and with v spread over three
+warps so that the four schedulers hold equal work: 0.404.
+
+## Tests (`kern_gdp_tests [check] [speed] [prof] [follow] [wy]`, 2026-12-18; 2026-12-26 2,066 checks with section 11, PASS)
 
 Random weights in the checkpoint's ranges (A_log -4.47..7.84 including one head whose exp(g) underflows to 0,
 dt_bias -10.2..3.8 and one at 25 for the linear softplus), inputs N(0, 1), against an FP64 CPU reference written from
@@ -144,6 +197,11 @@ rows and states (the second pass reuses the row words the first set back to 0); 
 without on the stream, and split + PDL as a graph per launch with one exec updated while earlier launches are queued:
 A4 rows == `prod_a4_quantize` of out16 (all 1,728 bytes of every row) and units bit for bit, the gap behind each row
 and rows outside the launches untouched, out16 and the states as without the follower, every row word 0 at the end.
+The same with the chunked form, and with a table cut by rows between `prompt_split` and `prompt_chunked`.
+Section 11 (the chunked form, 2026-12-26; `wy` runs it alone, then the two forms' times): the errors in "Chunked form",
+from zero and for 4 sequences in one launch (970, 37, idle, 1 rows; f32 and bf16 rows) against the scan; hist exact, no
+row outside the launch written, the idle sequence's state untouched, the same launch twice the same bits, one table cut
+by rows between two launches == each form alone.
 
 ## Measured (2026-12-18, battery, eco mode, `kern_gdp_tests speed`, best of 12-15)
 
@@ -183,7 +241,5 @@ FFMA register reads (gdn README "Why the scan is built like this"); 16 warps wit
 gate inputs kept raw until used (the gate warp had waited for its load in every block, 29 % of all stall samples at
 the barrier after the conv), conv unrolled over the block 0.97.
 
-Next speed steps (not done): the chunked (WY) form on tensor cores over the 3T expanded steps (spec 02 6.2; gdn
-`chunk_wy` reached 0.285 us per token and layer for Qwen), which is not bit-identical to decode (an option, default
-off, if built). The split kernel's consumers alone take 0.43 us per token: below that only with fewer instructions
-per row or the chunked form.
+The split kernel's consumers alone take 0.43 us per token: below that only with fewer instructions per row, or the
+chunked form (built 2026-12-26, above). Next for that one: bf16 rows from the product in front of it.

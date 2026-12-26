@@ -11,6 +11,7 @@
 #                                      at 8 slots); any option given as well wins over the preset
 #   start-nano.ps1 -Build nanosrvx     the build in build\nanosrvx
 #   start-nano.ps1 -Trunk8 -Head8      the Nano engine's 8-bit options (--trunk8: block linears, --head8: output head)
+#   start-nano.ps1 -Trunk8 -Router8    the expert routers 8-bit too (--router8)
 #   start-nano.ps1 -Trunk4 -Head8      block linears as NVFP4 (--trunk4), the head 8-bit
 #   start-nano.ps1 -Head8 -HeadScreen  the 8-bit head screened by a 4-bit copy (--head-screen; the 8-bit head in host
 #                                      memory); -HeadScreenIds N: at most N ids rescored per row (default 16,384)
@@ -24,8 +25,11 @@
 #                                      reading; --prompt-moe4)
 #   start-nano.ps1 -Kv8                 the attention caches' K|V in the trained FP8 form (528 instead of 1,024 bytes
 #                                      per layer and token: more context per slot; --kv8)
+#   start-nano.ps1 -Kv8 -PromptDsa8    prompt chunks' attention on 8-bit tensor cores (faster reading; --prompt-dsa8;
+#                                      only with -Kv8)
 #   start-nano.ps1 -KvPool             the attention caches as one pool for all slots (--kv-pool; the same tokens): a long
-#                                      request takes what short ones leave, idle conversations give theirs back when full
+#                                      request takes what short ones leave; it keeps more conversations than slots, which
+#                                      share a common beginning, and gives the old ones up when full
 #   start-nano.ps1 -Best -KvDiskDir "$env:LOCALAPPDATA\Nibbler\kv-cache"  keep the cached conversations across a restart
 #                                      (--kv-disk-dir; off by default: it stores what users wrote; the folder is made
 #                                      readable by you alone): stop-nano.ps1 writes them, the first turn after a start
@@ -35,6 +39,8 @@
 #                                      the same numbers, 4.6 GiB more memory, slower expert products)
 #   start-nano.ps1 -Trunk4 -PromptT4x2 prompt chunks' NVFP4 block linears on two-term FP4 rows instead of 16-bit rows
 #                                      (FP4 tensor cores: faster reading; --prompt-t4x2; only with -Trunk4)
+#   start-nano.ps1 -PromptGdpc         prompt chunks' GDP layers in chunks of 16 tokens on tensor cores (faster
+#                                      reading; --prompt-gdpc)
 #   start-nano.ps1 -Slots 2            requests at once (default 4)
 #   start-nano.ps1 -Ctx 32768          context per request (default 131,072, fitted to the free GPU memory; caches:
 #                                      ctx x slots x about 9 KiB)
@@ -43,6 +49,8 @@
 #   start-nano.ps1 -Mtp 2 -MtpHot 32768  MTP drafts: 2 per round, scored over 32,768 frequent ids (options, default off)
 #   start-nano.ps1 -Best -Mtp 3 -MtpAuto  MTP drafts 0..3 per round, chosen from the drafts' probability and the
 #                                      measured costs (--mtp-auto, lever 56; option, default off)
+#   start-nano.ps1 -Best -Mtp 1 -MtpSample  sampled requests' drafts drawn and tested against the model's distribution
+#                                      (--mtp-sample, lever 18; more drafts kept, other text per seed; default off)
 #   start-nano.ps1 -Copy 16           copy drafts: up to 16 per round where the text repeats earlier text (rewrites,
 #                                      edits; option, default off)
 #   start-nano.ps1 -Best -CopyWide 128  with -Copy 16 or more: a confirmed copy may verify 64 or 128 rows in one round
@@ -66,6 +74,7 @@ param(
     [string]$Listen = '127.0.0.1',   # 0.0.0.0 for the LAN (then also set an API key)
     [string]$ApiKey = '',
     [switch]$Trunk8,
+    [switch]$Router8,           # with -Trunk8: the expert routers as 8-bit rows too (option, default off)
     [switch]$Head8,
     [switch]$Trunk4,            # block linears as NVFP4 (option, default off)
     [string]$Trunk4Groups = '', # with -Trunk4: only these groups (comma list; empty: all)
@@ -77,15 +86,18 @@ param(
     [int]$HeadScreenIds = 0,    # with -HeadScreen: ids rescored per row at most (0: the server's default, 16,384)
     [switch]$PromptMoe4,        # prompt chunks' routed experts on two-term FP4 rows (option, default off)
     [switch]$Kv8,               # attention K|V caches in FP8 (option, default off)
+    [switch]$PromptDsa8,        # with -Kv8: prompt chunks' attention on 8-bit tensor cores (option, default off)
     [switch]$KvPool,            # attention caches as one pool shared by all slots (option, default off)
     [string]$KvDiskDir = '',    # conversations kept across a restart: their folder (option, default off)
     [double]$KvDiskGib = 0,     # with -KvDiskDir: the most it holds in GiB (0: the server's default, 8)
     [switch]$MoeSparse,         # routed experts' w2 over the hidden units in use (option, default off)
     [switch]$NoExpertS2,        # with -MoeSparse: the experts' scales as E4M3 bytes, not 2-bit steps (default: 2-bit)
     [switch]$PromptT4x2,        # with -Trunk4: prompt chunks' NVFP4 block linears on two-term FP4 rows (option, default off)
+    [switch]$PromptGdpc,        # prompt chunks' GDP layers in chunks of 16 tokens on tensor cores (option, default off)
     [int]$Mtp = 0,              # MTP draft tokens per round (0..3; 0 off)
     [int]$MtpHot = 0,           # with -Mtp: drafts over this many frequent ids (0: the whole head)
     [switch]$MtpAuto,           # with -Mtp: drafts per round 0..Mtp from their probability (option, default off)
+    [switch]$MtpSample,         # with -Mtp: sampled requests' drafts drawn from the head's distribution (option, default off)
     [int]$Copy = 0,             # copy drafts per round at most (2..32; 0 off)
     [int]$CopyWide = 0,         # with -Copy 16+: wide copy windows of up to 64 or 128 rows (0 off)
     [int]$CopyCorpus = 0,       # with -Copy: MiB of earlier requests' text as copy drafts (1..4096; 0 off)
@@ -179,6 +191,7 @@ if ($Ctx -gt 0) { $serverArgs += " --ctx $Ctx" }
 if ($CtxStrict) { $serverArgs += ' --ctx-strict' }
 if ($ApiKey) { $serverArgs += " --api-key $(Q $ApiKey)" }
 if ($Trunk8) { $serverArgs += ' --trunk8' }
+if ($Router8) { $serverArgs += ' --router8' }
 if ($Head8) { $serverArgs += ' --head8' }
 if ($Head8 -and $HeadScreen) { $serverArgs += $(if ($HeadScreenIds -gt 0) { " --head-screen $HeadScreenIds" } else { ' --head-screen' }) }
 if ($Trunk4) { $serverArgs += $(if ($Trunk4Groups) { " --trunk4 $Trunk4Groups" } else { ' --trunk4' }) }
@@ -187,6 +200,7 @@ if ($Trunk4 -and $Trunk4File) { $serverArgs += " --trunk4-file $(Q $Trunk4File)"
 if ($Mtp -gt 0) { $serverArgs += " --mtp $Mtp" }
 if ($Mtp -gt 0 -and $MtpHot -gt 0) { $serverArgs += " --mtp-hot $MtpHot" }
 if ($Mtp -gt 0 -and $MtpAuto) { $serverArgs += " --mtp-auto" }
+if ($Mtp -gt 0 -and $MtpSample) { $serverArgs += " --mtp-sample" }
 if ($Copy -gt 0) { $serverArgs += " --copy $Copy" }
 if ($Copy -gt 0 -and $CopyWide -gt 0) { $serverArgs += " --copy-wide $CopyWide" }
 if ($Copy -gt 0 -and $CopyCorpus -gt 0) { $serverArgs += " --copy-corpus $CopyCorpus" }
@@ -197,7 +211,9 @@ if ($PromptBudget -gt 0) { $serverArgs += " --prompt-budget $PromptBudget" }
 if ($PromptA8) { $serverArgs += " --prompt-a8 $PromptA8Form" }
 if ($PromptMoe4) { $serverArgs += " --prompt-moe4" }
 if ($PromptT4x2) { $serverArgs += " --prompt-t4x2" }
+if ($PromptGdpc) { $serverArgs += " --prompt-gdpc" }
 if ($Kv8) { $serverArgs += " --kv8" }
+if ($Kv8 -and $PromptDsa8) { $serverArgs += " --prompt-dsa8" }
 if ($KvPool) { $serverArgs += " --kv-pool" }
 if ($MoeSparse) { $serverArgs += " --moe-sparse" }
 if ($NoExpertS2) { $serverArgs += " --no-expert-s2" }
@@ -220,17 +236,20 @@ $cmd = "`$Host.UI.RawUI.WindowTitle = '$title'; " +
 $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
 Write-Host "Starting $exe"
 Write-Host "  port $Port, $Slots slots, listening on $Listen, checkpoint $Models; log $log"
-if ($Trunk8 -or $Head8) { Write-Host "  8-bit: $(if ($Trunk8) { 'trunk8 ' })$(if ($Head8) { 'head8' })$(if ($Head8 -and $HeadScreen) { ', head screen' })" }
+if ($Trunk8 -or $Head8) { Write-Host "  8-bit: $(if ($Trunk8) { 'trunk8 ' })$(if ($Trunk8 -and $Router8) { 'router8 ' })$(if ($Head8) { 'head8' })$(if ($Head8 -and $HeadScreen) { ', head screen' })" }
+if ($Router8 -and -not $Trunk8) { Write-Host '  -Router8 needs -Trunk8: off' -ForegroundColor Yellow }
 if ($HeadScreen -and -not $Head8) { Write-Host '  -HeadScreen needs -Head8: off' -ForegroundColor Yellow }
 if ($Trunk4) { Write-Host "  NVFP4: trunk4 $(if ($Trunk4Groups) { $Trunk4Groups } else { 'all' })$(if ($Trunk4Skip) { ", blocks $Trunk4Skip left out" })$(if ($Trunk4File) { ", calibrated values from $Trunk4File" })" }
 if ($PromptA8) { Write-Host "  prompt_a8: 8-bit prompt rows ($(if ($PromptA8Form -eq 2) { 'a scale per 32 values' } else { 'a scale per row' }))$(if (-not $Trunk8) { ' - needs -Trunk8, off without it' })" }
 if ($PromptMoe4) { Write-Host "  prompt_moe4: the prompt's routed experts on two-term FP4 rows" }
 if ($PromptT4x2) { Write-Host "  prompt_t4x2: the prompt's NVFP4 block linears on two-term FP4 rows$(if (-not $Trunk4) { ' - needs -Trunk4, off without it' })" }
+if ($PromptGdpc) { Write-Host "  prompt_gdpc: the prompt's GDP layers in chunks of 16 tokens on tensor cores" }
 if ($Kv8) { Write-Host "  kv8: FP8 K|V caches" }
+if ($PromptDsa8) { Write-Host "  prompt_dsa8: the prompt's attention on 8-bit tensor cores$(if (-not $Kv8) { ' - needs -Kv8, off without it' })" }
 if ($KvPool) { Write-Host "  kv pool: one cache pool shared by all slots" }
 if ($KvDiskDir) { Write-Host "  conversations kept across a restart in $KvDiskDir$(if ($NoCache) { ' - needs the conversation cache, off without it' })" }
 if ($MoeSparse) { Write-Host "  moe_sparse: expert w2 over the hidden units in use$(if ($NoExpertS2) { ', E4M3 expert scales' } else { ', 2-bit expert scales' })" }
-if ($Mtp -gt 0) { Write-Host "  MTP: $(if ($MtpAuto) { "0..$Mtp drafts per round by their probability" } else { "$Mtp drafts per round" })$(if ($MtpHot -gt 0) { ", over $MtpHot hot ids" })" }
+if ($Mtp -gt 0) { Write-Host "  MTP: $(if ($MtpAuto) { "0..$Mtp drafts per round by their probability" } else { "$Mtp drafts per round" })$(if ($MtpHot -gt 0) { ", over $MtpHot hot ids" })$(if ($MtpSample) { ', drawn for sampled requests' })" }
 if ($Copy -gt 0) { Write-Host "  copy drafts: up to $Copy per round$(if ($CopyWide -gt 0) { ", wide windows up to $CopyWide rows" })" }
 if ($Fake) { Write-Host '  FAKE ENGINE' -ForegroundColor Yellow }
 $shellArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass')

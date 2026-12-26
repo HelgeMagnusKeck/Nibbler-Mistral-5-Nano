@@ -10,7 +10,7 @@ and Anthropic APIs, the conversation cache, copy and MTP drafts, several request
 [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App). It adds the core for Mistral 5 Nano 95B-A7B
 (`src/nano`): 95.2B weights, 6.7B active per token, routed experts in MXFP4, text and pictures in (the Pixtral encoder, `src/vision/pixtral.h`), text out.
 
-<p align="center"><img src="docs/readme/stats.svg" width="100%" alt="Nibbler for Mistral 5 Nano, the best of server 0.4.8 with start-nano.ps1 -Best, server 0.4.11, server 0.4.13 with the Nibbler App's options and its fastest options, and 0.4.14 with the App's fastest options, on an RTX Spark laptop with a 64 GB GPU share: rewriting a C++ file 452 tok/s, editing a file 245, new code with one request 134, 32 requests at once 531 in total (332 with 8), prefill 6,281 tok/s at 8K tokens (5,102 at 128K), mean of 15 writing tests 186 (prose 145). KL against the BF16 reference 0.0098 nats, same top token 96.5 %. Context 221,184 tokens for each of 8 slots."><br><sub>All figures with Ultra mode off (quality gate on).</sub></p>
+<p align="center"><img src="docs/readme/stats.svg" width="100%" alt="Nibbler for Mistral 5 Nano, the best of servers 0.4.14 and 0.4.17 with the Nibbler App's fastest options, on an RTX Spark laptop with a 64 GB GPU share: rewriting a C++ file 479 tok/s, editing a file 245, new code with one request 134, 32 requests at once 615 in total (361 with 8), prefill 6,966 tok/s at 8K tokens (5,640 at 128K), mean of 15 writing tests 186 (prose 145). KL against the BF16 reference 0.0098 nats, same top token 96.5 %. Context 221,184 tokens for each of 8 slots."><br><sub>All figures with Ultra mode off (quality gate on).</sub></p>
 
 ## Status
 
@@ -18,7 +18,7 @@ and Anthropic APIs, the conversation cache, copy and MTP drafts, several request
   a user's tests ([issue #8](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano/issues/8)); we have not run it
   on one.
 - **Releases** are on the [releases page](https://github.com/HelgeMagnusKeck/Nibbler-Mistral-5-Nano/releases):
-  `Nibbler-Mistral-<version>-win-arm64.zip` (and an untested Linux build for the DGX Spark). The
+  `Nibbler-Mistral-<version>-win-arm64.zip` (and a Linux build for the DGX Spark). The
   [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App) (0.3.8 or newer) installs the server and the model:
   choose Mistral 5 Nano, or both models, in its setup. By hand, the package's `INSTALL.txt` says how.
 - **Pictures** (since 0.4.12, contributed by [@WhiteWh](https://github.com/WhiteWh)): Mistral 5's own image encoder
@@ -39,20 +39,21 @@ and Anthropic APIs, the conversation cache, copy and MTP drafts, several request
   router's admin access on the WAN side or run with `--no-image-fetch`. On Windows certificate checking fetches no
   certificate URLs (AIA): a site that leaves out its intermediate certificate fails unless Windows has it, as on
   Linux.
-- The numbers above are the best of the Nibbler App's speed test of server 0.4.8 with every option that measured
-  faster (`tools/nano/start-nano.ps1 -Best`), of the 0.4.11 release package (8 requests at once 332) and of server
-  0.4.13 with the App's options and with its fastest ones. With the App's fastest options (0.4.13, 8 slots: the 4-bit
-  trunk with its published side file, 3 MTP drafts as they pay, wide copy rounds): new code 117-122 tok/s, rewriting a
-  file 233-407, editing 149-224, mean of the 15 writing tests 167, prose 145, prefill 5,749-6,281 tok/s up to 64K
-  tokens, 5,038 at 128K and 4,481 at 192K, 1 / 2 / 4 / 8 requests at once 118 / 139 / 251 / 330. With the App's
-  default options, which need no side file (0.4.13): new code 87-90 tok/s, rewriting a file 212-391, editing 116-208,
-  mean of the 15 writing tests 143, prose 107, prefill 5,285-5,832 tok/s up to 64K tokens and 4,992 at 128K, 8
-  requests at once 327; on a server with 32 slots 1 / 2 / 4 / 8 / 16 / 32 at once 89 / 144 / 224 / 323 / 426 / 531
-  in total. 0.4.14 (new since 0.4.13: the head screen above 32 rows and in int4, packed
-  and read-ahead prompt reads, faster DSA rows and more), with the App's fastest options and the shared KV pool, 7
-  slots: new code 129-134 tok/s, rewriting a file 282-452, editing 172-245, mean of the 15 writing tests 186, prose
-  145, prefill 5,005-6,168 tok/s up to 64K tokens, 5,102 at 128K, 4,485 at 192K and 4,470 at 256K, 1 / 2 / 4 / 7
-  requests at once 117 / 149 / 261 / 316.
+- The numbers above are the best of the Nibbler App's speed tests of servers 0.4.14 and 0.4.17, one run each, with the
+  App's fastest options (the 4-bit trunk with its published side file, 3 MTP drafts as they pay, wide copy rounds) and
+  the shared KV pool:
+  - **0.4.17**, with its new options on as well (`--prompt-gdpc`, `--prompt-dsa8`, `--router8`, `--mtp-sample`), on a
+    server with 8 slots and one with 32: new code 123-132 tok/s, rewriting a file 269-479, editing 160-219, mean of the
+    15 writing tests 184, prose 138, prefill 6,193-6,966 tok/s up to 64K tokens, 5,640 at 128K, 5,091 at 192K and 4,605
+    at 256K, 1 / 2 / 4 / 8 / 16 / 32 requests at once 142 / 206 / 294 / 361 / 472 / 615 in total.
+  - **0.4.14**, 7 slots: new code 129-134 tok/s, rewriting a file 282-452, editing 172-245, mean of the 15 writing tests
+    186, prose 145, prefill 5,005-6,168 tok/s up to 64K tokens, 5,102 at 128K, 4,485 at 192K and 4,470 at 256K,
+    1 / 2 / 4 / 7 requests at once 117 / 149 / 261 / 316.
+  - With the App's default options, which need no side file (0.4.13): new code 87-90 tok/s, rewriting a file 212-391,
+    editing 116-208, mean of the 15 writing tests 143, prose 107, prefill 5,285-5,832 tok/s up to 64K tokens and 4,992
+    at 128K; on a server with 32 slots 1 / 2 / 4 / 8 / 16 / 32 at once 89 / 144 / 224 / 323 / 426 / 531 in total.
+- The KL figure is the 4-bit trunk's, without 0.4.17's new options. Each of those alone moved the KL by less than 0.0005
+  with the App's default options (`--mtp-sample` keeps the distribution); all of them together were not measured.
 
 ## Running it from source
 

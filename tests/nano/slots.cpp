@@ -7,13 +7,14 @@
 // (row, rank) pairs against the distinct experts per MoE layer (the bytes each form reads from the expert weights).
 // Run: pwsh -File tools\gpu.ps1 -TimeoutSec 120 build\nanomoed\bin\nano_slots.exe [--models dir] [--slots 1,4,8]
 //      [--sets same,diff] [--forms 0,1,1,0] [--rounds 24] [--mtp-hot 32768] [--ctx 4096] [--logits 1] [--probe 1]
-//      [--hot-fresh 1]
+//      [--hot-fresh 1] [--moe-sparse 1 [--expert-s2 1 [--experts-host-gib G [--experts-cache-gib C]]]]
 // --forms: 1 grouped, 0 per pair, in that order (A B B A); 10 + f: grouped with Forward::fuse = f (the fused small
 // kernels, forward.h; 1 and 0 keep the fuse the forward started with); --logits 0: no logits digest (tokens only); --probe 0: no
 // expert count (its run goes without graphs: leave it out under nsys); --hot-fresh 0: the drafts' ring of met ids
 // (lever 46) not reset before each run, so later runs draft from what earlier ones met (a difference then says
 // whether only the token counts moved or the tokens themselves). --moe-sparse 1: the weights and passes with
-// moe_sparse (the server's option).
+// moe_sparse (the server's option). --experts-host-gib G, --experts-cache-gib C: levers 58 and 60 (weights.h): the
+// digests are those of a run without them.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -120,6 +121,9 @@ int run(int argc, char** argv) {
         else if (a == "--trunk8") po.trunk8 = std::atoi(v.c_str()) != 0;
         else if (a == "--head8") po.head8 = std::atoi(v.c_str()) != 0;
         else if (a == "--moe-sparse") po.moe_sparse = std::atoi(v.c_str()) != 0;
+        else if (a == "--expert-s2") po.expert_s2 = std::atoi(v.c_str()) != 0;
+        else if (a == "--experts-host-gib") po.experts_host = static_cast<uint64_t>(std::atof(v.c_str()) * 1073741824.0);
+        else if (a == "--experts-cache-gib") po.experts_cache = static_cast<uint64_t>(std::atof(v.c_str()) * 1073741824.0);
         else return std::printf("FAIL unknown argument %s\n", a.c_str()), 1;
     }
     const int S = *std::max_element(slot_list.begin(), slot_list.end());
@@ -305,6 +309,9 @@ int run(int argc, char** argv) {
             std::fflush(stdout);
         }
     }
+    if (auto c = F.expert_cache_counts(); po.experts_cache && c)
+        std::printf("expert cache: %llu host experts used, %llu brought, %llu read in place\n", c->used[0] + c->used[1],
+                    c->brought[0] + c->brought[1], c->in_place[0] + c->in_place[1]);
     std::printf("%s: every form gives the same tokens%s\n", ok ? "PASS" : "FAIL", logits ? " and logits bits" : "");
     return ok ? 0 : 1;
 }

@@ -83,12 +83,38 @@ __global__ void __launch_bounds__(kRowThreads) media_rows_kernel(const uint64_t*
 // (thread t then holds 8-value chunks, as kern/prod's quantization pass loads them): the A4 rows of the rows written,
 // without that pass reading them back. kQ = kQ8 (prompt_a8 2, lever 67): read 0's values as kern/prod k8.cu's group
 // quantization of them (quant_g32_step); value c = 32 w + lane + 256 j is lane `lane` of warp w, so a group of 32 is
-// one warp's values of one j (as in the latent combine's G32 form).
+// one warp's values of one j (as in the latent combine's G32 form). kQ8b (router8): read 1's values the same way.
 constexpr int kQNone = 0, kQA4 = 1, kQ8 = 2;
-template <bool kWrite, int kReads, int kQ = kQNone>
+
+// Row r of a read in the int8 group form: x the thread's values before the norm, rs the row's 1 / rms.
+__device__ __forceinline__ void put_q8(const float (&x)[kPer], float rs, const ReadTo& q, const Q8To& q8, int r) {
+    uint16_t* o = q.out + static_cast<size_t>(r) * kDim;
+    int8_t* qr = q8.q + static_cast<size_t>(r) * q8.ldq;
+    float* sr = q8.s + static_cast<size_t>(r) * (kDim / 32);
+#pragma unroll
+    for (int j = 0; j < kPer; ++j) {
+        const int c = threadIdx.x + j * kRowThreads;
+        const uint16_t b = to_bf(x[j] * rs * bf(q.r.w[c]));
+        if (q8.keep16) o[c] = b;
+        const float f = bf(b);
+        float am = fabsf(f);
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, m));
+        const float p = am > 0.f ? act::pow2_at_least(__fdiv_rn(am, 127.0f)) : 0.f;
+        if ((threadIdx.x & 31) == 0) sr[c >> 5] = p;
+        // f / p as f (1 / p) while p is normal (1 / p exact), else a division (quant_g32_step)
+        const bool normal = p >= 1.17549435e-38f;
+        const int k = __float2int_rn(normal ? __fmul_rn(f, __frcp_rn(p)) : p > 0.f ? __fdiv_rn(f, p) : 0.f);
+        // group order within a 64-value step: value 32 i + 8 tt + b at byte 16 tt + 8 i + b
+        const int wc = c & 63;
+        qr[(c & ~63) + 16 * ((wc >> 3) & 3) + 8 * (wc >> 5) + (wc & 7)] = static_cast<int8_t>(max(-127, min(127, k)));
+    }
+}
+
+template <bool kWrite, int kReads, int kQ = kQNone, bool kQ8b = false>
 __global__ void __launch_bounds__(kRowThreads) rw_kernel(uint16_t* __restrict__ R, const float* __restrict__ u1, int ld1,
                                                          const float* __restrict__ u2, int ld2, Write3 w, ReadTo q0,
-                                                         ReadTo q1, A4To a4, Q8To q8) {
+                                                         ReadTo q1, A4To a4, Q8To q8, Q8To q8b) {
     pdl_begin();
     __shared__ float red[2][32];
     const int r = blockIdx.x;
@@ -153,26 +179,7 @@ __global__ void __launch_bounds__(kRowThreads) rw_kernel(uint16_t* __restrict__ 
             }
             kern::a4::quantize_row<J, kRowThreads>(v, kDim, a4.q + static_cast<size_t>(r) * a4.ldq, a4.u + r);
         } else if constexpr (kQ == kQ8) {
-            int8_t* qr = q8.q + static_cast<size_t>(r) * q8.ldq;
-            float* sr = q8.s + static_cast<size_t>(r) * (kDim / 32);
-#pragma unroll
-            for (int j = 0; j < kPer; ++j) {
-                const int c = threadIdx.x + j * kRowThreads;
-                const uint16_t b = to_bf(x0[j] * rs * bf(q0.r.w[c]));
-                if (q8.keep16) o[c] = b;
-                const float f = bf(b);
-                float am = fabsf(f);
-#pragma unroll
-                for (int m = 16; m > 0; m >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, m));
-                const float p = am > 0.f ? act::pow2_at_least(__fdiv_rn(am, 127.0f)) : 0.f;
-                if ((threadIdx.x & 31) == 0) sr[c >> 5] = p;
-                // f / p as f (1 / p) while p is normal (1 / p exact), else a division (quant_g32_step)
-                const bool normal = p >= 1.17549435e-38f;
-                const int k = __float2int_rn(normal ? __fmul_rn(f, __frcp_rn(p)) : p > 0.f ? __fdiv_rn(f, p) : 0.f);
-                // group order within a 64-value step: value 32 i + 8 tt + b at byte 16 tt + 8 i + b
-                const int wc = c & 63;
-                qr[(c & ~63) + 16 * ((wc >> 3) & 3) + 8 * (wc >> 5) + (wc & 7)] = static_cast<int8_t>(max(-127, min(127, k)));
-            }
+            put_q8(x0, rs, q0, q8, r);
         } else {
 #pragma unroll
             for (int j = 0; j < kPer; ++j) {
@@ -183,11 +190,15 @@ __global__ void __launch_bounds__(kRowThreads) rw_kernel(uint16_t* __restrict__ 
     }
     if constexpr (kReads >= 2) {
         const float rs = rsqrtf(block_sum(ss1, red[1]) / static_cast<float>(kDim) + kNormEps);
-        uint16_t* o = q1.out + static_cast<size_t>(r) * kDim;
+        if constexpr (kQ8b) {
+            put_q8(x1, rs, q1, q8b, r);
+        } else {
+            uint16_t* o = q1.out + static_cast<size_t>(r) * kDim;
 #pragma unroll
-        for (int j = 0; j < kPer; ++j) {
-            const int c = threadIdx.x + j * kRowThreads;
-            o[c] = to_bf(x1[j] * rs * bf(q1.r.w[c]));
+            for (int j = 0; j < kPer; ++j) {
+                const int c = threadIdx.x + j * kRowThreads;
+                o[c] = to_bf(x1[j] * rs * bf(q1.r.w[c]));
+            }
         }
     }
 }
@@ -662,27 +673,30 @@ cudaError_t rw8(bool write, int nr, uint16_t* R, int n, const float* u1, int ld1
     return cudaGetLastError();
 }
 
-// One rw_kernel launch: the write (kWrite) and q[0 .. nr), q[0]'s codes of kind kQ (a4 / q8 read by that kind only).
+// One rw_kernel launch: the write (kWrite) and q[0 .. nr), q[0]'s codes of kind kQ (a4 / q8 read by that kind only),
+// q[1]'s int8 rows with q8b.
 template <bool kWrite, int kQ>
 void rw_go(uint16_t* R, int n, const float* u1, int ld1, const float* u2, int ld2, Write3 w, const ReadTo* q, int nr,
-           const A4To& a4, const Q8To& q8, cudaStream_t s) {
-    if (nr == 0) go(rw_kernel<kWrite, 0>, n, kRowThreads, 0, s, R, u1, ld1, u2, ld2, w, ReadTo{}, ReadTo{}, A4To{}, Q8To{});
-    else if (nr == 1) go(rw_kernel<kWrite, 1, kQ>, n, kRowThreads, 0, s, R, u1, ld1, u2, ld2, w, q[0], ReadTo{}, a4, q8);
-    else go(rw_kernel<kWrite, 2, kQ>, n, kRowThreads, 0, s, R, u1, ld1, u2, ld2, w, q[0], q[1], a4, q8);
+           const A4To& a4, const Q8To& q8, const Q8To* q8b, cudaStream_t s) {
+    if (nr == 0) go(rw_kernel<kWrite, 0>, n, kRowThreads, 0, s, R, u1, ld1, u2, ld2, w, ReadTo{}, ReadTo{}, A4To{}, Q8To{}, Q8To{});
+    else if (nr == 1) go(rw_kernel<kWrite, 1, kQ>, n, kRowThreads, 0, s, R, u1, ld1, u2, ld2, w, q[0], ReadTo{}, a4, q8, Q8To{});
+    else if (q8b) go(rw_kernel<kWrite, 2, kQ, true>, n, kRowThreads, 0, s, R, u1, ld1, u2, ld2, w, q[0], q[1], a4, q8, *q8b);
+    else go(rw_kernel<kWrite, 2, kQ>, n, kRowThreads, 0, s, R, u1, ld1, u2, ld2, w, q[0], q[1], a4, q8, Q8To{});
 }
 
 template <bool kWrite>
 void rw_go(uint16_t* R, int n, const float* u1, int ld1, const float* u2, int ld2, Write3 w, const ReadTo* q, int nr,
-           const A4To* a4, const Q8To* q8, cudaStream_t s) {
-    if (a4) rw_go<kWrite, kQA4>(R, n, u1, ld1, u2, ld2, w, q, nr, *a4, Q8To{}, s);
-    else if (q8) rw_go<kWrite, kQ8>(R, n, u1, ld1, u2, ld2, w, q, nr, A4To{}, *q8, s);
-    else rw_go<kWrite, kQNone>(R, n, u1, ld1, u2, ld2, w, q, nr, A4To{}, Q8To{}, s);
+           const A4To* a4, const Q8To* q8, const Q8To* q8b, cudaStream_t s) {
+    if (a4) rw_go<kWrite, kQA4>(R, n, u1, ld1, u2, ld2, w, q, nr, *a4, Q8To{}, q8b, s);
+    else if (q8) rw_go<kWrite, kQ8>(R, n, u1, ld1, u2, ld2, w, q, nr, A4To{}, *q8, q8b, s);
+    else rw_go<kWrite, kQNone>(R, n, u1, ld1, u2, ld2, w, q, nr, A4To{}, Q8To{}, q8b, s);
 }
 
-bool codes_ok(const A4To* a4, const Q8To* q8) {
-    if (a4 && q8) return false;
+bool q8_ok(const Q8To* q) { return !q || (q->q && q->s && q->ldq % 16 == 0 && q->ldq >= kDim); }
+bool codes_ok(const A4To* a4, const Q8To* q8, const Q8To* q8b, int nr) {
+    if ((a4 && q8) || (q8b && nr != 2)) return false;
     if (a4 && (!a4->q || !a4->u || a4->ldq % 16 || a4->ldq < kern::a4_row_bytes(kDim))) return false;
-    return !(q8 && (!q8->q || !q8->s || q8->ldq % 16 || q8->ldq < kDim));
+    return q8_ok(q8) && q8_ok(q8b);
 }
 
 }  // namespace
@@ -706,16 +720,16 @@ cudaError_t read(const uint16_t* R, int n, Read3 r, uint16_t* out, cudaStream_t 
     return reads(R, n, &q, 1, s);
 }
 
-cudaError_t reads(const uint16_t* R, int n, const ReadTo* q, int nr, cudaStream_t s, const A4To* a4, const Q8To* q8) {
+cudaError_t reads(const uint16_t* R, int n, const ReadTo* q, int nr, cudaStream_t s, const A4To* a4, const Q8To* q8, const Q8To* q8b) {
     if (n <= 0 || nr <= 0) return cudaSuccess;
-    if (nr > 2 || !codes_ok(a4, q8)) return cudaErrorInvalidValue;
+    if (nr > 2 || !codes_ok(a4, q8, q8b, nr)) return cudaErrorInvalidValue;
     uint16_t* const r = const_cast<uint16_t*>(R);   // not written (kWrite false)
-    if (!a4 && !q8 && n <= g_rw8_rows && fuse_rw()) return rw8(false, nr, r, n, nullptr, 0, nullptr, 0, Write3{}, q, s);
+    if (!a4 && !q8 && !q8b && n <= g_rw8_rows && fuse_rw()) return rw8(false, nr, r, n, nullptr, 0, nullptr, 0, Write3{}, q, s);
     if (nr == 2 && !fuse_rw()) {   // q[0] with its codes, then q[1]
-        rw_go<false>(r, n, nullptr, 0, nullptr, 0, Write3{}, q, 1, a4, q8, s);
-        rw_go<false>(r, n, nullptr, 0, nullptr, 0, Write3{}, q + 1, 1, nullptr, nullptr, s);
+        rw_go<false>(r, n, nullptr, 0, nullptr, 0, Write3{}, q, 1, a4, q8, nullptr, s);
+        rw_go<false>(r, n, nullptr, 0, nullptr, 0, Write3{}, q + 1, 1, nullptr, q8b, nullptr, s);
     } else {
-        rw_go<false>(r, n, nullptr, 0, nullptr, 0, Write3{}, q, nr, a4, q8, s);
+        rw_go<false>(r, n, nullptr, 0, nullptr, 0, Write3{}, q, nr, a4, q8, q8b, s);
     }
     return cudaGetLastError();
 }
@@ -731,17 +745,17 @@ cudaError_t write(uint16_t* R, int n, const float* u1, int ld1, const float* u2,
 }
 
 cudaError_t write_read(uint16_t* R, int n, const float* u1, int ld1, const float* u2, int ld2, Write3 w, const ReadTo* q,
-                       int nr, cudaStream_t s, const A4To* a4, const Q8To* q8) {
+                       int nr, cudaStream_t s, const A4To* a4, const Q8To* q8, const Q8To* q8b) {
     if (n <= 0) return cudaSuccess;
     if (nr < 0 || nr > 2) return cudaErrorInvalidValue;
-    if (nr == 0) a4 = nullptr, q8 = nullptr;
-    if (!codes_ok(a4, q8)) return cudaErrorInvalidValue;
-    if (!a4 && !q8 && n <= g_rw8_rows && fuse_rw()) return rw8(true, nr, R, n, u1, ld1, u2, ld2, w, q, s);
+    if (nr == 0) a4 = nullptr, q8 = nullptr, q8b = nullptr;
+    if (!codes_ok(a4, q8, q8b, nr)) return cudaErrorInvalidValue;
+    if (!a4 && !q8 && !q8b && n <= g_rw8_rows && fuse_rw()) return rw8(true, nr, R, n, u1, ld1, u2, ld2, w, q, s);
     if (nr > 0 && !fuse_rw()) {
-        rw_go<true>(R, n, u1, ld1, u2, ld2, w, q, 0, nullptr, nullptr, s);
-        return reads(R, n, q, nr, s, a4, q8);
+        rw_go<true>(R, n, u1, ld1, u2, ld2, w, q, 0, nullptr, nullptr, nullptr, s);
+        return reads(R, n, q, nr, s, a4, q8, q8b);
     }
-    rw_go<true>(R, n, u1, ld1, u2, ld2, w, q, nr, a4, q8, s);
+    rw_go<true>(R, n, u1, ld1, u2, ld2, w, q, nr, a4, q8, q8b, s);
     return cudaGetLastError();
 }
 
@@ -810,6 +824,13 @@ __global__ void round_bf16_kernel(const float* __restrict__ x, size_t count, uin
         out[i] = to_bf(x[i]);
 }
 }  // namespace
+
+__global__ void after_graph_kernel() {}
+
+cudaError_t after_graph(cudaStream_t s) {
+    after_graph_kernel<<<1, 1, 0, s>>>();
+    return cudaGetLastError();
+}
 
 cudaError_t round_bf16(const float* x, size_t count, uint16_t* out, cudaStream_t s) {
     if (count == 0) return cudaSuccess;

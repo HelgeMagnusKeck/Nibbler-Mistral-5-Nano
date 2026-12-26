@@ -421,25 +421,29 @@ __global__ void __launch_bounds__(kLane, 6) sparse_dec1_kernel(Dec1Args a) {
 
 // Prompt chunks with prompt_moe4: A4 h rows (moe_prompt.h: two NVFP4 terms, unit kA4UnitH) against the unit-major
 // codes on kind::mxf4nvf4, the orientation of the fused A4 kernel (weights = A rows = outputs, h = B columns = pairs).
-// An item is (column tile, slice of 256 outputs), a CTA of 4 warps with 64 outputs each (4 m16 tiles) x 32 pairs
-// (4 n8 tiles); K steps of 64 units, 3 stages by cp.async: the slice's codes [64 units][128 bytes], h [32][64 bytes],
-// the weights' 2 scale blocks [2][256] and h's scale words [32][8]. A fragments: lane (g, t) loads one 4-byte word
-// (outputs 64 w + 8 g .. + 7) of each of its 16 units (8 t .. 8 t + 7 and 32 + 8 t ..) and transposes the 8 x 8
-// nibbles in registers; output 64 w + 8 g + i is row g + 8 (i & 1) of m16 tile i / 2, so the thread's 8 outputs of a
-// pair are one 16-byte store. The h fragments and scales are FusedA4T's (one 16-byte load per column and step). Per
-// output and pair the same mma sequence as the fused kernel's w2 jobs (steps ascending, term 0 then term 1, one
-// accumulator), so the same sums.
+// An item is (column tile, slice of 256 outputs), a CTA of 8 warps, each 64 outputs (4 m16 tiles) x 64 pairs (8 n8
+// tiles): 4 warps take the tile's first 64 pairs and 4 the others, all on one copy of the codes, so an expert's codes
+// and scales are read and transposed once per 128 pairs (levers 58, 102: against 32-pair tiles, three CTAs per SM, w2
+// -12 % on an 8K chunk, -5 % at 4K; codes in host memory gain most, L2 does not keep those lines, lab/hostmix). K steps
+// of 64 units, 3 stages by cp.async: the slice's codes [64 units][128 bytes], h [128][64 bytes], the weights' 2 scale
+// blocks [2][256] and h's scale words [128][8]. A fragments: lane (g, t) loads one 4-byte word (outputs 64 w + 8 g ..
+// + 7) of each of its 16 units (8 t .. 8 t + 7 and 32 + 8 t ..) and transposes the 8 x 8 nibbles in registers; output
+// 64 w + 8 g + i is row g + 8 (i & 1) of m16 tile i / 2, so the thread's 8 outputs of a pair are one 16-byte store. The h fragments
+// and scales are FusedA4T's (one 16-byte load per column and step). Per output and pair the same mma sequence as the
+// fused kernel's w2 jobs (steps ascending, term 0 then term 1, one accumulator), so the same sums.
 constexpr int kQN = 256;                          // outputs per CTA
 constexpr int kQSlices = kLatent / kQN;           // 3
-constexpr int kQThreads = 128;
-constexpr int kQStages = 3;                       // 3 CTAs per SM: 3.2-4.3 % faster than 4 stages (2 CTAs)
+constexpr int kQThreads = 128;                    // of one half: 4 warps
+constexpr int kQStages = 3;
+constexpr int kQNC = 128;                         // pairs per column tile: every other tile of MoeGroup::qt2
+constexpr int kQCols = kQNC / 2;                  // of one half
 constexpr int kQSteps = kExpertHidden / 64;       // 64
 constexpr int kQC = 64 * (kQN / 2);               // codes: 8,192 bytes (unit u's chunk c at u 128 + 16 (c ^ 2 ((u / 8) & 3)))
-constexpr int kQH = kQC;                          // h: 32 rows x 64 bytes
-constexpr int kQWS = kQH + kGroupCols * 64;       // weight scales: 2 blocks x 256
-constexpr int kQHS = kQWS + 2 * kQN;              // h scales: 32 rows x 8 bytes (term 0 word, term 1 word)
-constexpr int kQStage = kQHS + kGroupCols * 8;    // 11,008
-static_assert(kQStage % 16 == 0 && kQStages * kQStage <= 48 * 1024);
+constexpr int kQH = kQC;                          // h: rows x 64 bytes
+constexpr int kQWS = kQH + kQNC * 64;             // weight scales: 2 blocks x 256
+constexpr int kQHS = kQWS + 2 * kQN;              // h scales: rows x 8 bytes (term 0 word, term 1 word)
+constexpr int kQStage = kQHS + kQNC * 8;          // 17,920
+static_assert(kQStage % 16 == 0 && kQNC == 2 * kGroupCols2);
 
 __device__ __forceinline__ void cp8(uint32_t dst, const void* src, bool ok) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(dst), "l"(src), "r"(ok ? 8 : 0) : "memory");
@@ -477,8 +481,8 @@ struct A4Args {
     const uint8_t* codes;
     const uint8_t* scales;
     const float* scale2;
-    const ExpertTile* qt;
-    const int* nq;
+    const ExpertTile* qt2;
+    const int* nq2;
     const int32_t* spair;
     const uint8_t* hq;
     uint16_t* y;
@@ -487,19 +491,22 @@ struct A4Args {
 };
 
 template <bool kS2>
-__global__ void __launch_bounds__(kQThreads, 3) units_a4_kernel(A4Args a) {
+__global__ void __launch_bounds__(2 * kQThreads, 1) units_a4_kernel(A4Args a) {
+    constexpr int NH = kQCols / 32;   // a half's columns in groups of 4 n8 tiles
     __shared__ __align__(16) uint8_t sm[kQStages * kQStage];
     const int q = blockIdx.x / kQSlices, sl = blockIdx.x - q * kQSlices;
-    if (q >= *a.nq) return;
-    const ExpertTile t = a.qt[q];
-    const int ncols = min(t.nend - t.n0, kGroupCols);
+    if (q >= *a.nq2) return;
+    const ExpertTile t = a.qt2[q];
+    if (t.n0 % kQNC) return;   // the tile before takes these pairs
+    const int half = threadIdx.x / kQThreads, tid = threadIdx.x % kQThreads;
+    const int tcols = min(t.nend - t.n0, kQNC), col0 = kQCols * half, ncols = min(tcols - col0, kQCols);   // ncols <= 0: none
     const uint8_t* wc = expert_codes(a.codes, a.ctab, t.e) + kExpertMatCodes + sl * (kQN / 2);
     const uint8_t* ws = kS2 ? nullptr : a.scales + static_cast<size_t>(t.e) * kExpertScales + kExpertMatScales + sl * kQN;
     const uint8_t* w2s2 = kS2 ? a.scales + static_cast<size_t>(t.e) * kExpertS2 + kS2W1 : nullptr;
-    const int tid = threadIdx.x;
     const uint32_t sbase = static_cast<uint32_t>(__cvta_generic_to_shared(sm));
     // Copies of one stage. Codes: pieces tid + 128 j (unit tid / 8 + 16 j, chunk tid % 8). h: row tid / 4, chunk tid % 4.
-    // Weight scales: tid < 32 (block tid / 16, chunk tid % 16). h scales: 32 <= tid < 64 (row tid - 32).
+    // Weight scales: tid < 32 (block tid / 16, chunk tid % 16). h scales: 32 <= tid < 96 (row tid - 32). The codes and
+    // the weight scales by the first half.
     const int cu = tid >> 3, cc = tid & 7;
     uint32_t cdst[4];
 #pragma unroll
@@ -509,20 +516,23 @@ __global__ void __launch_bounds__(kQThreads, 3) units_a4_kernel(A4Args a) {
     }
     const uint8_t* csrc = wc + static_cast<size_t>(cu) * kUnitBytes + 16 * cc;
     const int hr = tid >> 2, hc = tid & 3;
-    const uint8_t* hsrc = a.hq + static_cast<size_t>(t.base + t.n0 + min(hr, ncols - 1)) * kA4H + 16 * hc;
-    const bool hok = hr < ncols;
+    const uint8_t* hsrc = a.hq + static_cast<size_t>(t.base + t.n0) * kA4H + 16 * hc;
     const int sr = tid - 32;
     const bool sok = sr >= 0 && sr < ncols;
-    const uint8_t* ssrc = a.hq + static_cast<size_t>(t.base + t.n0 + min(max(sr, 0), ncols - 1)) * kA4H + kExpertHidden;
+    const uint8_t* ssrc = a.hq + static_cast<size_t>(t.base + t.n0 + min(col0 + max(sr, 0), tcols - 1)) * kA4H + kExpertHidden;
     auto issue = [&](int ks, int st) {
         const uint32_t b = sbase + st * kQStage;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) cp16(b + cdst[j], csrc + (static_cast<size_t>(64 * ks) + 16 * j) * kUnitBytes, true);
-        cp16(b + kQH + hr * 64 + 16 * hc, hsrc + 64 * ks, hok);
+        for (int j = 0; j < 4; ++j)
+            if (half == 0) cp16(b + cdst[j], csrc + (static_cast<size_t>(64 * ks) + 16 * j) * kUnitBytes, true);
+#pragma unroll
+        for (int hf = 0; hf < NH; ++hf)
+            cp16(b + kQH + (col0 + 32 * hf + hr) * 64 + 16 * hc, hsrc + static_cast<size_t>(min(col0 + 32 * hf + hr, tcols - 1)) * kA4H + 64 * ks,
+                 32 * hf + hr < ncols);
         if (tid < 32) {
-            if (!kS2) cp16(b + kQWS + 16 * tid, ws + static_cast<size_t>(2 * ks + (tid >> 4)) * kLatent + 16 * (tid & 15), true);
-        } else if (tid < 64) {
-            cp8(b + kQHS + 8 * sr, ssrc + (ks >> 2) * 32 + (ks & 3) * 8, sok);
+            if (!kS2 && half == 0) cp16(b + kQWS + 16 * tid, ws + static_cast<size_t>(2 * ks + (tid >> 4)) * kLatent + 16 * (tid & 15), true);
+        } else if (tid < 32 + kQCols) {
+            cp8(b + kQHS + 8 * (col0 + sr), ssrc + (ks >> 2) * 32 + (ks & 3) * 8, sok);
         }
     };
     // kS2: thread tid writes the stage's scale word tid (block 2 ks + tid / 64 = chain 2 (ks % 4) + tid / 64 at chain block
@@ -533,7 +543,7 @@ __global__ void __launch_bounds__(kQThreads, 3) units_a4_kernel(A4Args a) {
         const uint32_t v = s2w_e4m3(sw, ks >> 2, sh);
         *reinterpret_cast<uint32_t*>(sm + (ks % kQStages) * kQStage + kQWS + 4 * tid) = v;
     };
-    if constexpr (kS2) {
+    if (kS2 && half == 0) {
         sw = s2w_load(w2s2, sx, 0);
         s2w_resolve(sw, a.esc, 0, sh);
         s2_put(0);
@@ -547,20 +557,20 @@ __global__ void __launch_bounds__(kQThreads, 3) units_a4_kernel(A4Args a) {
         cp_commit();
     }
     const int w = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
-    const int nt = (ncols + 7) >> 3;   // n8 tiles with pairs
+    const int nt = (ncols + 7) >> 3;   // the thread's n8 tiles with pairs
     // this lane's code words: unit 8 tq + c (+ 32) at coff + (8 tq + c) 128 (the chunk's swizzle is 2 tq for all 16)
     const uint32_t coff = 16 * ((2 * w + (g >> 2)) ^ (2 * tq)) + 4 * (g & 3);
     // A scales: row g (lane tq 0) = output 8 g + 2 mi, row g + 8 (tq 1) = + 1: byte (2 mi + (tq & 1)) of the 8 per block
     const uint32_t b0 = tq & 1, b1 = 2 + (tq & 1);
     const uint32_t sel0 = b0 | (b0 << 4) | ((b0 + 4) << 8) | ((b0 + 4) << 12);
     const uint32_t sel1 = b1 | (b1 << 4) | ((b1 + 4) << 8) | ((b1 + 4) << 12);
-    float acc[4][4][4] = {};
+    float acc[4][kQCols / 8][4] = {};
     for (int ks = 0; ks < kQSteps; ++ks) {
         cp_wait<kQStages - 2>();
         __syncthreads();
         if (ks + kQStages - 1 < kQSteps) issue(ks + kQStages - 1, (ks + kQStages - 1) % kQStages);
         cp_commit();
-        if (kS2 && ks + 1 < kQSteps) {   // step ks + 1's scales (its stage is free: step ks - 2 was computed)
+        if (kS2 && half == 0 && ks + 1 < kQSteps) {   // step ks + 1's scales (its stage is free: step ks - 2 was computed)
             s2_put(ks + 1);
             if (ks + 2 < kQSteps) {
                 sw = sw2;
@@ -579,31 +589,37 @@ __global__ void __launch_bounds__(kQThreads, 3) units_a4_kernel(A4Args a) {
         const uint2 s1 = *reinterpret_cast<const uint2*>(p + kQWS + kQN + 64 * w + 8 * g);
         const uint32_t sfa[4] = {__byte_perm(s0.x, s1.x, sel0), __byte_perm(s0.x, s1.x, sel1), __byte_perm(s0.y, s1.y, sel0),
                                  __byte_perm(s0.y, s1.y, sel1)};
-        uint4 xv[4];
-        uint2 hv[4];
 #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            xv[ni] = *reinterpret_cast<const uint4*>(p + kQH + (8 * ni + g) * 64 + 16 * tq);
-            hv[ni] = *reinterpret_cast<const uint2*>(p + kQHS + (8 * ni + g) * 8);
-        }
-        transpose8(lo, rl);
-        transpose8(hi, rh);
+        for (int hf = 0; hf < NH; ++hf) {   // the columns of 4 n8 tiles
+            if (4 * hf >= nt) break;
+            uint4 xv[4];
+            uint2 hv[4];
 #pragma unroll
-        for (int term = 0; term < 2; ++term)
-#pragma unroll
-            for (int mi = 0; mi < 4; ++mi) {
-                const uint32_t af[4] = {rl[2 * mi], rl[2 * mi + 1], rh[2 * mi], rh[2 * mi + 1]};
-#pragma unroll
-                for (int ni = 0; ni < 4; ++ni)
-                    if (ni < nt)
-                        mma_fp4(acc[mi][ni], af, term ? xv[ni].z : xv[ni].x, term ? xv[ni].w : xv[ni].y, sfa[mi],
-                                term ? hv[ni].y : hv[ni].x);
+            for (int ni = 0; ni < 4; ++ni) {
+                xv[ni] = *reinterpret_cast<const uint4*>(p + kQH + (col0 + 32 * hf + 8 * ni + g) * 64 + 16 * tq);
+                hv[ni] = *reinterpret_cast<const uint2*>(p + kQHS + (col0 + 32 * hf + 8 * ni + g) * 8);
             }
+            if (hf == 0) {
+                transpose8(lo, rl);
+                transpose8(hi, rh);
+            }
+#pragma unroll
+            for (int term = 0; term < 2; ++term)
+#pragma unroll
+                for (int mi = 0; mi < 4; ++mi) {
+                    const uint32_t af[4] = {rl[2 * mi], rl[2 * mi + 1], rh[2 * mi], rh[2 * mi + 1]};
+#pragma unroll
+                    for (int ni = 0; ni < 4; ++ni)
+                        if (4 * hf + ni < nt)
+                            mma_fp4(acc[mi][4 * hf + ni], af, term ? xv[ni].z : xv[ni].x, term ? xv[ni].w : xv[ni].y, sfa[mi],
+                                    term ? hv[ni].y : hv[ni].x);
+                }
+        }
     }
     cp_wait<0>();
     const float s = __fmul_rn(a.scale2[2 * t.e + 1], kA4UnitH);
 #pragma unroll
-    for (int ni = 0; ni < 4; ++ni)
+    for (int ni = 0; ni < kQCols / 8; ++ni)
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
             const int c = 8 * ni + 2 * tq + e;
@@ -612,7 +628,7 @@ __global__ void __launch_bounds__(kQThreads, 3) units_a4_kernel(A4Args a) {
 #pragma unroll
             for (int mi = 0; mi < 4; ++mi)
                 v[mi] = kern::ptx::pack_bf16(__fmul_rn(acc[mi][ni][e], s), __fmul_rn(acc[mi][ni][2 + e], s));
-            *reinterpret_cast<uint4*>(a.y + static_cast<size_t>(a.spair[t.base + t.n0 + c]) * kLatent + sl * kQN + 64 * w + 8 * g) =
+            *reinterpret_cast<uint4*>(a.y + static_cast<size_t>(a.spair[t.base + t.n0 + col0 + c]) * kLatent + sl * kQN + 64 * w + 8 * g) =
                 make_uint4(v[0], v[1], v[2], v[3]);
         }
 }
@@ -718,11 +734,12 @@ cudaError_t experts_w2_units16(const ExpertSet& e, const MoeGroup& g, int max_ti
     return cudaGetLastError();
 }
 
-cudaError_t experts_w2_units_a4(const ExpertSet& e, const MoeGroup& g, int max_tiles, const uint8_t* hq, uint16_t* y16, cudaStream_t s) {
-    if (max_tiles <= 0) return cudaSuccess;
-    const A4Args a{e.codes, e.scales, e.scale2, g.qt, g.nq, g.spair, hq, y16, e.esc, e.ctab};
-    if (e.s2) units_a4_kernel<true><<<max_tiles * kQSlices, kQThreads, 0, s>>>(a);
-    else units_a4_kernel<false><<<max_tiles * kQSlices, kQThreads, 0, s>>>(a);
+cudaError_t experts_w2_units_a4(const ExpertSet& e, const MoeGroup& g, int npairs, const uint8_t* hq, uint16_t* y16, cudaStream_t s) {
+    if (npairs <= 0) return cudaSuccess;
+    const A4Args a{e.codes, e.scales, e.scale2, g.qt2, g.nq2, g.spair, hq, y16, e.esc, e.ctab};
+    const int grid = std::min(npairs, kExperts + npairs / kGroupCols2) * kQSlices;
+    if (e.s2) units_a4_kernel<true><<<grid, 2 * kQThreads, 0, s>>>(a);
+    else units_a4_kernel<false><<<grid, 2 * kQThreads, 0, s>>>(a);
     return cudaGetLastError();
 }
 

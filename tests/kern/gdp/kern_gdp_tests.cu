@@ -3,11 +3,11 @@
 // a row -> state table, input and output formats, the window form (the state after every row, for speculative
 // rollback), the W8A8 group codes of the output (q8) against kern/prod's quantizer, the lazy commit (pending rows
 // replayed from staged rows: windows of 1..33 rows, every kept count, several slots, flushes, decode launches, both
-// lazy forms and form switches), a4_follow's A4 rows beside the prompt launch against kern/prod's pass, then the decode,
-// window, prompt and a4_follow timings.
+// lazy forms and form switches), a4_follow's A4 rows beside the prompt launch against kern/prod's pass, the chunked
+// form (prompt_chunked) against FP64 and the serial one, then the decode, window, prompt and a4_follow timings.
 // Exit 0 only if every check passed.
-//   kern_gdp_tests [check] [speed] [prof] [follow]   (none named: check + speed; prof: two launches for Nsight Compute;
-//   follow: only speed's a4_follow part)
+//   kern_gdp_tests [check] [speed] [prof] [follow] [wy]   (none named: check + speed; prof: two launches for Nsight Compute;
+//   follow: only speed's a4_follow part; wy: only the chunked form's checks and its times beside the split kernel's)
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -478,7 +478,7 @@ void lazy_checks(Dev& D) {
 void follow_checks(Dev& D) {
     std::printf("10. a4_follow beside the prompt launch: A4 rows and units == kern/prod prod_a4_quantize of out16, in 4 forms\n"
                 "    (one sequence; 4 sequences in one launch; 2 sequences in 2 launches; one sequence in 4 launches), each run\n"
-                "    twice on the same rows, split and one-CTA kernels, PDL and none, and split + follower as a graph per launch\n"
+                "    twice on the same rows, split, one-CTA and chunked kernels, PDL and none, split / chunked + follower as a graph per launch\n"
                 "    (one exec updated while earlier launches are queued); out16, states as without it; row words 0\n");
     constexpr int kRowB = fp4::kern::a4_row_bytes(kOut), kLdq = kRowB + 32;   // and a gap the follower must not write
     const int rows = D.rows;
@@ -522,11 +522,22 @@ void follow_checks(Dev& D) {
         for (const auto& l : f.launches)
             for (const Seq& s : l)
                 for (int r = 0; r < s.nrows; ++r) in[s.row0 + r] = 1;
+        for (int core = 0; core < 3; ++core) {   // the scan, the chunked form, and a table cut by rows between the two
+        const bool wy = core > 0;
+        auto prompt_core = [&](const Layer& X, const Seq* tab, int ns, cudaStream_t st) -> cudaError_t {
+            if (core == 1) return prompt_chunked(X, tab, ns, st, true);
+            Layer A = X, B = X;
+            A.rows_max = 512, B.rows_min = 513;
+            const cudaError_t e = prompt_split(A, tab, ns, st, true);
+            return e != cudaSuccess ? e : prompt_chunked(B, tab, ns, st, true);
+        };
         // the reference: the same launches without the follower, then the pass over every row of out16
         CK(cudaMemset(D.state + (size_t)base * kStateFloats, 0, sbytes * 4));
         CK(cudaMemset(D.out16, 0, (size_t)rows * kOut * 2));
         for (int pass = 0; pass < 2; ++pass)
-            for (size_t x = 0; x < f.launches.size(); ++x) CK(prompt_split(L0, tabs[x], (int)f.launches[x].size(), 0, true));
+            for (size_t x = 0; x < f.launches.size(); ++x)
+                CK(wy ? prompt_core(L0, tabs[x], (int)f.launches[x].size(), 0)
+                      : prompt_split(L0, tabs[x], (int)f.launches[x].size(), 0, true));
         CK(cudaDeviceSynchronize());
         const auto o16_ref = down(D.out16, (size_t)rows * kOut);
         std::vector<std::vector<float>> st_ref;
@@ -541,8 +552,9 @@ void follow_checks(Dev& D) {
         for (int r = 0; r < rows; ++r)
             if (in[r]) std::memcpy(&q_want[(size_t)r * kLdq], &qr[(size_t)r * kLdq], kRowB), u_want[r] = ur[r];
         // forms 0..3: split / one-CTA kernel, PDL / none, eager launches; 4: split with PDL, each pair captured into a
-        // graph that updates one exec, launched with the earlier ones still queued (src/nano's form)
+        // graph that updates one exec, launched with the earlier ones still queued (src/nano's form); chunked: 0, 1, 4
         for (int form = 0; form < 5; ++form) {
+            if (wy && (form == 2 || form == 3)) continue;
             const bool split = form < 2 || form == 4, pdl = (form & 1) == 0, graph = form == 4;
             Layer L = L0;
             L.done = done;
@@ -556,7 +568,7 @@ void follow_checks(Dev& D) {
                     const int ns = (int)f.launches[x].size();
                     if (graph) CK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal));
                     cudaStream_t st = graph ? gs : 0;
-                    CK(split ? prompt_split(L, tabs[x], ns, st, true) : prompt_cta(L, tabs[x], ns, st, true));
+                    CK(wy ? prompt_core(L, tabs[x], ns, st) : split ? prompt_split(L, tabs[x], ns, st, true) : prompt_cta(L, tabs[x], ns, st, true));
                     CK(a4_follow(D.out16, kOut, q_got, kLdq, u_got, done, tabs[x], ns, st, pdl));
                     if (graph) {
                         cudaGraph_t g;
@@ -574,7 +586,9 @@ void follow_checks(Dev& D) {
                 }
             CK(cudaDeviceSynchronize());
             char what[160];
-            const char* kf = graph ? "split, a graph per launch" : split ? "split" : "one-CTA";
+            const char* kf = core == 2 ? graph ? "split + chunked by rows, a graph per launch" : "split + chunked by rows"
+                                : wy ? graph ? "chunked, a graph per launch" : "chunked"
+                                : graph ? "split, a graph per launch" : split ? "split" : "one-CTA";
             const char* pf = pdl ? "PDL" : "no PDL";
             std::snprintf(what, sizeof what, "%s, %s, %s: A4 rows == prod_a4_quantize(out16), the rest untouched", f.name, kf, pf);
             same(down(q_got, nq), q_want, what);
@@ -588,6 +602,7 @@ void follow_checks(Dev& D) {
             }
             std::snprintf(what, sizeof what, "%s, %s, %s: every row word back at 0", f.name, kf, pf);
             same(down(done, (size_t)rows), std::vector<unsigned>(rows, 0u), what);
+        }
         }
     }
     if (gx) CK(cudaGraphExecDestroy(gx));
@@ -901,6 +916,126 @@ void checks(Dev& D, const HostW& W, const Rows& R) {
     follow_checks(D);
 }
 
+// Section 11 (README "Chunked form"): prompt_chunked against decode's kernel (prompt_cta) and the FP64 reference. Its bits are
+// not decode's: r, o and S within a tolerance, hist and everything a launch must not touch exactly.
+void wy_checks(Dev& D, const HostW& W, const Rows& R) {
+    std::printf("11. the chunked form (prompt_chunked): against FP64 and against the serial form\n");
+    const size_t sbytes = kStateFloats * 4;
+    const auto tab = [&] { return reinterpret_cast<const Seq*>(D.table); };
+    {   // from zero, 300 rows (18 full runs and 12 rows), both forms against FP64
+        const int T = 300, st = 90;
+        RefState ref;
+        std::vector<double> n_ref((size_t)T * kOut), o_ref((size_t)T * kOut);
+        for (int r = 0; r < T; ++r)
+            ref_token(W, &R.m[(size_t)r * kM], &R.z[(size_t)r * kZ], &R.ab[(size_t)r * kAB], ref, &n_ref[(size_t)r * kOut],
+                      &o_ref[(size_t)r * kOut], true);
+        for (int form = 0; form < 2; ++form) {
+            CK(cudaMemset(D.state + (size_t)st * kStateFloats, 0, sbytes));
+            const Seq q{0, T, st, 0};
+            std::memcpy(D.table, &q, sizeof q);
+            const Layer L = make_layer(D, 0, true, false);
+            CK(form ? prompt_chunked(L, tab(), 1, 0, true) : prompt_cta(L, tab(), 1, 0, true));
+            CK(cudaDeviceSynchronize());
+            const auto n = down(D.out, n_ref.size()), o = down(D.o, o_ref.size());
+            Err en, eo, eS;
+            for (size_t e = 0; e < n.size(); ++e) en.add(n[e], n_ref[e]), eo.add(o[e], o_ref[e]);
+            int hb = 0;
+            compare_state(get_state(D, st), ref, eS, hb);
+            report(form ? "chunked, 300 rows from zero: o" : "serial, 300 rows from zero: o", eo, form ? 1e-2 : 1e-2, form ? 2e-3 : 1e-3);
+            report(form ? "chunked: out" : "serial: out", en, 2e-2, 3e-3);
+            report(form ? "chunked: S after the last row" : "serial: S after the last row", eS, 1e-2, 2e-3);
+            check(hb == 0, "hist exact");
+        }
+    }
+    for (int form = 0; form < 2; ++form) {   // several sequences in one launch, from states after a 21-row prefix
+        const bool f32 = form == 0;
+        const int a = 90, b = 94, c = 98;   // states: serial, chunked, chunked again
+        CK(cudaMemset(D.state + (size_t)a * kStateFloats, 0, sbytes * 4));
+        const Layer L0 = make_layer(D, 0, f32, !f32);
+        for (int q = 0; q < 4; ++q) {
+            const Seq p{500 + 3 * q, 21, a + q, 0};
+            std::memcpy(D.table, &p, sizeof p);
+            CK(prompt_cta(L0, tab(), 1, 0, false));
+            CK(cudaDeviceSynchronize());
+        }
+        for (int to : {b, c})
+            CK(cudaMemcpy(D.state + (size_t)to * kStateFloats, D.state + (size_t)a * kStateFloats, sbytes * 4, cudaMemcpyDeviceToDevice));
+        struct Got {
+            std::vector<float> out, o;
+            std::vector<uint16_t> out16;
+        };
+        auto run = [&](bool wy, int base) {
+            const std::vector<Seq> seqs = {{0, 970, base, 0}, {970, 37, base + 1, 0}, {0, 0, base + 2, 0}, {1007, 1, base + 3, 0}};
+            std::memcpy(D.table, seqs.data(), seqs.size() * sizeof(Seq));
+            CK(cudaMemset(D.out, 0x55, (size_t)D.rows * kOut * 4));
+            CK(cudaMemset(D.out16, 0x55, (size_t)D.rows * kOut * 2));
+            CK(cudaMemset(D.o, 0, (size_t)D.rows * kOut * 4));
+            CK(wy ? prompt_chunked(L0, tab(), 4, 0, true) : prompt_cta(L0, tab(), 4, 0, true));
+            CK(cudaDeviceSynchronize());
+            const size_t nv = (size_t)D.rows * kOut;
+            return Got{down(D.out, nv), down(D.o, nv), down(D.out16, nv)};
+        };
+        const Got gs = run(false, a), gw = run(true, b), gw2 = run(true, c);
+        const char* f = f32 ? "f32 rows" : "bf16 rows";
+        char what[128];
+        Err en, eo;
+        const size_t live = (size_t)1008 * kOut;
+        for (size_t e = 0; e < live; ++e) {
+            en.add(f32 ? gw.out[e] : bf2f(gw.out16[e]), f32 ? gs.out[e] : bf2f(gs.out16[e]));
+            eo.add(gw.o[e], gs.o[e]);
+        }
+        std::snprintf(what, sizeof what, "%s, 4 sequences: o against serial", f);
+        report(what, eo, 1e-2, 2e-3);
+        std::snprintf(what, sizeof what, "%s: out against serial", f);
+        report(what, en, 2e-2, 3e-3);
+        check(std::memcmp(gs.out.data() + live, gw.out.data() + live, (gs.out.size() - live) * 4) == 0 &&
+                  std::memcmp(gs.out16.data() + live, gw.out16.data() + live, (gs.out16.size() - live) * 2) == 0,
+              "no row outside the launch written");
+        same(gw2.out, gw.out, "the same launch again: out");
+        same(gw2.out16, gw.out16, "the same launch again: out16");
+        {   // one table, two launches cut by rows (Layer::rows_min / rows_max): 970 rows chunked, 37 and 1 in the scan
+            for (int q = 0; q < 4; ++q) {   // the states before the launches again
+                const Seq p{500 + 3 * q, 21, c + 4 + q, 0};
+                CK(cudaMemset(D.state + (size_t)p.state * kStateFloats, 0, sbytes));
+                CK(cudaDeviceSynchronize());
+                std::memcpy(D.table, &p, sizeof p);
+                CK(prompt_cta(L0, tab(), 1, 0, false));
+                CK(cudaDeviceSynchronize());
+            }
+            const std::vector<Seq> seqs = {{0, 970, c + 4, 0}, {970, 37, c + 5, 0}, {0, 0, c + 6, 0}, {1007, 1, c + 7, 0}};
+            std::memcpy(D.table, seqs.data(), seqs.size() * sizeof(Seq));
+            CK(cudaMemset(D.out, 0x55, (size_t)D.rows * kOut * 4));
+            CK(cudaMemset(D.out16, 0x55, (size_t)D.rows * kOut * 2));
+            CK(cudaMemset(D.o, 0, (size_t)D.rows * kOut * 4));
+            Layer Ls = L0, Lc = L0;
+            Ls.rows_max = 512, Lc.rows_min = 513;
+            CK(prompt_split(Ls, tab(), 4, 0, true));
+            CK(prompt_chunked(Lc, tab(), 4, 0, true));
+            CK(cudaDeviceSynchronize());
+            const auto o = down(D.o, (size_t)D.rows * kOut);
+            const size_t cut = (size_t)970 * kOut;
+            check(std::memcmp(o.data(), gw.o.data(), cut * 4) == 0 && std::memcmp(o.data() + cut, gs.o.data() + cut, (o.size() - cut) * 4) == 0,
+                  "one table cut by rows: o of 970 rows == chunked, the others == serial");
+            bool eq = true;
+            for (int q = 0; q < 4; ++q) eq = eq && get_state(D, c + 4 + q) == get_state(D, (q == 0 ? b : a) + q);
+            check(eq, "one table cut by rows: the states likewise");
+        }
+        for (int q = 0; q < 4; ++q) {
+            const auto x = get_state(D, a + q), y = get_state(D, b + q);
+            same(get_state(D, c + q), y, "the same launch again: state");
+            if (q == 2) {
+                same(y, x, "the idle sequence's state untouched");
+                continue;
+            }
+            Err eS;
+            for (size_t e = 0; e < kStateS; ++e) eS.add(y[e], x[e]);
+            std::snprintf(what, sizeof what, "%s, sequence %d: S against serial", f, q);
+            report(what, eS, 1e-2, 2e-3);
+            check(std::memcmp(x.data() + kStateS, y.data() + kStateS, sbytes - kStateS * 4) == 0, "hist == serial");
+        }
+    }
+}
+
 // ---- timing ----
 __global__ void flush_kernel(float* p, size_t n, float v) {
     for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x)
@@ -1042,6 +1177,61 @@ void follow_speed(Dev& D, cudaStream_t s) {
     CK(cudaEventDestroy(e0));
     CK(cudaEventDestroy(e1));
     for (void* p : {(void*)mf, (void*)zf, (void*)abf, (void*)o16, (void*)q, (void*)u, (void*)done}) CK(cudaFree(p));
+}
+
+// prompt_chunked against prompt_split: one sequence of D.rows rows and one of 8,192 (the inputs repeated), f32 and bf16 rows in,
+// the forms in turn, medians.
+void wy_speed(Dev& D, cudaStream_t s) {
+    const int T = 8192, R = D.rows;
+    float *mf = dalloc<float>((size_t)T * (kM + kZ + kAB));   // rows of q k v | z | a b as src/nano's product writes them
+    uint16_t* mh = dalloc<uint16_t>((size_t)T * (kM + kZ + kAB));
+    uint16_t* o16 = dalloc<uint16_t>((size_t)T * kOut);
+    constexpr int ld = kM + kZ + kAB;
+    for (int k = 0; k < T / R; ++k) {
+        const size_t at = (size_t)k * R * ld;
+        auto put = [&](auto* dst, const auto* a, const auto* b, const auto* c) {
+            const size_t e = sizeof(*dst);
+            CK(cudaMemcpy2D(dst + at, ld * e, a, kM * e, kM * e, R, cudaMemcpyDeviceToDevice));
+            CK(cudaMemcpy2D(dst + at + kM, ld * e, b, kZ * e, kZ * e, R, cudaMemcpyDeviceToDevice));
+            CK(cudaMemcpy2D(dst + at + kM + kZ, ld * e, c, kAB * e, kAB * e, R, cudaMemcpyDeviceToDevice));
+        };
+        put(mf, D.mf, D.zf, D.abf);
+        put(mh, D.m, D.z, D.ab);
+    }
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    for (const int n : {R, T})
+        for (const bool f32 : {true, false}) {
+            const Seq q{0, n, 0, 0};
+            CK(cudaStreamSynchronize(s));
+            std::memcpy(D.table, &q, sizeof q);
+            Layer L = make_layer(D, 0, f32, true);
+            const char* p = f32 ? reinterpret_cast<const char*>(mf) : reinterpret_cast<const char*>(mh);
+            const size_t e = f32 ? 4 : 2;
+            L.q = p, L.k = p + kQ * e, L.v = p + (kQ + kK) * e, L.z = p + kM * e, L.a = p + (kM + kZ) * e, L.b = p + (kM + kZ + kA) * e;
+            L.ld_q = L.ld_k = L.ld_v = L.ld_z = L.ld_a = L.ld_b = ld;
+            L.out16 = o16, L.o_debug = nullptr;
+            std::vector<float> t[2];
+            for (int it = 0; it < 13; ++it)
+                for (int f = 0; f < 2; ++f) {
+                    CK(cudaEventRecord(e0, s));
+                    for (int k = 0; k < 4; ++k)
+                        CK(f ? prompt_chunked(L, reinterpret_cast<const Seq*>(D.table), 1, s) : prompt_split(L, reinterpret_cast<const Seq*>(D.table), 1, s));
+                    CK(cudaEventRecord(e1, s));
+                    CK(cudaEventSynchronize(e1));
+                    float ms;
+                    CK(cudaEventElapsedTime(&ms, e0, e1));
+                    if (it >= 1) t[f].push_back(ms * 1000.0f / 4);
+                }
+            for (auto& v : t) std::sort(v.begin(), v.end());
+            const float a = t[0][t[0].size() / 2], b = t[1][t[1].size() / 2];
+            std::printf("  prompt %5d %s rows: serial %6.0f us (%.3f us per token), chunked %6.0f (%.3f), best %.3f / %.3f; %.0f GB/s in\n", n,
+                        f32 ? "f32 " : "bf16", a, a / n, b, b / n, t[0][0] / n, t[1][0] / n, (double)n * ld * e / (b * 1e3));
+        }
+    CK(cudaEventDestroy(e0));
+    CK(cudaEventDestroy(e1));
+    for (void* p : {(void*)mf, (void*)mh, (void*)o16}) CK(cudaFree(p));
 }
 
 void speed(Dev& D) {
@@ -1260,18 +1450,19 @@ void speed(Dev& D) {
 }   // namespace
 
 int main(int argc, char** argv) {
-    bool do_check = false, do_speed = false, do_prof = false, do_follow = false;
+    bool do_check = false, do_speed = false, do_prof = false, do_follow = false, do_wy = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "check")) do_check = true;
         else if (!std::strcmp(argv[i], "speed")) do_speed = true;
         else if (!std::strcmp(argv[i], "prof")) do_prof = true;
         else if (!std::strcmp(argv[i], "follow")) do_follow = true;
+        else if (!std::strcmp(argv[i], "wy")) do_wy = true;
         else {
-            std::printf("usage: kern_gdp_tests [check] [speed] [prof] [follow]\n");
+            std::printf("usage: kern_gdp_tests [check] [speed] [prof] [follow] [wy]\n");
             return 1;
         }
     }
-    if (!do_check && !do_speed && !do_prof && !do_follow) do_check = do_speed = true;
+    if (!do_check && !do_speed && !do_prof && !do_follow && !do_wy) do_check = do_speed = true;
 
     // Random weights in the checkpoint's ranges (spec 00 [C3]: A_log -4.47..7.84, dt_bias -10.2..3.8), inputs ~ N(0, 1).
     std::mt19937 rng(20261218);
@@ -1322,11 +1513,18 @@ int main(int argc, char** argv) {
     CK(cudaHostAlloc(&D.table, 4096, cudaHostAllocMapped));
 
     if (do_check) checks(D, W, R);
+    if (do_check || do_wy) wy_checks(D, W, R);
     if (do_speed) speed(D);
     if (do_follow && !do_speed) {   // only section (e) of speed
         cudaStream_t s;
         CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
         follow_speed(D, s);
+        CK(cudaStreamDestroy(s));
+    }
+    if (do_speed || do_wy) {
+        cudaStream_t s;
+        CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+        wy_speed(D, s);
         CK(cudaStreamDestroy(s));
     }
     if (do_prof) {   // one prompt launch of all rows and one 1-row decode, nothing checked: for Nsight Compute
@@ -1340,6 +1538,6 @@ int main(int argc, char** argv) {
         CK(cudaDeviceSynchronize());
         std::printf("prof: one prompt launch of %d rows, one 1-row decode\n", D.rows);
     }
-    if (do_check) std::printf("%s: %d checks, %d failed\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
+    if (do_check || do_wy) std::printf("%s: %d checks, %d failed\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -1,10 +1,12 @@
 // fuse_test.cpp - nano_fuse_test: the decode step's fused small kernels against the launches they replace, no model.
 // Lever 1: k::route_group against k::route + k::moe_group_build (the same ids and weights bit for bit; the same tiles,
 // ranges and per-expert pairs), on random logits and on logits with many tied keys, at 1 .. 264 rows, twice in a row
-// (the ticket is left at zero). Lever 3: k::moe_combine_parts against experts_w2_parts_sum + moe_combine (the same
-// bits). Lever 2: k::reads / k::write_read as clusters (k::rw_cluster_rows) against the one-CTA form (the same streams
-// and reads). Then the speed of each form as CUDA graphs of 28 layers (PDL launches as in the decode graph), medians of
-// alternating replays.
+// (the ticket is left at zero), the experts ascending and in a shuffled order (lever 58's `ord`). Lever 3:
+// k::moe_combine_parts against experts_w2_parts_sum + moe_combine (the same bits). Lever 2: k::reads / k::write_read as
+// clusters (k::rw_cluster_rows) against the one-CTA form (the same streams and reads). Levers 67 and 24: the int8 rows
+// the prompt's reads write (each read's Q8To, alone and together) against kern::prod8g_quantize of the bf16 rows (the
+// same codes and scales). Then the speed of each form as CUDA graphs of 28 layers (PDL launches as in the decode graph),
+// medians of alternating replays.
 // Run: pwsh -File tools\gpu.ps1 -TimeoutSec 120 build\<name>\bin\nano_fuse_test.exe [--reps 21]
 #include <algorithm>
 #include <cmath>
@@ -16,6 +18,7 @@
 
 #include <cuda_runtime.h>
 
+#include "src/kern/prod/k8.h"
 #include "src/nano/dims.h"
 #include "src/nano/kernels.h"
 #include "src/nano/moe_prompt.h"
@@ -106,6 +109,24 @@ bool same_groups(const Groups& a, const Groups& b, const std::vector<int32_t>& i
     return true;
 }
 
+// The tiles take the chosen experts in the order ord (ascending without one), each expert's pairs in one range, the
+// ranges one after another.
+bool in_order(const Groups& g, const std::vector<int32_t>& ids, const std::vector<uint16_t>* ord) {
+    int cnt[kExperts] = {};
+    for (int32_t e : ids) ++cnt[e];
+    size_t q = 0, q2 = 0;
+    int base = 0;
+    for (int i = 0; i < kExperts; ++i) {
+        const int e = ord ? (*ord)[static_cast<size_t>(i)] : i, c = cnt[e];
+        for (int n0 = 0; n0 < c; n0 += k::kGroupCols, ++q)
+            if (q >= g.qt.size() || !same_tile(g.qt[q], {e, n0, c, base})) return false;
+        for (int n0 = 0; n0 < c; n0 += k::kGroupCols2, ++q2)
+            if (q2 >= g.qt2.size() || !same_tile(g.qt2[q2], {e, n0, c, base})) return false;
+        base += c;
+    }
+    return q == g.qt.size() && q2 == g.qt2.size();
+}
+
 int run(int argc, char** argv) {
     int reps = 21;
     for (int i = 1; i + 1 < argc; i += 2) {
@@ -158,6 +179,13 @@ int run(int argc, char** argv) {
     for (uint16_t& v : hl) v = to_bf16(static_cast<float>(1.0 + 0.3 * rng.gauss()));
     CK(cudaMemcpy(lnorm, hl.data(), kLatent * 2, cudaMemcpyHostToDevice));
 
+    std::vector<uint16_t> ho(kExperts);   // a shuffled order of the experts
+    for (int e = 0; e < kExperts; ++e) ho[static_cast<size_t>(e)] = static_cast<uint16_t>(e);
+    for (int e = kExperts - 1; e > 0; --e) std::swap(ho[static_cast<size_t>(e)], ho[static_cast<size_t>(rng.next() % static_cast<uint64_t>(e + 1))]);
+    uint16_t* dord = nullptr;
+    CK(cudaMalloc(&dord, kExperts * 2));
+    CK(cudaMemcpy(dord, ho.data(), kExperts * 2, cudaMemcpyHostToDevice));
+
     // ---- lever 1: route + grouping
     int checks = 0;
     const int rows_list[] = {1, 2, 3, 8, 16, 33, 64, 264};
@@ -178,11 +206,13 @@ int run(int argc, char** argv) {
             for (float& v : hx) v = static_cast<float>(rng.gauss() * (rng.uni() < 0.02 ? 1e4 : 1.0));   // some past f16's range
             CK(cudaMemcpy(flat, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
             const int P = n * kExpertsPerToken;
-            for (int twice = 0; twice < 2; ++twice) {
+            for (int pass = 0; pass < 3; ++pass) {   // 0: without the rounding, 1: with it, 2: with it in the shuffled order
+                const bool twice = pass > 0;
+                const uint16_t* ord = pass == 2 ? dord : nullptr;
                 CK(k::route(z, n, bias, ids0, wts0, s));
-                CK(k::moe_group_build(ids0, P, g0, s));
+                CK(k::moe_group_build(ids0, P, g0, s, ord));
                 CK(k::gather_f16(flat, kLatent, kLatent, nullptr, n, lat0, s));
-                CK(k::route_group(z, n, bias, ids1, wts1, g1, ticket, s, twice ? flat : nullptr, lat1));
+                CK(k::route_group(z, n, bias, ids1, wts1, g1, ticket, s, twice ? flat : nullptr, lat1, ord));
                 CK(cudaStreamSynchronize(s));
                 if (twice) {
                     std::vector<uint16_t> la(static_cast<size_t>(n) * kLatent), lb(la.size());
@@ -202,6 +232,7 @@ int run(int argc, char** argv) {
                 if (read_groups(g0, P, ga) || read_groups(g1, P, gb)) return 1;
                 std::string why;
                 if (!same_groups(ga, gb, a, why)) return std::printf("FAIL grouping, form %d, %d rows: %s\n", form, n, why.c_str()), 1;
+                if (!in_order(ga, a, ord ? &ho : nullptr)) return std::printf("FAIL grouping order, form %d, %d rows, pass %d\n", form, n, pass), 1;
                 int tk = -1;
                 CK(cudaMemcpy(&tk, ticket, 4, cudaMemcpyDeviceToHost));
                 if (tk != 0) return std::printf("FAIL ticket %d after %d rows\n", tk, n), 1;
@@ -210,7 +241,8 @@ int run(int argc, char** argv) {
         }
     }
     std::printf("route_group: ids, weights, tiles, ranges and pairs equal to route + moe_group_build, the latent rows to gather_f16's: "
-                "%d launches (3 kinds of logits x 1..264 rows x without and with the rounding), ticket back at 0\n", checks);
+                "%d launches (3 kinds of logits x 1..264 rows x without and with the rounding, and in a shuffled order of the "
+                "experts), ticket back at 0\n", checks);
 
     // ---- lever 3: combine with the parts' sum
     int cchecks = 0;
@@ -277,6 +309,7 @@ int run(int argc, char** argv) {
                 CK(cudaMemset(o01, 0, obytes));
                 CK(cudaMemset(o10, 0xff, obytes));
                 CK(cudaMemset(o11, 0xff, obytes));
+                CK(cudaDeviceSynchronize());   // the memsets are the null stream's, s does not wait for it
                 const float* b = mode == 1 ? u2 : nullptr;
                 k::rw_cluster_rows(0);
                 if (mode == 2) CK(k::reads(R0, n, qa, nr, s));
@@ -305,6 +338,59 @@ int run(int argc, char** argv) {
     }
     std::printf("reads / write_read as clusters: the streams and reads of the one-CTA form, %d cases (1..32 rows, 0..2 reads, "
                 "with and without a second update, reads alone)\n", rchecks);
+
+    // ---- levers 67 and 24: the reads' int8 rows, bit 0 the first read's and bit 1 the second's
+    int8_t* qc[3] = {};   // the first read's, the second's, the pass's
+    float* qs[3] = {};
+    const size_t cbytes = static_cast<size_t>(kRwRows) * kDim, sbytes = static_cast<size_t>(kRwRows) * (kDim / 32) * 4;
+    for (int i = 0; i < 3; ++i) {
+        CK(cudaMalloc(&qc[i], cbytes));
+        CK(cudaMalloc(&qs[i], sbytes));
+    }
+    int qchecks = 0;
+    for (int n : {1, 7, 64})
+        for (int which = 1; which <= 3; ++which)
+            for (int mode = 0; mode < 4; ++mode) {   // bit 0: write_read, else reads; bit 1: the bf16 rows not kept
+                const k::ReadTo qa[2] = {{k::Read3{0.3f, 0.5f, 0.2f, nw0}, o00}, {k::Read3{-0.1f, 0.8f, 0.4f, nw1}, o01}};
+                const k::ReadTo qb[2] = {{qa[0].r, o10}, {qa[1].r, o11}};
+                const bool keep = (mode & 2) == 0;
+                const k::Q8To t0{qc[0], kDim, qs[0], keep}, t1{qc[1], kDim, qs[1], keep};
+                const k::Q8To *q8 = which & 1 ? &t0 : nullptr, *q8b = which & 2 ? &t1 : nullptr;
+                CK(cudaMemcpy(R1, R0, rbytes, cudaMemcpyDeviceToDevice));
+                CK(cudaMemset(o10, 0xff, obytes));
+                CK(cudaMemset(o11, 0xff, obytes));
+                if (mode & 1) {
+                    CK(k::write_read(R0, n, u1, kDim, u2, kDim, w3, qa, 2, s));
+                    CK(k::write_read(R1, n, u1, kDim, u2, kDim, w3, qb, 2, s, nullptr, q8, q8b));
+                } else {
+                    CK(k::reads(R0, n, qa, 2, s));
+                    CK(k::reads(R1, n, qb, 2, s, nullptr, q8, q8b));
+                }
+                CK(cudaStreamSynchronize(s));
+                const size_t nx = static_cast<size_t>(n) * kDim, ns = static_cast<size_t>(n) * (kDim / 32);
+                for (int q = 0; q < 2; ++q) {
+                    const bool codes = (which >> q) & 1;
+                    std::vector<uint16_t> xa(nx), xb(nx);
+                    CK(cudaMemcpy(xa.data(), q ? o01 : o00, nx * 2, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(xb.data(), q ? o11 : o10, nx * 2, cudaMemcpyDeviceToHost));
+                    if (codes && !keep) std::fill(xa.begin(), xa.end(), uint16_t{0xffff});   // untouched
+                    if (xa != xb) return std::printf("FAIL int8 reads (%d), %d rows, mode %d: read %d's bf16 rows\n", which, n, mode, q), 1;
+                    if (!codes) continue;
+                    CK(kern::prod8g_quantize(kern::XFmt::x16, q ? o01 : o00, kDim, kDim, qc[2], kDim, qs[2], n, nullptr, s));
+                    CK(cudaStreamSynchronize(s));
+                    std::vector<int8_t> ca(nx), cb(nx);
+                    std::vector<float> sa(ns), sb(ns);
+                    CK(cudaMemcpy(ca.data(), qc[2], nx, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(cb.data(), qc[q], nx, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(sa.data(), qs[2], ns * 4, cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(sb.data(), qs[q], ns * 4, cudaMemcpyDeviceToHost));
+                    if (ca != cb || std::memcmp(sa.data(), sb.data(), ns * 4) != 0)
+                        return std::printf("FAIL int8 reads (%d), %d rows, mode %d: read %d's codes or scales\n", which, n, mode, q), 1;
+                }
+                ++qchecks;
+            }
+    std::printf("the reads' int8 rows: the codes and scales of prod8g_quantize, %d cases (1..64 rows, either read and both, "
+                "reads and write_read, bf16 rows kept or not)\n", qchecks);
 
     // ---- speed: graphs of 28 layers per form, replays alternating
     cudaEvent_t e0 = nullptr, e1 = nullptr;

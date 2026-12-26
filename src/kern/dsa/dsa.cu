@@ -152,6 +152,28 @@ __device__ __forceinline__ void ldsm_x4_t(uint32_t (&r)[4], const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
 }
+// 32 rows of 16 bytes (lane l gives row l's address), transposed, as B operands of two m16n8k32 products: lane 4 g + t gets
+// rows 4 t .. 4 t + 3 of columns g (r0) and g + 8 (r1), rows 16 + 4 t .. of the same columns in r2 and r3.
+__device__ __forceinline__ void ldsm_t8(uint32_t (&r)[4], const void* p) {
+    const uint32_t s = (uint32_t)__cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+// Four values as e4m3 codes (RN, saturating), v0 in the lowest byte.
+__device__ __forceinline__ uint32_t e4m3x4(float v0, float v1, float v2, float v3) {
+    uint32_t r;
+    asm("{ .reg .b16 a, b;\n\t"
+        "cvt.rn.satfinite.e4m3x2.f32 a, %2, %1;\n\t"
+        "cvt.rn.satfinite.e4m3x2.f32 b, %4, %3;\n\t"
+        "mov.b32 %0, {a, b}; }"
+        : "=r"(r) : "f"(v0), "f"(v1), "f"(v2), "f"(v3));
+    return r;
+}
+__device__ __forceinline__ float ex2_ftz(float x) {
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
 __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
@@ -1511,6 +1533,91 @@ __device__ __forceinline__ void store_out(const AttArgs& a, int r, int i, float 
     else if (a.out) *reinterpret_cast<float2*>(a.out + (size_t)r * a.ld_out + i) = make_float2(v0, v1);
 }
 
+// A row's outputs beside bf16(o), for the 64-dim step k of heads g and g + 8 (a warp's lanes 4 g .. 4 g + 3): w[head][j]
+// holds the bf16 values of dims 64 k + 8 j + 2 t and + 1.
+//
+// The A4 rows (a4p.cuh: kern/prod's pass's bytes), u the row's unit. Lanes 4 g .. 4 g + 3 hold the pairs t of 16-value
+// block b (j = 2 b + half), so a block's amax is a reduction over 4 lanes, and transpose4 turns the lanes' code bytes
+// into words.
+__device__ __forceinline__ void store_a4(const AttArgs& a, int r, int k, const uint32_t (&w)[2][8], float u) {
+    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    uint8_t* const qr = a.a4 + (size_t)r * a.ld_a4;
+    // Both heads at once (independent work for 4 warps a CTA). A block's step is computed once, by lane t for
+    // block t (a division and a reciprocal: the epilogue's dearest operations), and shared over the 4 lanes.
+    float x[2][2][8];   // [head][half][2 b + e]: value 16 b + 8 half + 2 t + e of the head's step
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh)
+#pragma unroll
+        for (int b = 0; b < 4; ++b)
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                const uint32_t v = w[hh][2 * b + hf];
+                x[hh][hf][2 * b] = bf16_val((uint16_t)(v & 0xffffu)), x[hh][hf][2 * b + 1] = bf16_val((uint16_t)(v >> 16));
+            }
+    uint32_t c[2][2][2], kb[2][2];   // code words [head][term][half] (byte b: block b's pair t); block t's scale byte
+#pragma unroll
+    for (int tm = 0; tm < 2; ++tm)
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            float lm[4];
+#pragma unroll
+            for (int b = 0; b < 4; ++b)
+                lm[b] = fmaxf(fmaxf(fabsf(x[hh][0][2 * b]), fabsf(x[hh][0][2 * b + 1])),
+                              fmaxf(fabsf(x[hh][1][2 * b]), fabsf(x[hh][1][2 * b + 1])));
+            const float qt = kern::a4p::step(kern::a4p::max4_scatter(lm), u, kb[hh][tm]);
+            const float it = __frcp_rn(qt);
+            float q[4], inv[4];
+#pragma unroll
+            for (int b = 0; b < 4; ++b) q[b] = __shfl_sync(kFull, qt, b, 4), inv[b] = __shfl_sync(kFull, it, b, 4);
+            c[hh][tm][0] = kern::a4p::codes4(x[hh][0], q, inv);
+            c[hh][tm][1] = kern::a4p::codes4(x[hh][1], q, inv);
+        }
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+        const int step = 4 * (g + 8 * hh) + k;
+        // lane t: the words of block t (bytes from lanes 4 g .. 4 g + 3) where a4.cuh puts them (half hf at
+        // 16 (2 (t & 1) + hf) + 4 (t >> 1) of the step's 64 code bytes, term 1 at + 8), and its scale bytes
+        uint8_t* const sp = qr + step * 64 + 16 * (2 * (t & 1)) + 4 * (t >> 1);
+#pragma unroll
+        for (int tm = 0; tm < 2; ++tm)
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf)
+                *reinterpret_cast<uint32_t*>(sp + 16 * hf + 8 * tm) = kern::a4p::transpose4(c[hh][tm][hf]);
+        qr[kQ + 8 * step + t] = (uint8_t)kb[hh][0];
+        qr[kQ + 8 * step + 4 + t] = (uint8_t)kb[hh][1];
+    }
+}
+
+// The W8A8 group codes of bf16(o) (q8g.cuh): head h's dims 64 k + 32 i .. + 31 (j / 4 = i) are a group, so its amax is
+// two butterfly steps of fmaxf.
+__device__ __forceinline__ void store_q8(const AttArgs& a, int r, int k, const uint32_t (&w)[2][8]) {
+    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    int8_t* const qr = a.q8 + (size_t)r * a.ld_q8;
+    float* const sr = a.xs8 + (size_t)r * (kQ / 32);
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+        const int c0 = (g + 8 * hh) * kDim + 64 * k;
+        float am[2] = {0.0f, 0.0f}, p[2];
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+            am[j >> 2] = fmaxf(am[j >> 2], fmaxf(fabsf(bf16_val((uint16_t)(w[hh][j] & 0xffffu))), fabsf(bf16_val((uint16_t)(w[hh][j] >> 16)))));
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            am[i] = fmaxf(am[i], __shfl_xor_sync(kFull, am[i], 1));
+            am[i] = fmaxf(am[i], __shfl_xor_sync(kFull, am[i], 2));
+            p[i] = kern::q8g::scale(am[i]);
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {   // an even dim: the pair's codes are adjacent bytes
+            const float pj = p[j >> 2];
+            *reinterpret_cast<uint16_t*>(qr + kern::q8g::byte(c0 + 8 * j + 2 * t)) =
+                (uint16_t)(kern::q8g::code(bf16_val((uint16_t)(w[hh][j] & 0xffffu)), pj) |
+                           kern::q8g::code(bf16_val((uint16_t)(w[hh][j] >> 16)), pj) << 8);
+        }
+        if (t == 0) sr[c0 >> 5] = p[0], sr[(c0 >> 5) + 1] = p[1];
+    }
+}
+
 // Softmax attention of the 16 heads over a row's key list (its selection, or 0..pos). The list is cut into groups of
 // 64 keys = 2 chunks of 32; inside a group an online softmax over the chunks, groups merged in ascending order.
 // SPLIT: one CTA per group, the group state to `part` (merge_kernel finishes); else one CTA per row merging in
@@ -1820,87 +1927,20 @@ __global__ void __launch_bounds__(kAttThreads, SPLIT ? 1 : 2) attend_kernel(cons
             am = fmaxf(fmaxf(S.alpha[0], S.alpha[1]), fmaxf(S.alpha[2], S.alpha[3]));
             const float u = kern::a4p::unit(am);
             if (tid == 0) a.a4u[r] = u;
-            uint8_t* const qr = a.a4 + (size_t)r * a.ld_a4;
-            // Both heads at once (independent work for 4 warps a CTA). A block's step is computed once, by lane t for
-            // block t (a division and a reciprocal: the epilogue's dearest operations), and shared over the 4 lanes.
-            float x[2][2][8];   // [head][half][2 b + e]: value 16 b + 8 half + 2 t + e of the head's step
+            store_a4(a, r, warp, w, u);
+        } else if (a.q8) {
+            uint32_t w[2][8];
 #pragma unroll
             for (int hh = 0; hh < 2; ++hh)
 #pragma unroll
-                for (int b = 0; b < 4; ++b)
-#pragma unroll
-                    for (int hf = 0; hf < 2; ++hf) {
-                        const uint32_t v = w[hh][2 * b + hf];
-                        x[hh][hf][2 * b] = bf16_val((uint16_t)(v & 0xffffu)), x[hh][hf][2 * b + 1] = bf16_val((uint16_t)(v >> 16));
-                    }
-            uint32_t c[2][2][2], kb[2][2];   // code words [head][term][half] (byte b: block b's pair t); block t's scale byte
-#pragma unroll
-            for (int tm = 0; tm < 2; ++tm)
-#pragma unroll
-                for (int hh = 0; hh < 2; ++hh) {
-                    float lm[4];
-#pragma unroll
-                    for (int b = 0; b < 4; ++b)
-                        lm[b] = fmaxf(fmaxf(fabsf(x[hh][0][2 * b]), fabsf(x[hh][0][2 * b + 1])),
-                                      fmaxf(fabsf(x[hh][1][2 * b]), fabsf(x[hh][1][2 * b + 1])));
-                    const float qt = kern::a4p::step(kern::a4p::max4_scatter(lm), u, kb[hh][tm]);
-                    const float it = __frcp_rn(qt);
-                    float q[4], inv[4];
-#pragma unroll
-                    for (int b = 0; b < 4; ++b) q[b] = __shfl_sync(kFull, qt, b, 4), inv[b] = __shfl_sync(kFull, it, b, 4);
-                    c[hh][tm][0] = kern::a4p::codes4(x[hh][0], q, inv);
-                    c[hh][tm][1] = kern::a4p::codes4(x[hh][1], q, inv);
-                }
-#pragma unroll
-            for (int hh = 0; hh < 2; ++hh) {
-                const int step = 4 * (g + 8 * hh) + warp;
-                // lane t: the words of block t (bytes from lanes 4 g .. 4 g + 3) where a4.cuh puts them (half hf at
-                // 16 (2 (t & 1) + hf) + 4 (t >> 1) of the step's 64 code bytes, term 1 at + 8), and its scale bytes
-                uint8_t* const sp = qr + step * 64 + 16 * (2 * (t & 1)) + 4 * (t >> 1);
-#pragma unroll
-                for (int tm = 0; tm < 2; ++tm)
-#pragma unroll
-                    for (int hf = 0; hf < 2; ++hf)
-                        *reinterpret_cast<uint32_t*>(sp + 16 * hf + 8 * tm) = kern::a4p::transpose4(c[hh][tm][hf]);
-                qr[kQ + 8 * step + t] = (uint8_t)kb[hh][0];
-                qr[kQ + 8 * step + 4 + t] = (uint8_t)kb[hh][1];
-            }
-        } else if (a.q8) {
-            // The W8A8 group codes of bf16(o) too (q8g.cuh): head h's dims 64 warp + 32 i .. + 31 (j / 4 = i) are a group,
-            // held by lanes 4 g .. 4 g + 3 (8 values each), so its amax is two butterfly steps of fmaxf.
-            int8_t* const qr = a.q8 + (size_t)r * a.ld_q8;
-            float* const sr = a.xs8 + (size_t)r * (kQ / 32);
-#pragma unroll
-            for (int hh = 0; hh < 2; ++hh) {
-                const int h = g + 8 * hh;
-                const float Lh = hh ? Lb : La;
-                uint32_t w[8];
-                float am[2] = {0.0f, 0.0f};
-#pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    w[j] = pack_bf16(ot[j][2 * hh] / Lh, ot[j][2 * hh + 1] / Lh);
-                    am[j >> 2] = fmaxf(am[j >> 2], fmaxf(fabsf(bf16_val((uint16_t)(w[j] & 0xffffu))), fabsf(bf16_val((uint16_t)(w[j] >> 16)))));
+                    const float Lh = hh ? Lb : La;
+                    w[hh][j] = pack_bf16(ot[j][2 * hh] / Lh, ot[j][2 * hh + 1] / Lh);
+                    if (a.out16)
+                        *reinterpret_cast<uint32_t*>(a.out16 + (size_t)r * a.ld_out16 + (g + 8 * hh) * kDim + 64 * warp + 8 * j + 2 * t) =
+                            w[hh][j];
                 }
-                float p[2];
-#pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    am[i] = fmaxf(am[i], __shfl_xor_sync(kFull, am[i], 1));
-                    am[i] = fmaxf(am[i], __shfl_xor_sync(kFull, am[i], 2));
-                    p[i] = kern::q8g::scale(am[i]);
-                }
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const int c = h * kDim + 64 * warp + 8 * j + 2 * t;   // even: the pair's codes are adjacent bytes
-                    if (a.out16) *reinterpret_cast<uint32_t*>(a.out16 + (size_t)r * a.ld_out16 + c) = w[j];
-                    const float pj = p[j >> 2];
-                    *reinterpret_cast<uint16_t*>(qr + kern::q8g::byte(c)) =
-                        (uint16_t)(kern::q8g::code(bf16_val((uint16_t)(w[j] & 0xffffu)), pj) | kern::q8g::code(bf16_val((uint16_t)(w[j] >> 16)), pj) << 8);
-                }
-                if (t == 0) {
-                    const int c0 = h * kDim + 64 * warp;
-                    sr[c0 >> 5] = p[0], sr[(c0 >> 5) + 1] = p[1];
-                }
-            }
+            store_q8(a, r, warp, w);
         } else {
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
@@ -1909,6 +1949,238 @@ __global__ void __launch_bounds__(kAttThreads, SPLIT ? 1 : 2) attend_kernel(cons
                 store_out(a, r, (g + 8) * kDim + d, ot[j][2] / Lb, ot[j][3] / Lb);
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------- prompt attention in 8 bits (Layer::att8)
+//
+// A row's attention on the cached e4m3 codes of K and V as they are stored (the tensor cores' operands: no decode, 512 B
+// instead of 1 KB per key in shared memory), with the queries and the softmax weights rounded to e4m3 as well. One warp
+// per row and CTA, everything of the row in its registers, so there is no barrier and a row has the bits it has alone.
+// The kernel is bound by L2's bytes (1.08 MB per row): an SM's 100 KB of shared memory hold one stage of 32 keys
+// for each of five CTAs, whose halves are loaded again as soon as they are read.
+
+// 16-byte piece c of key j's K at k[j][c ^ (j & 7)] (V at v), its 4 scales.
+struct Att8Smem {
+    uint4 k[kChunk][16], v[kChunk][16];
+    float4 sc[kChunk];
+    uint4 key[2][kChunk / 4];   // the selection's entries of chunk c at key[c & 1]
+};
+
+// Per chunk: S = Q K^T (each half of the 256 dims its own sum: a key has a scale per half), p = 2^(S - M) with M the
+// warp's running maximum per head, O += P V with the V scale folded into P per half of the dims (in units of the largest
+// V scale so far). M and the units change rarely after the first chunks: only then O and l are rescaled. The keys of a
+// chunk are dealt to the tensor cores' columns so that the lane whose S entries are keys k .. holds the same keys as A
+// entries of P: no exchange between threads.
+__global__ void __launch_bounds__(32, 5) attend8_kernel(const AttArgs a) {
+    extern __shared__ __align__(16) uint8_t smraw[];
+    Att8Smem& S = *reinterpret_cast<Att8Smem*>(smraw);
+    const int lane = threadIdx.x, g = lane >> 2, t = lane & 3;
+    pdl_trigger();
+    pdl_wait();
+    const int r = blockIdx.x;
+    const Row row = a.rows[r];
+    if (row.pos < 0) return;
+    const int len = min(row.pos + 1, kTopK), nc = (len + kChunk - 1) / kChunk;
+    const bool sparse = row.pos >= kTopK;
+    const uint32_t* const list = reinterpret_cast<const uint32_t*>(a.sel) + (size_t)r * kTopK;
+    const uint8_t* const kvb = a.kv + (size_t)row.base * kKvRow8;
+
+    // The K or the V of chunk c, a key per copy (lanes: 16-byte pieces, of two keys at once); with K the scales and chunk
+    // c + 1's entries of the selection, which have to be there before its own copies start.
+    auto issue = [&](int c, bool vals) {
+        const int i0 = c * kChunk, half = lane >> 4;
+        auto at = [&](int i) { return (uint32_t)(i < len ? i : 0); };   // no selection: the keys 0 .. pos
+#pragma unroll
+        for (int q = 0; q < kChunk / 4; ++q) {
+            const uint4 v = sparse ? S.key[c & 1][q] : make_uint4(at(i0 + 4 * q), at(i0 + 4 * q + 1), at(i0 + 4 * q + 2), at(i0 + 4 * q + 3));
+            const uint32_t k[2] = {half ? v.y : v.x, half ? v.w : v.z};
+#pragma unroll
+            for (int f = 0; f < 2; ++f) {
+                const int e = 4 * q + 2 * f + half, c16 = lane & 15;
+                cp_async16(&(vals ? S.v : S.k)[e][c16 ^ (e & 7)], kvb + (size_t)k[f] * kKvRow8 + (vals ? kDim : 0) + 16 * c16, true);
+            }
+        }
+        if (!vals) {
+            const uint32_t own = sparse ? reinterpret_cast<const uint32_t*>(S.key[c & 1])[lane] : at(i0 + lane);
+            cp_async16(&S.sc[lane], kvb + (size_t)own * kKvRow8 + 2 * kDim, true);
+            if (sparse && c + 1 < nc && lane < kChunk / 4) cp_async16(&S.key[(c + 1) & 1][lane], list + i0 + kChunk + 4 * lane, true);
+        }
+        cp_async_commit();
+    };
+    if (sparse) {
+        if (lane < kChunk / 4) S.key[0][lane] = __ldg(reinterpret_cast<const uint4*>(list) + lane);
+        __syncwarp();
+    }
+    issue(0, false);
+    issue(0, true);
+
+    // Queries: k-step s covers dims 32 s .. 32 s + 31, rows = heads g, g + 8; one power-of-two scale per head.
+    uint32_t qf[8][4];
+    float fq[2];   // S / (code sums x key scale): the query scale, 1/16 and log2(e)
+    {
+        const size_t qb = (size_t)r * a.ld_q;
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            float v[8][8], am = 0.0f;
+#pragma unroll
+            for (int s = 0; s < 8; ++s)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {   // dims 32 s + 4 t .. + 3 and 32 s + 16 + 4 t .. + 3
+                    const size_t i = qb + (size_t)(g + 8 * hh) * kDim + 32 * s + 16 * (e >> 1) + 4 * t + 2 * (e & 1);
+                    float2 w;
+                    if (a.in == Fmt::f32) {
+                        w = *reinterpret_cast<const float2*>(static_cast<const float*>(a.q) + i);
+                    } else {
+                        const uint32_t u = *reinterpret_cast<const uint32_t*>(static_cast<const uint16_t*>(a.q) + i);
+                        w = make_float2(bf16_val((uint16_t)(u & 0xFFFFu)), bf16_val((uint16_t)(u >> 16)));
+                    }
+                    v[s][2 * e] = w.x, v[s][2 * e + 1] = w.y;
+                    am = fmaxf(am, fmaxf(fabsf(w.x), fabsf(w.y)));
+                }
+            am = fmaxf(am, __shfl_xor_sync(kFull, am, 1));
+            am = fmaxf(am, __shfl_xor_sync(kFull, am, 2));
+            const float sc = am > 0.0f ? pow2_scale(am) : 1.0f, inv = __frcp_rn(sc);
+#pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                qf[s][hh] = e4m3x4(v[s][0] * inv, v[s][1] * inv, v[s][2] * inv, v[s][3] * inv);
+                qf[s][hh + 2] = e4m3x4(v[s][4] * inv, v[s][5] * inv, v[s][6] * inv, v[s][7] * inv);
+            }
+            fq[hh] = sc * (kAttScale * 1.4426950408889634f);
+        }
+    }
+
+    // Column k of P (a key of the chunk): k = 4 t + 2 b + e + 16 u is key 16 u + 8 b + 4 (t & 1) + 2 e + (b ^ (t >> 1)).
+    // The 8 keys of an S tile (b, u fixed) and the 8 rows of each half of a V load (t >> 1, u fixed) then have 8 different
+    // low 3 bits, so their pieces lie in different banks.
+    auto key_of = [](int tt, int b, int e) { return 8 * b + 4 * (tt & 1) + 2 * e + (b ^ (tt >> 1)); };
+    const int ks[2] = {key_of((lane & 7) >> 1, 0, lane & 1), key_of((lane & 7) >> 1, 1, lane & 1)};   // S tile b's column lane & 7
+    const int kp = key_of((lane >> 2) & 3, (lane >> 1) & 1, lane & 1) + (lane & 16);                  // V load's row lane
+    const int kl[2][2] = {{key_of(t, 0, 0), key_of(t, 0, 1)}, {key_of(t, 1, 0), key_of(t, 1, 1)}};    // the lane's keys
+
+    float O[2 * 16][4];   // [8 dims][row g: col 2 t, 2 t + 1; row g + 8]
+#pragma unroll
+    for (int j = 0; j < 32; ++j)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) O[j][e] = 0.0f;
+    float M[2] = {-1e30f, -1e30f}, l[2] = {0.0f, 0.0f};   // l: the lane's own keys
+    float U[2] = {0.0f, 0.0f}, iu[2] = {0.0f, 0.0f};      // V unit per half of the dims, 256 / unit
+
+    for (int c = 0; c < nc; ++c) {
+        cp_async_wait<1>();   // K is there, V may still be on its way
+        __syncwarp();
+        // S, columns = keys: tile j = b + 2 u.
+        float lo[4][4], hi[4][4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) lo[j][e] = 0.0f, hi[j][e] = 0.0f;
+#pragma unroll
+        for (int s2 = 0; s2 < 4; ++s2)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int key = ks[j & 1] + 16 * (j >> 1);
+                uint32_t b[4];
+                ldsm_x4(b, &S.k[key][(4 * s2 + (lane >> 3)) ^ (key & 7)]);
+                mma_e4m3(s2 < 2 ? lo[j] : hi[j], qf[2 * s2][0], qf[2 * s2][1], qf[2 * s2][2], qf[2 * s2][3], b[0], b[1]);
+                mma_e4m3(s2 < 2 ? lo[j] : hi[j], qf[2 * s2 + 1][0], qf[2 * s2 + 1][1], qf[2 * s2 + 1][2], qf[2 * s2 + 1][3], b[2], b[3]);
+            }
+        float s[2][8], vs[2][8], mx[2], uc[2];   // [head][key], [half][key]
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int key = kl[j & 1][e] + 16 * (j >> 1), k = 2 * j + e;
+                const float4 f = S.sc[key];
+                const float off = c * kChunk + key < len ? 0.0f : -INFINITY;
+#pragma unroll
+                for (int hh = 0; hh < 2; ++hh)
+                    s[hh][k] = fmaf(fmaf(hi[j][2 * hh + e], f.y, lo[j][2 * hh + e] * f.x), fq[hh], off);
+                vs[0][k] = f.z, vs[1][k] = f.w;
+            }
+        __syncwarp();   // K and the scales are read
+        if (c + 1 < nc) issue(c + 1, false);
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            mx[hh] = s[hh][0], uc[hh] = vs[hh][0];
+#pragma unroll
+            for (int k = 1; k < 8; ++k) mx[hh] = fmaxf(mx[hh], s[hh][k]), uc[hh] = fmaxf(uc[hh], vs[hh][k]);
+        }
+        if (__any_sync(kFull, mx[0] > M[0] || mx[1] > M[1] || uc[0] > U[0] || uc[1] > U[1])) {
+            float al[2], ur[2];
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+                mx[hh] = fmaxf(mx[hh], __shfl_xor_sync(kFull, mx[hh], 1));
+                mx[hh] = fmaxf(mx[hh], __shfl_xor_sync(kFull, mx[hh], 2));
+                uc[hh] = warp_max(uc[hh]);
+                const float mn = fmaxf(M[hh], mx[hh]), un = fmaxf(U[hh], uc[hh]);
+                iu[hh] = 256.0f * __frcp_rn(un);
+                al[hh] = ex2_ftz(M[hh] - mn), ur[hh] = U[hh] * __frcp_rn(un);
+                M[hh] = mn, U[hh] = un;
+                l[hh] *= al[hh];
+            }
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                const float f0 = al[0] * ur[j >> 4], f1 = al[1] * ur[j >> 4];
+                O[j][0] *= f0, O[j][1] *= f0, O[j][2] *= f1, O[j][3] *= f1;
+            }
+        }
+        uint32_t pf[2][4];   // P's A fragments per half of the dims
+#pragma unroll
+        for (int k = 0; k < 8; ++k) vs[0][k] *= iu[0], vs[1][k] *= iu[1];
+#pragma unroll
+        for (int hh = 0; hh < 2; ++hh) {
+            float p[8], sum = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) p[k] = ex2_ftz(s[hh][k] - M[hh]), sum += p[k];
+            l[hh] += sum;
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                pf[hf][hh] = e4m3x4(p[0] * vs[hf][0], p[1] * vs[hf][1], p[2] * vs[hf][2], p[3] * vs[hf][3]);
+                pf[hf][hh + 2] = e4m3x4(p[4] * vs[hf][4], p[5] * vs[hf][5], p[6] * vs[hf][6], p[7] * vs[hf][7]);
+            }
+        }
+        if (c + 1 < nc) cp_async_wait<1>();
+        else cp_async_wait<0>();
+        __syncwarp();
+#pragma unroll
+        for (int d = 0; d < 16; ++d) {   // dims 16 d .. 16 d + 15
+            uint32_t v[4];
+            ldsm_t8(v, &S.v[kp][d ^ (kp & 7)]);
+            const uint32_t (&f)[4] = pf[d >> 3];
+            mma_e4m3(O[2 * d], f[0], f[1], f[2], f[3], v[0], v[2]);
+            mma_e4m3(O[2 * d + 1], f[0], f[1], f[2], f[3], v[1], v[3]);
+        }
+        __syncwarp();   // V is read
+        if (c + 1 < nc) issue(c + 1, true);
+    }
+    // o = O x unit / (256 l), then the outputs attend_kernel writes.
+    uint32_t w[4][2][8];   // [64-dim step][head][8 dims]: bf16 pairs
+    float am = 0.0f;
+#pragma unroll
+    for (int hh = 0; hh < 2; ++hh) {
+        l[hh] += __shfl_xor_sync(kFull, l[hh], 1);
+        l[hh] += __shfl_xor_sync(kFull, l[hh], 2);
+        const float il = __frcp_rn(l[hh]) * (1.0f / 256.0f);
+#pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            const float f = il * U[j >> 4], v0 = O[j][2 * hh] * f, v1 = O[j][2 * hh + 1] * f;
+            const int d = (g + 8 * hh) * kDim + 8 * j + 2 * t;
+            const uint32_t b = pack_bf16(v0, v1);
+            w[j >> 3][hh][j & 7] = b;
+            am = fmaxf(am, fmaxf(fabsf(bf16_val((uint16_t)(b & 0xFFFFu))), fabsf(bf16_val((uint16_t)(b >> 16)))));
+            if (a.out16) *reinterpret_cast<uint32_t*>(a.out16 + (size_t)r * a.ld_out16 + d) = b;
+            else if (a.out && !a.q8 && !a.a4) *reinterpret_cast<float2*>(a.out + (size_t)r * a.ld_out + d) = make_float2(v0, v1);
+        }
+    }
+    if (a.a4) {
+        const float u = kern::a4p::unit(warp_max(am));
+        if (lane == 0) a.a4u[r] = u;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) store_a4(a, r, k, w[k], u);
+    } else if (a.q8) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) store_q8(a, r, k, w[k]);
     }
 }
 
@@ -2027,10 +2299,11 @@ cudaError_t smem_attrs() {   // more than 48 KB of shared memory: once per kerne
             r = cudaFuncSetAttribute(score_kernel<kPromptG, kModeFilter>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                      (int)sizeof(ScoreSmem<kPromptG, kModeFilter>));
         const void* att[] = {(const void*)attend_kernel<true, false>, (const void*)attend_kernel<false, false>,
-                             (const void*)attend_kernel<true, true>, (const void*)attend_kernel<false, true>};
+                             (const void*)attend_kernel<true, true>, (const void*)attend_kernel<false, true>,
+                             (const void*)attend8_kernel};
         const int att_bytes[] = {(int)sizeof(AttSmem<2>), (int)sizeof(AttSmem<1>), (int)sizeof(AttSmem<2>),
-                                 (int)sizeof(AttSmem<1>)};
-        for (int i = 0; i < 4; ++i)
+                                 (int)sizeof(AttSmem<1>), (int)sizeof(Att8Smem)};
+        for (int i = 0; i < 5; ++i)
             if (r == cudaSuccess)
                 r = cudaFuncSetAttribute(att[i], cudaFuncAttributeMaxDynamicSharedMemorySize, att_bytes[i]);
         return r;
@@ -2079,6 +2352,8 @@ cudaError_t attend(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, b
                        sizeof(AttSmem<2>), s, pdl, aa));
         mark(L, mk, s);
         DSA_TRY(launch(merge_kernel, dim3(rows_cap, kHeads), kDim, 0, s, pdl, aa));
+    } else if (L.att8) {
+        DSA_TRY(launch(attend8_kernel, dim3(rows_cap), 32, sizeof(Att8Smem), s, pdl, aa));
     } else {
         DSA_TRY(launch(kv8 ? attend_kernel<false, true> : attend_kernel<false, false>, dim3(rows_cap), kAttThreads,
                        sizeof(AttSmem<1>), s, pdl, aa));
@@ -2206,7 +2481,7 @@ cudaError_t append(const Layer& L, const Row* rows, int rows_cap, cudaStream_t s
 
 cudaError_t decode(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, cudaStream_t s, bool pdl) {
     if (rows_cap <= 0) return cudaSuccess;
-    if (rows_cap > kSplitRows || L.a4) return cudaErrorInvalidValue;
+    if (rows_cap > kSplitRows || L.a4 || L.att8) return cudaErrorInvalidValue;
     DSA_TRY(smem_attrs());
     int mk = 0;
     DSA_TRY(append(L, rows, rows_cap, s, pdl));
@@ -2235,7 +2510,8 @@ cudaError_t decode(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, c
 cudaError_t prompt(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, cudaStream_t s, bool pdl) {
     if (rows_cap <= 0) return cudaSuccess;
     if (ctx_cap > kMaxCtx) return cudaErrorInvalidValue;
-    if (L.a4 && (prompt_split(rows_cap, L.sc) || L.q8 || !L.a4u || L.ld_a4 < kQ + kQ / 8 || L.ld_a4 % 16)) return cudaErrorInvalidValue;
+    if (L.att8 && L.kv_fmt != KvFmt::fp8) return cudaErrorInvalidValue;
+    if (L.a4 && (prompt_split(L, rows_cap) || L.q8 || !L.a4u || L.ld_a4 < kQ + kQ / 8 || L.ld_a4 % 16)) return cudaErrorInvalidValue;
     DSA_TRY(smem_attrs());
     int mk = 0;
     DSA_TRY(append(L, rows, rows_cap, s, pdl));
@@ -2266,8 +2542,8 @@ cudaError_t prompt(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, c
         }
         mark(L, mk, s);
     }
-    // Few rows: one CTA per group keeps the SMs busy (needs the split scratch); same bits either way.
-    return attend(L, rows, rows_cap, ctx_cap, prompt_split(rows_cap, L.sc), s, pdl, mk);
+    // Few rows: one CTA per group keeps the SMs busy (needs the split scratch); same bits either way. att8 has one form.
+    return attend(L, rows, rows_cap, ctx_cap, prompt_split(L, rows_cap), s, pdl, mk);
 }
 
 cudaError_t index_norm(const uint16_t* x, int ld_x, const uint16_t* w, const uint16_t* b, uint16_t* out, int ld_out,

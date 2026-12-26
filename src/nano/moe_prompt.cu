@@ -42,21 +42,22 @@ size_t a256(size_t v) { return (v + 255) & ~size_t{255}; }
 
 // ------------------------------------------------------------------------------------------------ grouping
 
-// One CTA, thread e = expert: counts, the slot ranges (experts ascending), each expert's column tiles, the slots and
-// each slot's expert.
+// One CTA, thread e = place e of the order (expert e, or ord[e]: MoeW::ord): counts, the slot ranges in that order,
+// each expert's column tiles, the slots and each slot's expert.
 // The order of the pairs inside an expert's range depends on the atomics; it changes no value (columns are
 // independent, y is stored by pair).
 __global__ void __launch_bounds__(kExperts) group_kernel(const int32_t* __restrict__ ids, int npairs, ExpertTile* __restrict__ qt,
                                                          int* __restrict__ nq, int* __restrict__ qdone, int32_t* __restrict__ spair,
-                                                         ExpertTile* __restrict__ qt2, int* __restrict__ nq2, int32_t* __restrict__ sexp) {
+                                                         ExpertTile* __restrict__ qt2, int* __restrict__ nq2, int32_t* __restrict__ sexp,
+                                                         const uint16_t* __restrict__ ord) {
     pdl_begin();
     __shared__ int cnt[kExperts], sc[kExperts], st[kExperts], st2[kExperts];
-    const int e = threadIdx.x;
+    const int e = threadIdx.x, x = ord ? ord[e] : e;
     cnt[e] = 0;
     __syncthreads();
     for (int p = e; p < npairs; p += kExperts) atomicAdd(&cnt[ids[p]], 1);
     __syncthreads();
-    const int c = cnt[e], tiles = (c + kGroupCols - 1) / kGroupCols, tiles2 = (c + kGroupCols2 - 1) / kGroupCols2;
+    const int c = cnt[x], tiles = (c + kGroupCols - 1) / kGroupCols, tiles2 = (c + kGroupCols2 - 1) / kGroupCols2;
     sc[e] = c, st[e] = tiles, st2[e] = tiles2;
     __syncthreads();
     for (int o = 1; o < kExperts; o <<= 1) {   // inclusive scans
@@ -66,14 +67,14 @@ __global__ void __launch_bounds__(kExperts) group_kernel(const int32_t* __restri
         __syncthreads();
     }
     const int base = sc[e] - c, q0 = st[e] - tiles, q2 = st2[e] - tiles2;
-    for (int k = 0; k < tiles; ++k) qt[q0 + k] = ExpertTile{e, k * kGroupCols, c, base}, qdone[q0 + k] = 0;
-    for (int k = 0; k < tiles2; ++k) qt2[q2 + k] = ExpertTile{e, k * kGroupCols2, c, base};
+    for (int k = 0; k < tiles; ++k) qt[q0 + k] = ExpertTile{x, k * kGroupCols, c, base}, qdone[q0 + k] = 0;
+    for (int k = 0; k < tiles2; ++k) qt2[q2 + k] = ExpertTile{x, k * kGroupCols2, c, base};
     if (e == kExperts - 1) *nq = st[e], *nq2 = st2[e];
-    cnt[e] = base;   // the scatter cursor (only thread e read cnt[e] since the counting barrier)
+    cnt[x] = base;   // the scatter cursor (only this thread read cnt[x] since the counting barrier)
     __syncthreads();
     for (int p = e; p < npairs; p += kExperts) {
-        const int x = ids[p], slot = atomicAdd(&cnt[x], 1);
-        spair[slot] = p, sexp[slot] = x;
+        const int id = ids[p], slot = atomicAdd(&cnt[id], 1);
+        spair[slot] = p, sexp[slot] = id;
     }
 }
 
@@ -91,6 +92,7 @@ struct GroupOut {
     ExpertTile* qt2;
     int* nq2;
     int32_t* sexp;
+    const uint16_t* ord;   // MoeW::ord
 };
 
 __global__ void __launch_bounds__(kExperts) route_group_kernel(const float* __restrict__ z, const float* __restrict__ bias,
@@ -104,6 +106,7 @@ __global__ void __launch_bounds__(kExperts) route_group_kernel(const float* __re
     __shared__ bool last;
     const int e = threadIdx.x, lane = e & 31, w = e >> 5, r = blockIdx.x, n = gridDim.x;
     const float b = bias[e];   // a weight: before the wait
+    const int x0 = g.ord ? g.ord[e] : e;   // the expert at place e of the order
     pdl_begin();
     route::route_row(z + static_cast<size_t>(r) * kExperts, b, rs, ids + r * kExpertsPerToken, wts + r * kExpertsPerToken, mine);
     if (x)
@@ -124,8 +127,8 @@ __global__ void __launch_bounds__(kExperts) route_group_kernel(const float* __re
     __syncthreads();   // also: warp 0's `mine` is written
     for (int p = e; p < npairs; p += kExperts) atomicAdd(&cnt[id(p)], 1);
     __syncthreads();
-    const int c = cnt[e], tiles = (c + kGroupCols - 1) / kGroupCols, tiles2 = (c + kGroupCols2 - 1) / kGroupCols2;
-    int ic = c, it = tiles, it2 = tiles2;   // inclusive scans over the experts
+    const int c = cnt[x0], tiles = (c + kGroupCols - 1) / kGroupCols, tiles2 = (c + kGroupCols2 - 1) / kGroupCols2;
+    int ic = c, it = tiles, it2 = tiles2;   // inclusive scans over the experts in order
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
         const int a = __shfl_up_sync(0xffffffffu, ic, o), t = __shfl_up_sync(0xffffffffu, it, o), t2 = __shfl_up_sync(0xffffffffu, it2, o);
@@ -135,10 +138,10 @@ __global__ void __launch_bounds__(kExperts) route_group_kernel(const float* __re
     __syncthreads();
     for (int v = 0; v < w; ++v) ic += ws[0][v], it += ws[1][v], it2 += ws[2][v];
     const int base = ic - c, q0 = it - tiles, q2 = it2 - tiles2;
-    for (int k = 0; k < tiles; ++k) g.qt[q0 + k] = ExpertTile{e, k * kGroupCols, c, base}, g.qdone[q0 + k] = 0;
-    for (int k = 0; k < tiles2; ++k) g.qt2[q2 + k] = ExpertTile{e, k * kGroupCols2, c, base};
+    for (int k = 0; k < tiles; ++k) g.qt[q0 + k] = ExpertTile{x0, k * kGroupCols, c, base}, g.qdone[q0 + k] = 0;
+    for (int k = 0; k < tiles2; ++k) g.qt2[q2 + k] = ExpertTile{x0, k * kGroupCols2, c, base};
     if (e == kExperts - 1) *g.nq = it, *g.nq2 = it2;
-    cnt[e] = base;   // the scatter cursor (only thread e read cnt[e] since the counting barrier)
+    cnt[x0] = base;   // the scatter cursor (only this thread read cnt[x0] since the counting barrier)
     __syncthreads();
     for (int p = e; p < npairs; p += kExperts) {
         const int x = id(p), slot = atomicAdd(&cnt[x], 1);
@@ -673,17 +676,17 @@ MoeGroup moe_group(void* base, int max_pairs) {
     return g;
 }
 
-cudaError_t moe_group_build(const int32_t* ids, int npairs, const MoeGroup& g, cudaStream_t s) {
+cudaError_t moe_group_build(const int32_t* ids, int npairs, const MoeGroup& g, cudaStream_t s, const uint16_t* ord) {
     if (npairs <= 0) return cudaSuccess;
-    go(group_kernel, 1, kExperts, 0, s, ids, npairs, g.qt, g.nq, g.qdone, g.spair, g.qt2, g.nq2, g.sexp);
+    go(group_kernel, 1, kExperts, 0, s, ids, npairs, g.qt, g.nq, g.qdone, g.spair, g.qt2, g.nq2, g.sexp, ord);
     return cudaGetLastError();
 }
 
 cudaError_t route_group(const float* z, int n, const float* bias, int32_t* ids, float* wts, const MoeGroup& g, int* ticket, cudaStream_t s,
-                        const float* x, uint16_t* x16) {
+                        const float* x, uint16_t* x16, const uint16_t* ord) {
     if (n <= 0) return cudaSuccess;
     if ((n > 1 && !ticket) || (x && !x16)) return cudaErrorInvalidValue;
-    go(route_group_kernel, n, kExperts, 0, s, z, bias, ids, wts, GroupOut{g.qt, g.nq, g.qdone, g.spair, g.qt2, g.nq2, g.sexp}, ticket, x, x16);
+    go(route_group_kernel, n, kExperts, 0, s, z, bias, ids, wts, GroupOut{g.qt, g.nq, g.qdone, g.spair, g.qt2, g.nq2, g.sexp, ord}, ticket, x, x16);
     return cudaGetLastError();
 }
 

@@ -8,8 +8,10 @@
 // them), then end_restore from the tail snapshot, end_head and the first step again. Every one must equal the alone
 // arm's bits. Also: run_packed refuses duplicate slots and more rows than a chunk before anything runs.
 // Run: pwsh -File tools\gpu.ps1 -TimeoutSec 300 build\l78\bin\nano_pack_test.exe [--models dir] [--blocks 4|40] [--mtp 1]
-//      [--trunk8 1] [--head8 1] [--prompt-a8 1|2] [--prompt-moe4 1] [--kv8 1] [--moe-sparse 1] [--expert-s2 1]
-//      [--trunk4 63] [--prompt-t4x2 1] [--long 0] [--big 1]
+//      [--trunk8 1] [--router8 1] [--head8 1] [--prompt-a8 1|2] [--prompt-moe4 1] [--kv8 1] [--prompt-dsa8 1] [--moe-sparse 1] [--expert-s2 1]
+//      [--trunk4 63] [--prompt-t4x2 1] [--long 0] [--big 1] [--prompt-gdpc R]
+// --prompt-gdpc R: the GDP cores in chunks for sequences of R rows and more (forward.h prompt_gdpc, gdpc_rows; the engine's
+// 513 needs more rows than these pieces have), e.g. 16: a packed core launch then mixes chunked and scanned sequences.
 // --blocks 4: blocks 0-3 (block 3 the first with attention) and the head, a load of seconds; 40: the whole model.
 #include <cuda_runtime.h>
 
@@ -78,7 +80,7 @@ int run(int argc, char** argv) {
 #else   // the same folder as WSL sees it
     std::string models = "/mnt/d/Models/Mistral-5-Nano-95B-A7B-Preview";
 #endif
-    int blocks = 4, mtp = 0, prompt_a8 = 0, moe4 = 0, kv8 = 0, t4x2 = 0, lng = 1, big = 0;
+    int blocks = 4, mtp = 0, prompt_a8 = 0, moe4 = 0, kv8 = 0, t4x2 = 0, lng = 1, big = 0, gdpc = 0, dsa8 = 0;
     nano::PlanOptions po;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string a = argv[i];
@@ -87,16 +89,19 @@ int run(int argc, char** argv) {
         else if (a == "--blocks") blocks = v;
         else if (a == "--mtp") mtp = v;
         else if (a == "--trunk8") po.trunk8 = v != 0;
+        else if (a == "--router8") po.router8 = v != 0;   // with --trunk8 1
         else if (a == "--head8") po.head8 = v != 0;
         else if (a == "--prompt-a8") prompt_a8 = v;
         else if (a == "--prompt-moe4") moe4 = v;
         else if (a == "--kv8") kv8 = v;
+        else if (a == "--prompt-dsa8") dsa8 = v;
         else if (a == "--moe-sparse") po.moe_sparse = v != 0;
         else if (a == "--expert-s2") po.expert_s2 = v != 0;
         else if (a == "--trunk4") po.trunk4 = static_cast<unsigned>(v);
         else if (a == "--prompt-t4x2") t4x2 = v;
         else if (a == "--long") lng = v;
         else if (a == "--big") big = v;
+        else if (a == "--prompt-gdpc") gdpc = v;
         else return std::printf("FAIL unknown argument %s\n", a.c_str()), 1;
     }
     // kern/prod picks its kernel by the chunk's rows: up to 32 the row product, up to 64 32-row slices, then tiles, from
@@ -114,7 +119,7 @@ int run(int argc, char** argv) {
     nano::ForwardOptions fo;
     fo.max_chunk = kChunk, fo.max_logit_rows = 6, fo.max_context = big ? 4096 : 2560, fo.slots = kSlots, fo.snapshots = 3, fo.mtp = mtp;
     fo.prompt_a8 = po.trunk8 ? prompt_a8 : 0, fo.prompt_moe4 = moe4 != 0, fo.prompt_t4x2 = po.trunk4 != 0 && t4x2 != 0;
-    fo.kv8 = kv8 != 0, fo.moe_sparse = po.moe_sparse, fo.keep_end = true;
+    fo.kv8 = kv8 != 0, fo.prompt_dsa8 = dsa8 != 0, fo.moe_sparse = po.moe_sparse, fo.keep_end = true, fo.prompt_gdpc = gdpc > 0;
     auto arena = gpu::Arena::create(plan->device_bytes() + nano::Forward::device_bytes(fo));
     if (!arena) return std::printf("FAIL %s\n", arena.error().message.c_str()), 1;
     auto stream = gpu::Stream::create();
@@ -125,11 +130,12 @@ int run(int argc, char** argv) {
     auto fr = nano::Forward::create(**wr, **arena, fo, stream->get());
     if (!fr) return std::printf("FAIL %s\n", fr.error().message.c_str()), 1;
     nano::Forward& F = **fr;
+    if (gdpc > 0) F.gdpc_rows = std::max(gdpc, nano::Forward::kEndRows + 1);   // the last rows' replay is the scan
     const size_t snap_bytes = nano::Forward::snapshot_bytes(fo);
     std::printf("blocks 0-%d and the head (loaded in %.1f s); chunks of %d, %d slots; mtp %d, trunk8 %d, head8 %d, prompt_a8 %d, prompt_moe4 %d, "
-                "kv8 %d, moe_sparse %d, expert_s2 %d, trunk4 %u, prompt_t4x2 %d; prefix of the long piece %d\n",
-                po.end_block - 1, ms_since(t_load) / 1e3, kChunk, kSlots, mtp, po.trunk8, po.head8, fo.prompt_a8, moe4, kv8, po.moe_sparse,
-                po.expert_s2, po.trunk4, fo.prompt_t4x2, long_prefix);
+                "kv8 %d, prompt_dsa8 %d, moe_sparse %d, expert_s2 %d, trunk4 %u, prompt_t4x2 %d, prompt_gdpc %d; prefix of the long piece %d\n",
+                po.end_block - 1, ms_since(t_load) / 1e3, kChunk, kSlots, mtp, po.trunk8, po.head8, fo.prompt_a8, moe4, kv8, dsa8, po.moe_sparse,
+                po.expert_s2, po.trunk4, fo.prompt_t4x2, gdpc, long_prefix);
 
     std::vector<PieceSpec> spec(kSlots);
     const int n0 = big ? 700 : 60, n2 = big ? 450 : 37, n3 = big ? 300 : 91;

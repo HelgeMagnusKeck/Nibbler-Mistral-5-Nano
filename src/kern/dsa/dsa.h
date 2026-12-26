@@ -131,6 +131,10 @@ struct Layer {
     // row, so the unit's amax is a CTA reduction (src/nano lever 47).
     uint8_t* a4 = nullptr;      int ld_a4 = 0;
     float* a4u = nullptr;
+    // att8 set (prompt with kv_fmt fp8 only): the attention on 8-bit tensor cores, the cached codes of K and V as they are,
+    // queries and softmax weights rounded to e4m3 (attend8_kernel, always one CTA per row). Not the exact form's bits, so
+    // not decode's; a row still has the bits it has alone, whatever the launch.
+    bool att8 = false;
     Scratch sc;
     Marks* marks = nullptr;
 };
@@ -153,12 +157,13 @@ struct Layer {
 //         1..32 keys, their 2048th largest is a threshold; pass 2 recomputes the scores and lists the keys at or above
 //         it (rows of at most kCandCap keys: all keys), one CTA per row cuts the list exactly; a row with more than
 //         kCandCap listed keys narrows the cut by a histogram and takes another pass (at most 6 in all). Attention with
-//         one CTA per row (or per group when rows_cap is small). The same bits as decode, row for row. Marks: append,
+//         one CTA per row (or per group when rows_cap is small). The same bits as decode, row for row (not with att8:
+//         its attention rounds more; decode refuses it). Marks: append,
 //         pass 1 + threshold, pass 2, cuts and further passes, attend (+ merge when split).
 // Two live rows of one launch must not have the same slot.
 // prompt's attention form: true when it splits (few rows and a scratch with split parts: one CTA per group, then a
-// merge), false for one CTA per row. Callers that ask for Layer::a4 check it first.
-inline bool prompt_split(int rows_cap, const Scratch& sc) { return rows_cap < 24 && sc.part; }
+// merge; never with att8), false for one CTA per row. Callers that ask for Layer::a4 check it first.
+inline bool prompt_split(const Layer& L, int rows_cap) { return rows_cap < 24 && L.sc.part && !L.att8; }
 cudaError_t append(const Layer& L, const Row* rows, int rows_cap, cudaStream_t s, bool pdl = true);
 cudaError_t decode(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, cudaStream_t s, bool pdl = true);
 cudaError_t prompt(const Layer& L, const Row* rows, int rows_cap, int ctx_cap, cudaStream_t s, bool pdl = true);

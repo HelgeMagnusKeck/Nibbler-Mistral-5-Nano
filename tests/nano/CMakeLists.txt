@@ -21,6 +21,8 @@
 #   nano_ctx_fit_test the start's context fit (src/nano/ctx_fit.h) with made-up figures: free memory on Windows / WSL
 #                     and on unified memory (DGX Spark), pinned memory, the context chosen with and without --ctx-strict
 #   nano_row_price_test a verify row's price for mtp_auto (src/nano/row_price.h, lever 86) from made-up rounds (no GPU)
+#   nano_spec_test    sampled drafts (mtp_sample, lever 18): the texts' distribution against the exact one on a made-up
+#                     model (chi-square, no GPU); --engine 1: engines with the option off and on against each other
 #   nano_snap_test    Forward::run_snap (snapshots inside a chunk) and copy_rows / copy_snap on blocks 0-3 and the head:
 #                     the bytes of a snapshot() between two runs, the logits and drafts of a plain run after a restore
 #                     and after a copy into another slot
@@ -56,7 +58,10 @@
 #                     (tools/w4cal/nano_corpus.py -> nano_hess -> tools/w4cal/nano_w4cal.py)
 #   nano_host_experts lever 58: the routed-expert kernels with codes in pinned mapped host memory against the share
 #                     (synthetic experts, no model): the same bits; decode layers and prompt chunks timed
-#   nano_expert_use   lever 58's usage record: which experts the App's prompts choose (tools/nano/expert_rank.py)
+#   nano_expert_use   lever 58's usage record: which experts the App's prompts choose (tools/nano/expert_rank.py), and
+#                     lever 60's trace of every row's choices (tools/nano/expert_cache_sim.py)
+#   nano_expert_cache_test  lever 60: the expert cache's look and copy (synthetic experts, no model) checked after every
+#                     look; what they cost
 find_package(CUDAToolkit REQUIRED)
 add_executable(nano_load_check load_check.cpp)
 target_link_libraries(nano_load_check PRIVATE fp4_nano)
@@ -66,6 +71,9 @@ target_link_libraries(nano_golden PRIVATE fp4_nano)
 
 add_executable(nano_engine_test engine_test.cpp)
 target_link_libraries(nano_engine_test PRIVATE fp4_nano)
+
+add_executable(nano_spec_test spec_test.cpp)
+target_link_libraries(nano_spec_test PRIVATE fp4_nano)
 
 add_executable(nano_argmax_p_test argmax_p_test.cpp)
 target_link_libraries(nano_argmax_p_test PRIVATE fp4_nano)
@@ -94,8 +102,16 @@ target_link_libraries(nano_pool_test PRIVATE fp4_nano)
 add_executable(nano_pack_test pack_test.cpp)
 target_link_libraries(nano_pack_test PRIVATE fp4_nano)
 
+# nano_expert_cache_test: lever 60's expert cache (src/nano/expert_cache.h) on made-up experts, no model
+add_executable(nano_expert_cache_test expert_cache_test.cpp)
+target_link_libraries(nano_expert_cache_test PRIVATE fp4_nano)
+
 # nano_slot_pick_test: the slot choice (src/nano/slot_pick.h) on the CPU, no GPU
 add_executable(nano_slot_pick_test slot_pick_test.cpp)
+
+# nano_shelf_test: which conversation and slot a request gets and which snapshot goes (src/nano/shelf.h, lever 31) on
+# the CPU, no GPU
+add_executable(nano_shelf_test shelf_test.cpp)
 
 # nano_setup_test: the per-request setup on the CPU (lever 88): the copy index kept between requests against one built
 # anew, shared_prefix; each piece's time at 2K-128K prompt tokens, before and after. No GPU (the tokenizer only)

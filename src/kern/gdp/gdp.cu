@@ -163,6 +163,11 @@ struct Src {
     bool f32;
 };
 
+// A sequence's rows in a prompt launch (0: Layer::rows_min / rows_max leave it to another launch).
+__device__ __forceinline__ int live_rows(const Layer& L, const Seq& q) {
+    return q.nrows >= L.rows_min && q.nrows <= L.rows_max ? q.nrows : 0;
+}
+
 // Stages rows row .. row + nb - 1 of q, k, v, z (this head's channels; no z when S.z is null) into one stage buffer,
 // 16-byte cp.async.
 __device__ __forceinline__ void stage_rows(const Src& S, unsigned char* dst, int row, int nb, int h, int tid) {
@@ -208,7 +213,7 @@ __global__ void __launch_bounds__(kThreads, 1) gdp_kernel(const Layer L, const i
     } else {
         const Seq q = seqs[blockIdx.y];
         row0 = q.row0;
-        n = q.nrows;
+        n = kMode == Mode::prompt ? live_rows(L, q) : q.nrows;
         st = q.state;
     }
     Pend pd{0, 0, -1, 0};
@@ -607,7 +612,7 @@ __global__ void __launch_bounds__(kThr, 1) split_kernel(const Layer L, const int
     pdl_trigger();
     if (!L.early) pdl_wait();
     const Seq sq = seqs[blockIdx.y];
-    const int row0 = sq.row0, n = sq.nrows;
+    const int row0 = sq.row0, n = live_rows(L, sq);
     if (n <= 0) {   // both CTAs of the cluster leave here (same sequence)
         if (L.early) pdl_wait();
         return;
@@ -892,6 +897,624 @@ __global__ void __launch_bounds__(kThr, 1) split_kernel(const Layer L, const int
 
 }   // namespace split
 
+// ------------------------------------------------------------------------------------------------ chunked prompt
+// The prompt form in chunks on tensor cores (README "Chunked form"): the recurrence of kRun = 16 tokens at once, so the
+// state meets the rows only in matrix products. Not decode's bits: f16 operands, f32 sums and state. A run's 48 updates
+// are steps s = 3 t + j (token t, update j) with key k_s, value v_s, strength beta_s; eg_t is token t's decay, G_t =
+// eg_0 .. eg_t, P[t][r] = eg_{r+1} .. eg_t for r <= t (0 above; products, never quotients), t(s) = s / 3. From the
+// state S0 at the run's start:
+//   X_Q = S0 Q^T, X_K = S0 K^T                          (S0 rounded to f16 as the operand)
+//   d_s = beta_s (v_s - G_t(s) X_K[s] - sum_{r < s} P[t(s)][t(r)] (k_s . k_r) d_r)      in 3 blocks of 16 steps:
+//       D_B = T_B (R_B - sum_{C < B} N_BC D_C),  T_B = (I + A_BB)^-1 diag(beta), A[s][r] = beta_s P (k_s . k_r), r < s
+//   o_t = G_t X_Q[t] + sum_{t(s) <= t} P[t][t(s)] (q_t . k_s) d_s
+//   S = G_15 S0 + sum_s P[15][t(s)] d_s k_s^T           (accumulated into the f32 state by the mma itself)
+// One CTA per (head, sequence): 4 consumer warps own 16 value rows each, their part of S in the f32 accumulators of
+// m16n8 tiles (64 floats per thread; a pair of tiles is the A fragment of an m16k16 product, so the state becomes an
+// operand without shuffles). 8 producer warps fill two run stages: seven the conv, SiLU and norms of q, k, v (as
+// split_kernel, rounded to bf16 at the same points), one the gates and P, then all of them the products of rows with
+// rows (M, N, T); and the gated norm of a finished run. Rows past the end of the last run have q = k = v = 0, beta = 0,
+// eg = 1: they change nothing.
+namespace chunked {
+
+using split::bar_arrive;
+using split::bar_sync;
+using split::smem_u32;
+
+constexpr int kRun = 16;                          // tokens per run
+constexpr int kBs = 16, kNb = kRun * kUpd / kBs;  // steps per block (the m16 / k16 of the products), blocks per run
+constexpr int kSteps = kBs * kNb;                 // 48
+constexpr int kConsW = kDv / 16, kProdW = 8;
+constexpr int kProd = 32 * kProdW, kThr = 32 * kConsW + kProd;
+constexpr int kBarFull = 1, kBarEmpty = 3, kBarProd = 5;   // named barriers; 0 is __syncthreads
+constexpr int kLdK = kDk + 8, kLdV = kDv + 8, kLdM = kBs + 8;   // f16 row strides: 8 ldmatrix rows on distinct banks
+constexpr int kLdO = kDv + 4;                     // f32: a consumer warp's stores on distinct banks
+static_assert(kSteps == kRun * kUpd && kDv % 16 == 0 && kDk % 16 == 0);
+
+struct Smem {
+    alignas(16) uint16_t q[2][kRun][kLdK];         // per run stage: qs as f16
+    alignas(16) uint16_t k[2][kSteps][kLdK];       // kn
+    alignas(16) uint16_t v[2][kSteps][kLdV];       // v as bf16 (no product's operand)
+    alignas(16) float o[2][kRun][kLdO];            // the run's o, for the gated norm
+    alignas(16) uint16_t m[2][kNb][kBs][kLdM];     // M_B[t][s] = P[t][t(s)] (q_t . k_s)
+    alignas(16) uint16_t na[2][kNb][kBs][kLdM];    // -N of the blocks (1,0), (2,0), (2,1)
+    alignas(16) uint16_t t[2][kNb][kBs][kLdM];     // T_B
+    alignas(16) float p[2][kRun][kRun];            // P
+    alignas(8) float gs[2][kSteps];                // per step: G_t(s),
+    alignas(8) float pe[2][kSteps];                // P[15][t(s)],
+    float beta[2][kSteps];                         // beta_s
+    float am[kNb][kBs][kBs + 1];                   // A_BB, scratch of the solve
+};
+static_assert(sizeof(Smem) <= 99 * 1024, "sm_121a: at most 99 KB of shared memory per block");
+
+// Two f32 to f16x2, RN, `lo` in the low half (the lower k index of a fragment pair).
+__device__ __forceinline__ uint32_t h2(float lo, float hi) {
+    uint32_t d;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(d) : "f"(hi), "f"(lo));
+    return d;
+}
+__device__ __forceinline__ uint16_t h1(float x) {
+    unsigned short r;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(r) : "f"(x));
+    return r;
+}
+__device__ __forceinline__ void ldsm4(uint32_t (&r)[4], uint32_t a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void ldsm4t(uint32_t (&r)[4], uint32_t a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+// c += A B, A [m16][k16], B [k16][n8]. With g = lane / 4, q = lane % 4: c = {(g, 2q), (g, 2q+1), (g+8, 2q), (g+8, 2q+1)};
+// a = {(g, k 2q..), (g+8, k 2q..), (g, k 8+2q..), (g+8, k 8+2q..)}; b = {(k 2q.., n g), (k 8+2q.., n g)}.
+__device__ __forceinline__ void mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ void frag_a(uint32_t (&a)[4], const float (&c0)[4], const float (&c1)[4]) {
+    a[0] = h2(c0[0], c0[1]), a[1] = h2(c0[2], c0[3]), a[2] = h2(c1[0], c1[1]), a[3] = h2(c1[2], c1[3]);
+}
+
+// c[u] = rows t of `a` times rows s = 8 u .. 8 u + 7 of `b` over the 128 key dims (both f16 [16][kLdK]).
+__device__ __forceinline__ void dots(const uint16_t (*a)[kLdK], const uint16_t (*b)[kLdK], int lane, float (&c)[2][4]) {
+    // ldmatrix matrix m = lane / 8: A rows 8 (m & 1) + lane % 8, columns + 8 (m >> 1); B rows 8 (m >> 1) + lane % 8,
+    // columns + 8 (m & 1)
+    const uint32_t aa = smem_u32(&a[(lane & 7) + ((lane >> 3) & 1) * 8][(lane >> 4) * 8]);
+    const uint32_t ba = smem_u32(&b[(lane & 7) + ((lane >> 4) << 3)][((lane >> 3) & 1) * 8]);
+#pragma unroll
+    for (int u = 0; u < 2; ++u)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) c[u][e] = 0.f;
+#pragma unroll
+    for (int ks = 0; ks < kDk / 16; ++ks) {
+        uint32_t af[4], bf[4];
+        ldsm4(af, aa + 32u * ks);
+        ldsm4(bf, ba + 32u * ks);
+        mma(c[0], af, bf[0], bf[1]);
+        mma(c[1], af, bf[2], bf[3]);
+    }
+}
+
+// d[t][s] = sign * P[token of row t][token of step s0 + s] * (row t of a . k_(s0 + s)) as f16. Row t is step t0 + t
+// (kStepRows: rows of k) or token t (rows of q).
+template <bool kStepRows>
+__device__ __forceinline__ void build(uint16_t (*d)[kLdM], const uint16_t (*a)[kLdK], const uint16_t (*k)[kLdK],
+                                      const float (*p)[kRun], int t0, int s0, float sign, int lane) {
+    float c[2][4];
+    dots(a, k, lane, c);
+    const int g = lane >> 2, q = lane & 3;
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {   // rows g, g + 8
+        const int t = g + 8 * e, tt = kStepRows ? (t0 + t) / kUpd : t;
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int s = 8 * u + 2 * q;
+            *reinterpret_cast<uint32_t*>(&d[t][s]) = h2(sign * p[tt][(s0 + s) / kUpd] * c[u][2 * e],
+                                                        sign * p[tt][(s0 + s + 1) / kUpd] * c[u][2 * e + 1]);
+        }
+    }
+}
+
+// T_B = (I + A_BB)^-1 diag(beta) by forward substitution in f32: lane c < 16 holds column c of the inverse (unit lower
+// triangular).
+__device__ __forceinline__ void build_t(Smem& sm, int b, int B, int lane) {
+    float c[2][4];
+    dots(&sm.k[b][B * kBs], &sm.k[b][B * kBs], lane, c);
+    float(&am)[kBs][kBs + 1] = sm.am[B];
+    const float* const beta = &sm.beta[b][B * kBs];
+    const int g = lane >> 2, q = lane & 3;
+#pragma unroll
+    for (int u = 0; u < 2; ++u)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int t = g + 8 * (e >> 1), s = 8 * u + 2 * q + (e & 1);
+            am[t][s] = s < t ? beta[t] * sm.p[b][(B * kBs + t) / kUpd][(B * kBs + s) / kUpd] * c[u][e] : 0.f;
+        }
+    __syncwarp();
+    if (lane < kBs) {
+        float x[kBs];
+#pragma unroll
+        for (int t = 0; t < kBs; ++t) x[t] = t == lane ? 1.f : 0.f;
+#pragma unroll
+        for (int s = 0; s < kBs - 1; ++s)   // column by column: 15 dependent steps, not 120
+#pragma unroll
+            for (int t = s + 1; t < kBs; ++t) x[t] = __fmaf_rn(-am[t][s], x[s], x[t]);
+        const float bc = beta[lane];
+#pragma unroll
+        for (int t = 0; t < kBs; ++t) sm.t[b][B][t][lane] = h1(x[t] * bc);
+    }
+}
+
+// One run of a consumer warp: acc = its value rows j0 = 16 warp .. + 15 of S, n-tile nt the key dims 8 nt .. + 7.
+__device__ __forceinline__ void consume(float (&acc)[kDk / 8][4], Smem& sm, int b, int warp, int lane) {
+    const int g = lane >> 2, q = lane & 3, j0 = 16 * warp + g;
+    // B fragments from rows n of an [n16][k] f16 matrix: ldmatrix matrix m = lane / 8 -> rows 8 (m >> 1) + lane % 8,
+    // columns + 8 (m & 1); registers 0, 1 = n-tile 0 (k lo, hi), 2, 3 = n-tile 1
+    const int bn = (lane & 7) + ((lane >> 4) << 3), bk = ((lane >> 3) & 1) * 8;
+    // fragments of a transposed matrix stored [k][m or n]: rows k = 8 (m >> 1) + lane % 8 for A (columns + 8 (m & 1))
+    const int ak = (lane & 7) + ((lane >> 4) & 1) * 8, am = ((lane >> 3) & 1) * 8;
+    // 1. X_Q, X_K (m = value row, n = token / step, k = key dim)
+    float xq[2][4] = {}, xk[kNb][2][4] = {};
+    {
+        const uint32_t qa = smem_u32(&sm.q[b][bn][bk]);
+        const uint32_t ka = smem_u32(&sm.k[b][bn][bk]);
+#pragma unroll
+        for (int ks = 0; ks < kDk / 16; ++ks) {
+            uint32_t a[4], f[4];
+            frag_a(a, acc[2 * ks], acc[2 * ks + 1]);
+            ldsm4(f, qa + 32u * ks);
+            mma(xq[0], a, f[0], f[1]);
+            mma(xq[1], a, f[2], f[3]);
+#pragma unroll
+            for (int B = 0; B < kNb; ++B) {
+                ldsm4(f, ka + 32u * ks + (uint32_t)(B * kBs * kLdK * 2));
+                mma(xk[B][0], a, f[0], f[1]);
+                mma(xk[B][1], a, f[2], f[3]);
+            }
+        }
+    }
+    // 2. D, block after block (k of the products: the steps of block C)
+    float dd[kNb][2][4] = {};
+    uint32_t ad[kNb][4];
+#pragma unroll
+    for (int B = 0; B < kNb; ++B) {
+        uint32_t f[4];
+        float r[2][4];
+        ldsm4t(f, smem_u32(&sm.v[b][B * kBs + ak][16 * warp + am]));
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const float2 G = *reinterpret_cast<const float2*>(&sm.gs[b][B * kBs + 8 * u + 2 * q]);
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                r[u][2 * e] = __fmaf_rn(-G.x, xk[B][u][2 * e], __uint_as_float(f[2 * u + e] << 16));
+                r[u][2 * e + 1] = __fmaf_rn(-G.y, xk[B][u][2 * e + 1], __uint_as_float(f[2 * u + e] & 0xffff0000u));
+            }
+        }
+#pragma unroll
+        for (int C = 0; C < B; ++C) {
+            ldsm4(f, smem_u32(&sm.na[b][B == 1 ? 0 : 1 + C][bn][bk]));
+            mma(r[0], ad[C], f[0], f[1]);
+            mma(r[1], ad[C], f[2], f[3]);
+        }
+        uint32_t ar[4];
+        frag_a(ar, r[0], r[1]);
+        ldsm4(f, smem_u32(&sm.t[b][B][bn][bk]));
+        mma(dd[B][0], ar, f[0], f[1]);
+        mma(dd[B][1], ar, f[2], f[3]);
+        frag_a(ad[B], dd[B][0], dd[B][1]);
+    }
+    // 3. o
+    {
+        float oo[2][4];
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int t = 8 * u + 2 * q;
+            const float G0 = sm.gs[b][kUpd * t], G1 = sm.gs[b][kUpd * (t + 1)];
+#pragma unroll
+            for (int e = 0; e < 2; ++e) oo[u][2 * e] = G0 * xq[u][2 * e], oo[u][2 * e + 1] = G1 * xq[u][2 * e + 1];
+        }
+#pragma unroll
+        for (int B = 0; B < kNb; ++B) {
+            uint32_t f[4];
+            ldsm4(f, smem_u32(&sm.m[b][B][bn][bk]));
+            if (B * kBs < 8 * kUpd) mma(oo[0], ad[B], f[0], f[1]);   // else M is 0 for tokens 0..7
+            mma(oo[1], ad[B], f[2], f[3]);
+        }
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int t = 8 * u + 2 * q;
+            sm.o[b][t][j0] = oo[u][0], sm.o[b][t + 1][j0] = oo[u][1];
+            sm.o[b][t][j0 + 8] = oo[u][2], sm.o[b][t + 1][j0 + 8] = oo[u][3];
+        }
+    }
+    // 4. S (k = step, n = key dim: K transposed by ldmatrix)
+#pragma unroll
+    for (int B = 0; B < kNb; ++B) {
+        float e0[4], e1[4];
+        const float2 p0 = *reinterpret_cast<const float2*>(&sm.pe[b][B * kBs + 2 * q]);
+        const float2 p1 = *reinterpret_cast<const float2*>(&sm.pe[b][B * kBs + 2 * q + 8]);
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            e0[2 * e] = dd[B][0][2 * e] * p0.x, e0[2 * e + 1] = dd[B][0][2 * e + 1] * p0.y;
+            e1[2 * e] = dd[B][1][2 * e] * p1.x, e1[2 * e + 1] = dd[B][1][2 * e + 1] * p1.y;
+        }
+        frag_a(ad[B], e0, e1);
+    }
+    const float Gl = sm.gs[b][kSteps - 1];
+    const uint32_t kt = smem_u32(&sm.k[b][(lane & 7) + ((lane >> 3) & 1) * 8][(lane >> 4) * 8]);
+#pragma unroll
+    for (int np = 0; np < kDk / 16; ++np) {
+#pragma unroll
+        for (int e = 0; e < 2; ++e)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[2 * np + e][i] = acc[2 * np + e][i] * Gl;
+#pragma unroll
+        for (int B = 0; B < kNb; ++B) {
+            uint32_t f[4];
+            ldsm4t(f, kt + 32u * np + (uint32_t)(B * kBs * kLdK * 2));
+            mma(acc[2 * np], ad[B], f[0], f[1]);
+            mma(acc[2 * np + 1], ad[B], f[2], f[3]);
+        }
+    }
+}
+
+// Approximate forms (a few ulp of f32; the results are rounded to bf16 or f16 right after), without the slow-path
+// branches of the C functions and of `row < n ?`: a branch per value keeps the compiler from interleaving a lane's
+// values, and a producer warp then waits for one latency chain after the other (README "Chunked form": 0.74 -> 0.40 us
+// per token).
+__device__ __forceinline__ float rsqrt_a(float x) {
+    float r;
+    asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+__device__ __forceinline__ float silu_a(float x) {   // x < -88: e^-x = +inf, so -0
+    float e, r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(x * -1.44269504f));
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(e + 1.0f));
+    return x * r;
+}
+__device__ __forceinline__ float bf_lo(uint32_t w) { return __uint_as_float(w << 16); }
+__device__ __forceinline__ float bf_hi(uint32_t w) { return __uint_as_float(w & 0xffff0000u); }
+
+// A lane of a conv warp: kE consecutive channels of one head's q, k_j (kE = 4) or v_j (kE = 2), a run's raw rows in
+// registers a run ahead. Rows past the sequence's end load its last row again; their outputs are masked to 0.
+template <bool kF32>
+struct Conv {
+    static constexpr int kB = kF32 ? 4 : 2;   // bytes per value
+    const char* src;                          // this lane's channels of the sequence's row 0
+    size_t ld;                                // bytes per row
+    int n;                                    // rows
+    int hch;                                  // the first channel in hist
+    float w[4][kTaps], m[4][kTaps - 1];       // weights; the last inputs, oldest first
+    uint32_t x[kRun][kB];
+
+    template <int kE>
+    __device__ __forceinline__ void init(const void* s, int lds, size_t row0, int col, const uint16_t* wp, const uint16_t* hist, int hc,
+                                         int rows) {
+        src = static_cast<const char*>(s) + (row0 * lds + col) * kB, ld = (size_t)lds * kB, n = rows, hch = hc;
+#pragma unroll
+        for (int e = 0; e < kE; ++e) {
+#pragma unroll
+            for (int j = 0; j < kTaps; ++j) w[e][j] = bf16f(wp[(col + e) * kTaps + j]);
+#pragma unroll
+            for (int j = 0; j < kTaps - 1; ++j) m[e][j] = bf16f(hist[(size_t)j * kConv + hc + e]);
+        }
+    }
+    template <int kE>
+    __device__ __forceinline__ void load(int i, int row) {   // row `row` of the sequence into x[i]
+        const char* p = src + (size_t)min(row, n - 1) * ld;
+        if constexpr (kE * kB == 16) {
+            const uint4 v = *reinterpret_cast<const uint4*>(p);
+            x[i][0] = v.x, x[i][1] = v.y, x[i][2] = v.z, x[i][3] = v.w;
+        } else if constexpr (kE * kB == 8) {
+            const uint2 v = *reinterpret_cast<const uint2*>(p);
+            x[i][0] = v.x, x[i][1] = v.y;
+        } else {
+            x[i][0] = *reinterpret_cast<const uint32_t*>(p);
+        }
+    }
+    __device__ __forceinline__ uint32_t pair(int i, int p) const {   // values 2 p, 2 p + 1 of x[i] as bf16
+        if constexpr (kF32) return bf16x2(__uint_as_float(x[i][2 * p]), __uint_as_float(x[i][2 * p + 1]));
+        else return x[i][p];
+    }
+    // Rows rs .. rs + kRun - 1 (rs = 16 r) into dst (row i at dst + i * step), 4 at a time: conv, SiLU, bf16 as
+    // split_kernel; kE = 4: L2-normalised over the warp's 128 channels, times `scale`, as f16; kE = 2: the bf16 values.
+    template <int kE>
+    __device__ __forceinline__ void run(int rs, uint16_t* dst, int step, float scale) {
+#pragma unroll
+        for (int qt = 0; qt < kRun; qt += 4) {
+            float u[kE][kTaps - 1 + 4];
+#pragma unroll
+            for (int e = 0; e < kE; ++e)
+#pragma unroll
+                for (int j = 0; j < kTaps - 1; ++j) u[e][j] = m[e][j];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int p = 0; p < kE / 2; ++p) {
+                    const uint32_t v = pair(qt + i, p);
+                    u[2 * p][kTaps - 1 + i] = bf_lo(v), u[2 * p + 1][kTaps - 1 + i] = bf_hi(v);
+                }
+                load<kE>(qt + i, rs + kRun + qt + i);
+            }
+#pragma unroll
+            for (int e = 0; e < kE; ++e)
+#pragma unroll
+                for (int j = 0; j < kTaps - 1; ++j) m[e][j] = u[e][4 + j];
+            uint32_t y[4][kE / 2];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t live = rs + qt + i < n ? 0xffffffffu : 0u;
+                float s[kE];
+#pragma unroll
+                for (int e = 0; e < kE; ++e) {
+                    float a = w[e][0] * u[e][i];
+#pragma unroll
+                    for (int j = 1; j < kTaps; ++j) a = __fmaf_rn(w[e][j], u[e][i + j], a);
+                    s[e] = silu_a(a);
+                }
+#pragma unroll
+                for (int p = 0; p < kE / 2; ++p) y[i][p] = bf16x2(s[2 * p], s[2 * p + 1]) & live;
+            }
+            if constexpr (kE == 4) {
+                float q[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    q[i] = bf_lo(y[i][0]) * bf_lo(y[i][0]);
+                    q[i] = __fmaf_rn(bf_hi(y[i][0]), bf_hi(y[i][0]), q[i]);
+                    q[i] = __fmaf_rn(bf_lo(y[i][1]), bf_lo(y[i][1]), q[i]);
+                    q[i] = __fmaf_rn(bf_hi(y[i][1]), bf_hi(y[i][1]), q[i]);
+                }
+#pragma unroll
+                for (int d = 16; d > 0; d >>= 1)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) q[i] = q[i] + __shfl_xor_sync(0xffffffffu, q[i], d);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float f = rsqrt_a(q[i] + kL2Eps) * scale;
+                    *reinterpret_cast<uint2*>(dst + (qt + i) * step) =
+                        make_uint2(h2(bf_lo(y[i][0]) * f, bf_hi(y[i][0]) * f), h2(bf_lo(y[i][1]) * f, bf_hi(y[i][1]) * f));
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) *reinterpret_cast<uint32_t*>(dst + (qt + i) * step) = y[i][0];
+            }
+        }
+    }
+    // hist after the sequence: its last 3 inputs (the state's own ones where it is shorter; ascending: read before
+    // they are overwritten).
+    template <int kE>
+    __device__ __forceinline__ void finish(uint16_t* hist) {
+#pragma unroll
+        for (int j = 0; j < kTaps - 1; ++j) {
+            const int row = n - (kTaps - 1) + j;
+            uint32_t v[2] = {};
+            if (row >= 0) {
+                load<kE>(0, row);
+#pragma unroll
+                for (int p = 0; p < kE / 2; ++p) v[p] = pair(0, p);
+            } else {
+#pragma unroll
+                for (int p = 0; p < kE / 2; ++p)
+                    v[p] = *reinterpret_cast<const uint32_t*>(hist + (size_t)(row + kTaps - 1) * kConv + hch + 2 * p);
+            }
+#pragma unroll
+            for (int p = 0; p < kE / 2; ++p) *reinterpret_cast<uint32_t*>(hist + (size_t)j * kConv + hch + 2 * p) = v[p];
+        }
+    }
+};
+
+// Step 7 (split::gated_norm, with the approximate forms) for rows i and i + kProdW of a finished run at once, those
+// below `live`; row: the run's row 0 in the launch, z: their raw words.
+template <bool kF32>
+__device__ __forceinline__ void gated_norm2(const Layer& L, const float (*o)[kLdO], const uint2 (&z)[2], float wn0, float wn1,
+                                            size_t row, int i, int live, int h, int lane) {
+    float r[2][2], q[2];
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const float2 v = *reinterpret_cast<const float2*>(&o[i + kProdW * k][2 * lane]);
+        const uint32_t zw = kF32 ? bf16x2(__uint_as_float(z[k].x), __uint_as_float(z[k].y)) : z[k].x;
+        const uint32_t ow = L.round_o ? bf16x2(v.x, v.y) : 0u;
+        r[k][0] = (L.round_o ? bf_lo(ow) : v.x) * silu_a(bf_lo(zw));
+        r[k][1] = (L.round_o ? bf_hi(ow) : v.y) * silu_a(bf_hi(zw));
+        q[k] = __fmaf_rn(r[k][1], r[k][1], r[k][0] * r[k][0]);
+        if (L.o_debug && i + kProdW * k < live)
+            *reinterpret_cast<float2*>(L.o_debug + (row + i + kProdW * k) * L.ld_o + h * kDv + 2 * lane) = v;
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1)
+#pragma unroll
+        for (int k = 0; k < 2; ++k) q[k] = q[k] + __shfl_xor_sync(0xffffffffu, q[k], d);
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const float inv = rsqrt_a(q[k] * (1.0f / kDv) + kNormEps);
+        if (i + kProdW * k < live) put_out(L, row + i + kProdW * k, h, lane, r[k][0] * inv * wn0, r[k][1] * inv * wn1);
+    }
+}
+
+// Pipeline, run r in stage b = r & 1:
+//   producers: [r >= 2] sync EMPTY[b], gated norm of run r - 2; q, k, v, gates of run r; sync PROD; M, N, T; arrive FULL[b]
+//   consumers: sync FULL[b]; the run; arrive EMPTY[b]
+// Global inputs are loaded into registers a run ahead (a run's 45 KB of f32 rows would not fit beside the stages).
+template <bool kF32>
+__global__ void __launch_bounds__(kThr, 1) chunk_kernel(const Layer L, const int32_t*, const Seq* seqs) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    Smem& sm = *reinterpret_cast<Smem*>(smem_raw);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    pdl_trigger();
+    if (!L.early) pdl_wait();
+    const Seq sq = seqs[blockIdx.y];
+    const int row0 = sq.row0, n = live_rows(L, sq), h = blockIdx.x;
+    if (n <= 0) {
+        if (L.early) pdl_wait();
+        return;
+    }
+    float* const S = L.state_base + (size_t)sq.state * L.state_stride;
+    uint16_t* const hist = reinterpret_cast<uint16_t*>(S + kStateS);
+    const int nruns = (n + kRun - 1) / kRun;
+
+    if (warp < kConsW) {
+        const int g = lane >> 2, q = lane & 3;
+        float* const Sw = S + ((size_t)h * kDv + 16 * warp + g) * kDk + 2 * q;
+        float acc[kDk / 8][4];
+#pragma unroll
+        for (int nt = 0; nt < kDk / 8; ++nt) {
+            const float2 a = *reinterpret_cast<const float2*>(Sw + 8 * nt), c = *reinterpret_cast<const float2*>(Sw + 8 * kDk + 8 * nt);
+            acc[nt][0] = a.x, acc[nt][1] = a.y, acc[nt][2] = c.x, acc[nt][3] = c.y;
+        }
+        if (L.early) pdl_wait();
+        for (int r = 0; r < nruns; ++r) {
+            const int b = r & 1;
+            bar_sync(kBarFull + b, kThr);
+            consume(acc, sm, b, warp, lane);
+            bar_arrive(kBarEmpty + b, kThr);
+        }
+#pragma unroll
+        for (int nt = 0; nt < kDk / 8; ++nt) {
+            *reinterpret_cast<float2*>(Sw + 8 * nt) = make_float2(acc[nt][0], acc[nt][1]);
+            *reinterpret_cast<float2*>(Sw + 8 * kDk + 8 * nt) = make_float2(acc[nt][2], acc[nt][3]);
+        }
+        return;
+    }
+    // Producers pw: 0 q, 1..3 k_{pw-1} (4 channels per lane); 4, 5, 7 v_0, v_1, v_2 (2 per lane); 6 the gates. The warps
+    // of a scheduler (pw mod 4) then hold about the same work.
+    const int pw = warp - kConsW, vj = pw == 7 ? 2 : pw - 4;
+    const bool wide = pw < 1 + kUpd, gate_warp = pw == 6;
+    Conv<kF32> cv;
+    uint16_t* dst = nullptr;   // stage 0
+    int dstep = 0, dstage = 0;
+    if (pw == 0) {
+        const int c = h * kDk + 4 * lane;
+        cv.template init<4>(L.q, L.ld_q, row0, c, L.w.q_conv, hist, c, n);
+        dst = &sm.q[0][0][4 * lane], dstep = kLdK, dstage = kRun * kLdK;
+    } else if (wide) {
+        const int c = (h * kUpd + pw - 1) * kDk + 4 * lane;
+        cv.template init<4>(L.k, L.ld_k, row0, c, L.w.k_conv, hist, kQ + c, n);
+        dst = &sm.k[0][pw - 1][4 * lane], dstep = kUpd * kLdK, dstage = kSteps * kLdK;
+    } else if (!gate_warp) {
+        const int c = (h * kUpd + vj) * kDv + 2 * lane;
+        cv.template init<2>(L.v, L.ld_v, row0, c, L.w.v_conv, hist, kQ + kK + c, n);
+        dst = &sm.v[0][vj][2 * lane], dstep = kUpd * kLdV, dstage = kSteps * kLdV;
+    }
+    float neg_a = 0.0f, dtb = 0.0f;
+    if (gate_warp) {
+        neg_a = -expf(bf16f(L.w.a_log[h]));
+        dtb = bf16f(L.w.dt_bias[h]);
+    }
+    const float wn0 = bf16f(L.w.o_norm[h * kDv + 2 * lane]), wn1 = bf16f(L.w.o_norm[h * kDv + 2 * lane + 1]);
+    if (L.early) pdl_wait();
+    const float scale = pw == 0 ? kQScale : 1.0f;
+    // The gate warp: lanes t and 16 + t for row t of a run: decay and beta0, beta1 and beta2.
+    const int gt = lane & 15, gk = lane >> 4;
+    auto raw1 = [&](const void* p, size_t i) -> uint32_t {
+        return kF32 ? __float_as_uint(static_cast<const float*>(p)[i]) : (uint32_t)static_cast<const uint16_t*>(p)[i];
+    };
+    auto val1 = [&](uint32_t w) { return kF32 ? rbf16(__uint_as_float(w)) : bf16f((uint16_t)w); };
+    auto gate_in = [&](int run) -> uint2 {
+        const int row = run * kRun + gt;
+        if (row >= n) return make_uint2(0u, 0u);
+        const size_t r = (size_t)(row0 + row);
+        return gk == 0 ? make_uint2(raw1(L.a, r * L.ld_a + h), raw1(L.b, r * L.ld_b + h * kUpd))
+                       : make_uint2(raw1(L.b, r * L.ld_b + h * kUpd + 1), raw1(L.b, r * L.ld_b + h * kUpd + 2));
+    };
+    auto z_in = [&](int run, int i) -> uint2 {   // z of row i of a run (this lane's two values); past the end: the last row's
+        const size_t e = (size_t)(row0 + min(max(run, 0) * kRun + i, n - 1)) * L.ld_z + h * kDv + 2 * lane;
+        if constexpr (kF32) return *reinterpret_cast<const uint2*>(static_cast<const float*>(L.z) + e);
+        else return make_uint2(*reinterpret_cast<const uint32_t*>(static_cast<const uint16_t*>(L.z) + e), 0u);
+    };
+    uint2 g_nxt = make_uint2(0u, 0u), z_nxt[2] = {};
+    if (gate_warp) {
+        g_nxt = gate_in(0);
+    } else {
+#pragma unroll
+        for (int i = 0; i < kRun; ++i) {
+            if (wide) cv.template load<4>(i, i);
+            else cv.template load<2>(i, i);
+        }
+    }
+    size_t dr0 = 0;   // Layer::done: the rows of the last step's gated norm, counted a step later (as split_kernel)
+    unsigned dmask = 0u;
+    for (int r = 0; r < nruns + 2; ++r) {
+        const int b = r & 1, rs = r * kRun;
+        if (L.done) rows_done(L.done, dr0, dmask, lane), dmask = 0u;
+        const uint2 z[2] = {z_nxt[0], z_nxt[1]};
+        z_nxt[0] = z_in(r - 1, pw), z_nxt[1] = z_in(r - 1, pw + kProdW);
+        if (r >= 2) {
+            const int live = n - (rs - 2 * kRun);   // the run's rows, or more
+            bar_sync(kBarEmpty + b, kThr);   // the consumers are done with run r - 2: its stage is free, its o is there
+            dr0 = (size_t)(row0 + rs - 2 * kRun);
+            gated_norm2<kF32>(L, sm.o[b], z, wn0, wn1, dr0, pw, live, h, lane);
+            dmask = (pw < live ? 1u << pw : 0u) | (pw + kProdW < live ? 1u << (pw + kProdW) : 0u);
+        }
+        if (r >= nruns) continue;
+        if (wide) {
+            cv.template run<4>(rs, dst + b * dstage, dstep, scale);
+        } else if (!gate_warp) {
+            cv.template run<2>(rs, dst + b * dstage, dstep, scale);
+        } else {
+            const uint2 gr = g_nxt;
+            g_nxt = gate_in(r + 1);
+            // Step 5 as split_kernel; padded rows: eg = 1, beta = 0
+            float eg = 1.0f, b0 = 0.0f, b1 = 0.0f;
+            if (rs + gt < n) {
+                if (gk == 0) {
+                    const float x = val1(gr.x) + dtb;
+                    const float sp = x > 20.0f ? x : log1pf(expf(x));
+                    eg = expf(neg_a * sp);
+                    b0 = sigm(val1(gr.y));
+                } else {
+                    b0 = sigm(val1(gr.x)), b1 = sigm(val1(gr.y));
+                }
+            }
+            if (gk == 0) {
+                sm.beta[b][kUpd * gt] = b0;
+            } else {
+                sm.beta[b][kUpd * gt + 1] = b0, sm.beta[b][kUpd * gt + 2] = b1;
+            }
+            // lane t < 16: P[t][s] = eg_{s+1} .. eg_t from s = t down, G_t = P[t][0] eg_0
+            float p[kRun];
+            p[kRun - 1] = lane == kRun - 1 ? 1.0f : 0.0f;
+#pragma unroll
+            for (int s = kRun - 2; s >= 0; --s) {
+                const float d = __shfl_sync(0xffffffffu, eg, s + 1);
+                p[s] = s > lane ? 0.0f : s == lane ? 1.0f : p[s + 1] * d;
+            }
+            const float G = p[0] * __shfl_sync(0xffffffffu, eg, 0);
+            if (gk == 0) {
+#pragma unroll
+                for (int s = 0; s < kRun; s += 4)
+                    *reinterpret_cast<float4*>(&sm.p[b][gt][s]) = make_float4(p[s], p[s + 1], p[s + 2], p[s + 3]);
+#pragma unroll
+                for (int j = 0; j < kUpd; ++j) sm.gs[b][kUpd * gt + j] = G;
+            }
+            __syncwarp();
+            if (gk == 0) {
+                const float pe = sm.p[b][kRun - 1][gt];
+#pragma unroll
+                for (int j = 0; j < kUpd; ++j) sm.pe[b][kUpd * gt + j] = pe;
+            }
+        }
+        bar_sync(kBarProd, kProd);   // q, k, P, beta of run r are in stage b
+        if (pw < kNb) {
+            build<false>(sm.m[b][pw], sm.q[b], &sm.k[b][pw * kBs], sm.p[b], 0, pw * kBs, 1.0f, lane);
+        } else if (pw < 2 * kNb) {
+            build_t(sm, b, pw - kNb, lane);
+        } else if (pw == 2 * kNb) {
+            build<true>(sm.na[b][0], &sm.k[b][kBs], sm.k[b], sm.p[b], kBs, 0, -1.0f, lane);
+            build<true>(sm.na[b][1], &sm.k[b][2 * kBs], sm.k[b], sm.p[b], 2 * kBs, 0, -1.0f, lane);
+        } else {
+            build<true>(sm.na[b][2], &sm.k[b][2 * kBs], &sm.k[b][kBs], sm.p[b], 2 * kBs, kBs, -1.0f, lane);
+        }
+        bar_arrive(kBarFull + b, kThr);
+    }
+    if (L.done) rows_done(L.done, dr0, dmask, lane);
+    if (wide) cv.template finish<4>(hist);
+    else if (!gate_warp) cv.template finish<2>(hist);
+}
+
+}   // namespace chunked
+
 // ------------------------------------------------------------------------------------------------ A4 rows beside
 // a4_follow (gdp.h): one warp per CTA; row r of the launch (sequences in table order, flat index k) belongs to CTA
 // k mod gridDim.x. A row's 1,536 values sit in the warp as kern/prod's pass holds them in its first 6 warps: lane l
@@ -1000,6 +1623,10 @@ cudaError_t smem_attr() {   // more than 48 KB of shared memory: once per kernel
             const cudaError_t r = cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(Smem));
             if (r != cudaSuccess) return r;
         }
+        for (const void* f : {(const void*)chunked::chunk_kernel<true>, (const void*)chunked::chunk_kernel<false>}) {
+            const cudaError_t r = cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(chunked::Smem));
+            if (r != cudaSuccess) return r;
+        }
         return cudaFuncSetAttribute((const void*)split::split_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     (int)sizeof(split::Smem));
     }();
@@ -1028,6 +1655,14 @@ cudaError_t prompt_split(const Layer& L, const Seq* seqs, int max_seqs, cudaStre
     if (const cudaError_t e = smem_attr(); e != cudaSuccess) return e;
     return launch((const void*)split::split_kernel, dim3(2 * kHeads, max_seqs), L, nullptr, seqs, s, pdl, split::kThr,
                   sizeof(split::Smem), 2);
+}
+
+cudaError_t prompt_chunked(const Layer& L, const Seq* seqs, int max_seqs, cudaStream_t s, bool pdl) {
+    if (max_seqs <= 0) return cudaSuccess;
+    if (L.done && !L.out16) return cudaErrorInvalidValue;
+    if (const cudaError_t e = smem_attr(); e != cudaSuccess) return e;
+    const void* f = L.in == Fmt::f32 ? (const void*)chunked::chunk_kernel<true> : (const void*)chunked::chunk_kernel<false>;
+    return launch(f, dim3(kHeads, max_seqs), L, nullptr, seqs, s, pdl, chunked::kThr, sizeof(chunked::Smem));
 }
 
 cudaError_t prompt(const Layer& L, const Seq* seqs, int max_seqs, cudaStream_t s, bool pdl) {

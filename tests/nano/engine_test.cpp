@@ -24,7 +24,8 @@
 // section 8 get the depths 0 .. N in turn (EngineOptions::test_depth), the others the policy's.
 // Run: pwsh -File tools\gpu.ps1 -TimeoutSec 120 build\nanoeng\bin\nano_engine_test.exe [--models dir] [--blocks N] [--mtp N] [--mtp-hot K]
 //      [--mtp-auto 1] [--copy N] [--copy-wide R] [--moe-sparse 1] [--prompt-moe4 1] [--expert-s2 0] (the engine's 2-bit
-//      expert scales are on with --moe-sparse 1; 0 turns them off)
+//      expert scales are on with --moe-sparse 1; 0 turns them off) [--experts-host-gib G [--experts-cache-gib C]] (levers
+//      58 and 60, with --moe-sparse 1 and --blocks past the dense ones: the same tokens as without)
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -140,9 +141,14 @@ int run(int argc, char** argv) {
         else if (std::string(argv[i]) == "--copy") copy = std::atoi(argv[++i]);
         else if (std::string(argv[i]) == "--copy-wide") o.copy_wide = std::atoi(argv[++i]);
         else if (std::string(argv[i]) == "--mtp-auto") mtp_auto = std::atoi(argv[++i]) != 0;
+        else if (std::string(argv[i]) == "--trunk8") o.trunk8 = std::atoi(argv[++i]) != 0;
+        else if (std::string(argv[i]) == "--router8") o.router8 = std::atoi(argv[++i]) != 0;   // with --trunk8 1
+        else if (std::string(argv[i]) == "--prompt-a8") o.prompt_a8 = std::atoi(argv[++i]);
         else if (std::string(argv[i]) == "--moe-sparse") o.moe_sparse = std::atoi(argv[++i]) != 0;
         else if (std::string(argv[i]) == "--expert-s2") o.expert_s2 = std::atoi(argv[++i]) != 0;   // engine default on (with moe_sparse)
         else if (std::string(argv[i]) == "--prompt-moe4") o.prompt_moe4 = std::atoi(argv[++i]) != 0;
+        else if (std::string(argv[i]) == "--experts-host-gib") o.experts_host = static_cast<uint64_t>(std::atof(argv[++i]) * 1073741824.0);
+        else if (std::string(argv[i]) == "--experts-cache-gib") o.experts_cache = static_cast<uint64_t>(std::atof(argv[++i]) * 1073741824.0);
     }
     const bool drafting = mtp > 0 || copy > 0;
     const bool wide = copy >= 16 && o.copy_wide >= 64;

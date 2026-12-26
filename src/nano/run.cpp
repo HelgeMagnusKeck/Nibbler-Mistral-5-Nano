@@ -15,7 +15,8 @@
 //   --screen-runs 0,1,1,0: one load, one run per entry with the screen off (0: the full head, from host memory then)
 //   or on (1), +2: with --mtp's drafts (else none), each compared token for token with the first. --dump-h FILE: the
 //   final hidden rows of every pass.
-//   --prompt-a8 N (with --trunk8), --prompt-moe4, --prompt-t4x2 (with --trunk4): the prompt options of forward.h.
+//   --prompt-a8 N (with --trunk8), --prompt-moe4, --prompt-t4x2 (with --trunk4), --prompt-dsa8
+//   (with --kv8): the prompt options of forward.h.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -71,7 +72,7 @@ int run(int argc, char** argv) {
     int head_screen = 0;
     std::vector<int> sruns;  // --screen-runs: screen off (0) / on (1) per run
     int prompt_a8 = 0;
-    bool prompt_moe4 = false, prompt_t4x2 = false;
+    bool prompt_moe4 = false, prompt_t4x2 = false, prompt_dsa8 = false;
     fp4::nano::PlanOptions po;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -87,6 +88,7 @@ int run(int argc, char** argv) {
         else if (a == "--chunk") chunk = std::atoi(next().c_str());
         else if (a == "--no-stop") stop = false;
         else if (a == "--trunk8") po.trunk8 = true;
+        else if (a == "--router8") po.router8 = true;   // with --trunk8
         else if (a == "--head8") po.head8 = true;
         else if (a == "--trunk4") po.trunk4 = static_cast<unsigned>(std::max(0, fp4::nano::parse_trunk4(next())));   // weights.h
         else if (a == "--trunk4-skip") po.trunk4_skip = static_cast<uint64_t>(std::max(0LL, fp4::nano::parse_blocks(next())));
@@ -104,6 +106,7 @@ int run(int argc, char** argv) {
         else if (a == "--screen-runs") sruns = parse_ids(next());
         else if (a == "--prompt-a8") prompt_a8 = std::atoi(next().c_str());
         else if (a == "--prompt-moe4") prompt_moe4 = true;
+        else if (a == "--prompt-dsa8") prompt_dsa8 = true;
         else if (a == "--prompt-t4x2") prompt_t4x2 = true;
         else {
             std::fprintf(stderr, "unknown argument %s\n", a.c_str());
@@ -129,6 +132,7 @@ int run(int argc, char** argv) {
     fo.head_screen = head_screen;
     fo.prompt_a8 = po.trunk8 ? prompt_a8 : 0;
     fo.prompt_moe4 = prompt_moe4;
+    fo.prompt_dsa8 = prompt_dsa8;
     fo.prompt_t4x2 = po.trunk4 != 0 && prompt_t4x2;
     fo.max_context = std::max(fp4::nano::kTopK, static_cast<int>(prompt.size()) + n_gen + 4);
     auto arena = fp4::gpu::Arena::create(plan->device_bytes() + fp4::nano::Forward::device_bytes(fo));

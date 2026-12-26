@@ -17,7 +17,9 @@ x, indexer `wq_b` on LayerNorm(x)) and `wo` belong to the engine.
   `out16` null only those); optional `a4` + `ld_a4` + `a4u` (prompt only, the one-CTA form, not with `q8`: the A4
   rows, two NVFP4 terms and one unit per row, that kern/prod's `prod_a4_quantize` would write; the CTA holds the whole
   row, so the unit's amax is a CTA reduction; src/nano lever 47; `prompt_split()` says which form a launch takes, and
-  a split launch refuses `a4`); `sc` = scratch; optional `marks`.
+  a split launch refuses `a4`); optional `att8` (prompt only, `KvFmt::fp8` only, 2026-12-26: the attention on FP8
+  tensor cores, kernel 5 below; other bits than the exact form and `decode`, a row still has the bits it has alone);
+  `sc` = scratch; optional `marks`.
 - `Row {base, pos}` per row (device or mapped memory, read on the device, so one graph serves every round): slot =
   base + position; `pos < 0` skips the row. A row attends to 0..pos of its sequence, itself included.
 - `append(L, rows, n)`: K, V, indexer key of every live row into the caches, plus the FP8 indexer query and head weights
@@ -104,8 +106,22 @@ x, indexer `wq_b` on LayerNorm(x)) and `wo` belong to the engine.
    permute with sign fill, a shift, a mask and one bf16x2 multiply by 2^120 s, exact for scales 2^-117 .. 2^7 and
    codes other than NaN; other pieces take the cvt path, one test for all of a thread's pieces). The split form keeps
    the cvt decode (measured below) and shares only the slot address.
+5. `attend8_kernel` (`Layer::att8`, src/nano option `prompt_dsa8`): the same attention with every operand in e4m3 (mma
+   m16n8k32): K and V as cached (no decode, 512 B instead of 1 KB per key in shared memory), the queries rounded with a
+   power-of-two scale per head, the softmax weights P rounded with the V scale folded in (a P per half of the 256 dims,
+   in units of the largest V scale so far, x 256). S and the sum of P stay f32. One CTA of one warp per row, five per
+   SM, never split: chunks of 32 keys in list order against one softmax state in the warp's registers (running maximum
+   M, sum l, O; O and l are rescaled only when M or a V unit grows). One stage of K and V (17 KB): chunk c + 1's K is
+   loaded once S of chunk c is computed, its V once O is updated. No CTA barrier. The keys are dealt to the tensor
+   cores' columns so that a lane computes S for the keys whose P it packs: no exchange.
 
-## Tests (`kern_dsa_tests [check] [speed] [pspeed [T=n] [C=ctx] [Q=noise] [Z=1] [X=cap] [P=rows] [K=8|16] [R=T,C,X,P[,S] ...]] [prof]`, 2026-12-23, 97 checks, PASS, 5 s)
+## Tests (`kern_dsa_tests [check] [speed] [pspeed [T=n] [C=ctx] [Q=noise] [Z=1] [X=cap] [P=rows] [K=8|16] [A=1] [R=T,C,X,P[,S[,A]] ...]] [prof]`, 2026-12-26, 133 checks, PASS)
+
+2026-12-26 (lever 25): 133 checks. New, `att8` over set E (dense, dense and sparse, 1,000 rows with a skipped one) and
+the last 100 rows of each long set on fp8 caches: the rows against an FP64 model of the rule (queries and P rounded to
+e4m3, the units growing with the list), largest error 2.7e-4 of the row's largest |o|, 2e-6 but for one set; their relative l2 distance from
+the exact form 0.03 to 0.05 on average, 0.062 at most; rows alone and the last 7 rows == the launch's rows bit for bit; out16 == bf16(out), `q8` and
+`a4` == kern/prod's quantizers of out16; a skipped row untouched. pspeed: A=1 (or a sixth value of R=) for `att8`.
 
 2026-12-23 (levers 26, 48): 97 checks. New: the rows of Z and H on a `carve_prompt` scratch filled with 0xFF before
 each launch, 100 rows in one launch and 10, == the zeroed `carve` scratch's rows bit for bit (sel, out); the FP8
@@ -277,15 +293,48 @@ right after its loads. With the decode by bits and its one test over all pieces 
 keeps the cvt decode per piece and a load per scale and only shares the slot address: 1 row 16.9 -> 16.3 us, 8 rows
 51.2 -> 50.1 us (medians of 6 launches, old and new alternated).
 
+## Measured: the 8-bit attend (`att8`, lever 25, 2026-12-26)
+
+`kern_dsa_tests check pspeed K=8 Q=0.1 R=8192,32768,0,4096,1,0 R=8192,32768,0,4096,1,1 ...`: one layer, an 8,192-row chunk
+in two launches, exact and att8 in turns in one process, ms. The laptop was shared with other work, so two sessions in
+different clock states:
+
+| ctx | append | pass 1 + threshold | pass 2 | cuts | attend, exact | attend, att8 | whole layer |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32K, slow | 0.22 | 6.5 | 5.1 | 2.1 | 24.03, 24.72 | 15.77, 15.81 (-35 %) | 38.67, 38.19 -> 29.55, 29.86 |
+| 128K, slow | 0.23 | 18.6 | 16.8 | 2.2 | 24.97 | 15.40 (-38 %) | 62.92 -> 53.70 |
+| 32K, fast | 0.22 | 4.0 | 3.2 | 1.9 | 12.82, 12.22 | 7.84, 7.67 (-38 %) | 19.71, 20.04 -> 16.20, 16.44 |
+| 64K, fast | 0.3 | 6.8 | 5.3 | 2.5 | 12.26 | 7.72 (-37 %) | 25.03 -> 21.55 |
+
+The score passes were on FP8 tensor cores before and are not touched; they grow with the context (512K not measured,
+pspeed's context ends at 131,072), so the attend's share of a layer falls.
+
+Nsight Compute (2,048 rows, 32K; the clocks were not the same, so cycles beside ms): exact 6.18 ms at 1.08 GHz, 6.51 M
+active cycles, 496 M instructions, L2 at 46 % of its peak; att8 4.43 ms at 1.46 GHz, 5.82 M, 134 M, L2 at 84 %. The
+exact form is latency-bound (0.50 of its 2 warps per scheduler eligible), att8 by L2's bytes: 1.08 MB per row, whatever
+the arithmetic. (In SM cycles of these two runs they are only 11 % apart; probably the L2 clock did not follow the SM clock.)
+
+Tried on the way (32K, exact in the same process 21.1-22.3 ms):
+
+- Two warps per row, each with two stages of its own (67.5 KB): 15.8-15.9 ms, and only 12.0 against 12.5 in the fast state:
+  one CTA per SM, since a launch bound of 3 does not help when an SM has about 100 KB of shared memory.
+- Tiles of 4 neighbouring rows over the union of their lists (2,850-4,000 keys for 2-4 rows of real text): 8.4-8.7 ms, 9.1
+  at 128K, less than half the exact form, since neighbours read mostly the same keys. Not kept: a row's rounding then
+  depends on its tile mates (the units of P, the chunks the keys fall into), and cached, packed and snapshot reads
+  would no longer have a cold read's bits.
+
 ## Open
 
+- `att8` sharing the loads of neighbouring rows (as the 4-row tile above) while each row keeps its own list order, chunks
+  and units: the same bits as now with up to half the L2 bytes. Needs a ring of keys that rows leave at different times.
 - With overlapping selections the score passes are now two thirds of a 128K chunk (pass 1 + threshold 2.7, pass 2 2.6,
   cuts 0.5, attend 2.8 ms): a pass 2 that skips the key rounds whose blocks are below the threshold for all 32 rows of
   its tile (estimated a third of the rounds on the Q 0.1 data, none with independent queries).
 - A row whose top 2048 is a wide tie (at score 0: fewer than 2048 keys score above 0, e.g. all four head weights
   negative) still costs one further pass and a long first list (see above).
-- fp8 KV attention through shared memory (cp.async, decode in place) instead of registers: a raw stage does not fit
-  beside two CTAs per SM (45 KB each of about 100 KB); lever 48 kept registers and hid the loads instead.
+- The exact form's fp8 KV through shared memory (cp.async, decode in place) instead of registers: a raw stage does not
+  fit beside two CTAs per SM (45 KB each of about 100 KB); lever 48 kept registers and hid the loads instead. (`att8`
+  has no decode and does go through shared memory.)
 - Decode: attend (2 MB of BF16 KV in 14 us, 32 CTAs, latency bound) and cut (one CTA per row) are the next items.
 - Spec choices made here: the FP8 indexer query scale uses the key's rule (pow2, floor 1e-10); ties go to the lower
   position; the current token is not forced into the selection; amax = 0 gives KV scale 1 (from the reference; the

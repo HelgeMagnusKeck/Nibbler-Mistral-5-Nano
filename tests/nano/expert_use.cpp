@@ -6,11 +6,16 @@
 // coverage curves, the stability across groups and the ranking file the option experts_host loads by.
 // Run: pwsh -File tools\gpu.ps1 -TimeoutSec 600 build\<name>\bin\nano_expert_use.exe --prompts FILE --out FILE
 //      [--models dir] [--trunk4-file f] [--tokens 256] [--slots 8] [--chunk 2048]
+//      [--trace FILE] [--inputs FILE --input-rows 1500]
 // The prompts file: one user message per line (\n, \t and \\ stand for a line break, a tab and a backslash); a line
 // "## name" starts a group, "## name think" one whose prompts are sent with thinking on (reasoning_effort high); other
 // lines starting with # are left out.
 // The record (little-endian): "NEU1", int32 groups, MoE layers, experts; per group a 32-byte name, int32 prompts,
 // prompt rows, written rows; then uint32 counts [group][0 prompt rows, 1 written rows][layer][expert].
+// --trace (lever 60, tools/nano/expert_cache_sim.py): every row's choices in order: "NET1", int32 MoE layers, experts per
+// row, rows; per row int32 prompt (its number in the file), group, kind (0 prompt, 1 written), then uint16 [layers][10].
+// --inputs: the BF16 rows the routers read (the shortcut read) of the first --input-rows written rows: "NEI1", int32 MoE
+// layers, width, rows; per row int32 trace row; then per pass bf16 [layers][rows of the pass][width] (passes in order).
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -40,7 +45,7 @@ struct Group {
     long long prompt_rows = 0, written_rows = 0;
 };
 struct Job {
-    int group = 0;
+    int group = 0, number = 0;
     std::vector<int32_t> ids;
 };
 
@@ -52,14 +57,17 @@ int run(int argc, char** argv) {
     std::string models = "/mnt/d/Models/Mistral-5-Nano-95B-A7B-Preview";
     std::string t4file = "/mnt/d/Models/nano-w4cal/trunk-nvfp4.safetensors";
 #endif
-    std::string prompts_file, out_file;
-    int tokens = 256, slots = 8, chunk = 2048;
+    std::string prompts_file, out_file, trace_file, inputs_file;
+    int tokens = 256, slots = 8, chunk = 2048, input_rows = 1500;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string a = argv[i], v = argv[i + 1];
         if (a == "--models") models = v;
         else if (a == "--trunk4-file") t4file = v;
         else if (a == "--prompts") prompts_file = v;
         else if (a == "--out") out_file = v;
+        else if (a == "--trace") trace_file = v;
+        else if (a == "--inputs") inputs_file = v;
+        else if (a == "--input-rows") input_rows = std::max(1, std::atoi(v.c_str()));
         else if (a == "--tokens") tokens = std::max(0, std::atoi(v.c_str()));
         else if (a == "--slots") slots = std::clamp(std::atoi(v.c_str()), 1, 16);
         else if (a == "--chunk") chunk = std::clamp(std::atoi(v.c_str()), 64, 8192);
@@ -111,6 +119,7 @@ int run(int argc, char** argv) {
             tok.encode_with_special(std::string("<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"") + effort + "\"}[/MODEL_SETTINGS][INST]" + u + "[/INST]",
                                     j.ids);
             max_ids = std::max(max_ids, static_cast<int>(j.ids.size()));
+            j.number = static_cast<int>(jobs.size());
             groups.back().prompts++;
             jobs.push_back(std::move(j));
         }
@@ -160,8 +169,37 @@ int run(int argc, char** argv) {
     int kind = 0, read_group = 0;
     std::vector<int> row_group;
     bool bad_id = false;
+    // --trace: a row per position, its layers' choices as they come (a pass starts at MoE layer 0)
+    struct TraceRow {
+        int32_t prompt, group, kind;
+        uint16_t e[L * K];
+    };
+    std::vector<TraceRow> trace;
+    size_t pass_row = 0;
+    int read_prompt = 0;
+    std::vector<int> row_prompt;
+    std::vector<int32_t> in_rows;        // --inputs: trace rows recorded, and their router inputs pass by pass
+    std::vector<uint16_t> in_x;
+    bool in_pass = false, in_bad = false;
+    size_t in_at = 0;
     F.probe.router = [&](int moe, int, int n, const int32_t* rid, const float*) {
         if (moe < 0 || moe >= L) return;
+        if (!trace_file.empty()) {
+            if (moe == 0) {
+                pass_row = trace.size();
+                trace.resize(pass_row + static_cast<size_t>(n));
+                for (int r = 0; r < n; ++r) {
+                    TraceRow& t = trace[pass_row + static_cast<size_t>(r)];
+                    t.prompt = kind == 0 ? read_prompt : row_prompt[static_cast<size_t>(r)];
+                    t.group = kind == 0 ? read_group : row_group[static_cast<size_t>(r)];
+                    t.kind = kind;
+                }
+                if (in_pass)
+                    for (int r = 0; r < n; ++r) in_rows.push_back(static_cast<int32_t>(pass_row) + r);
+            }
+            for (int r = 0; r < n; ++r)
+                for (int k = 0; k < K; ++k) trace[pass_row + static_cast<size_t>(r)].e[moe * K + k] = static_cast<uint16_t>(rid[r * K + k]);
+        }
         for (int r = 0; r < n; ++r) {
             const int g = kind == 0 ? read_group : row_group[static_cast<size_t>(r)];
             for (int k = 0; k < K; ++k) {
@@ -172,8 +210,19 @@ int run(int argc, char** argv) {
         }
     };
 
+    if (!inputs_file.empty() && !trace_file.empty())
+        F.probe.input = [&](int k, int, int n, const uint16_t* x, int ld, int width) {
+            if (k != nano::kInLatDown || !in_pass || width != nano::kDim) return;   // the shortcut read's rows, the router's too
+            in_x.resize(in_at + static_cast<size_t>(n) * nano::kDim);
+            if (cudaStreamSynchronize(stream->get()) != cudaSuccess ||
+                cudaMemcpy2D(in_x.data() + in_at, nano::kDim * 2, x, static_cast<size_t>(ld) * 2, nano::kDim * 2, static_cast<size_t>(n),
+                             cudaMemcpyDeviceToHost) != cudaSuccess)
+                in_bad = true;
+            in_at = in_x.size();
+        };
+
     struct Active {
-        int slot = -1, group = 0, written = 0;
+        int slot = -1, group = 0, written = 0, number = 0;
         int32_t last = 0;
     };
     std::vector<Active> act;
@@ -188,20 +237,20 @@ int run(int argc, char** argv) {
             const int s = free_slots.back();
             free_slots.pop_back();
             if (auto r = F.reset(s); !r) return std::printf("FAIL reset: %s\n", r.error().message.c_str()), 1;
-            kind = 0, read_group = j.group;
+            kind = 0, read_group = j.group, read_prompt = j.number, in_pass = false;
             if (auto r = F.run(s, j.ids, 1); !r) return std::printf("FAIL prompt: %s\n", r.error().message.c_str()), 1;
             int32_t t = 0;
             if (auto r = F.argmax(std::span<int32_t>(&t, 1)); !r) return std::printf("FAIL argmax\n"), 1;
             groups[static_cast<size_t>(j.group)].prompt_rows += static_cast<long long>(j.ids.size());
-            if (tokens > 0) act.push_back(Active{s, j.group, 0, t});
+            if (tokens > 0) act.push_back(Active{s, j.group, 0, j.number, t});
             else free_slots.push_back(s);
         }
         if (act.empty()) continue;
         std::vector<int> sl;
         std::vector<int32_t> ids, am(act.size());
-        row_group.clear();
-        for (const Active& a : act) sl.push_back(a.slot), ids.push_back(a.last), row_group.push_back(a.group);
-        kind = 1;
+        row_group.clear(), row_prompt.clear();
+        for (const Active& a : act) sl.push_back(a.slot), ids.push_back(a.last), row_group.push_back(a.group), row_prompt.push_back(a.number);
+        kind = 1, in_pass = static_cast<int>(in_rows.size()) < input_rows;
         if (auto r = F.step(sl, ids); !r) return std::printf("FAIL step: %s\n", r.error().message.c_str()), 1;
         if (auto r = F.argmax(am); !r) return std::printf("FAIL argmax\n"), 1;
         ++steps;
@@ -229,6 +278,25 @@ int run(int argc, char** argv) {
     wok = wok && std::fwrite(counts.data(), 4, counts.size(), of) == counts.size();
     wok = std::fclose(of) == 0 && wok;
     if (!wok) return std::printf("FAIL writing %s\n", out_file.c_str()), 1;
+    if (!trace_file.empty()) {
+        std::FILE* tf = std::fopen(trace_file.c_str(), "wb");
+        const int32_t th[4] = {0x3154454E, L, K, static_cast<int32_t>(trace.size())};
+        wok = tf && std::fwrite(th, 4, 4, tf) == 4 && std::fwrite(trace.data(), sizeof(TraceRow), trace.size(), tf) == trace.size();
+        wok = tf && std::fclose(tf) == 0 && wok;
+        if (!wok) return std::printf("FAIL writing %s\n", trace_file.c_str()), 1;
+        std::printf("trace: %zu rows\n", trace.size());
+    }
+    if (F.probe.input) {
+        if (in_bad || in_x.size() != in_rows.size() * L * nano::kDim)
+            return std::printf("FAIL the routers' input rows: %zu values for %zu rows\n", in_x.size(), in_rows.size()), 1;
+        std::FILE* xf = std::fopen(inputs_file.c_str(), "wb");
+        const int32_t xh[4] = {0x3149454E, L, nano::kDim, static_cast<int32_t>(in_rows.size())};
+        wok = xf && std::fwrite(xh, 4, 4, xf) == 4 && std::fwrite(in_rows.data(), 4, in_rows.size(), xf) == in_rows.size() &&
+              std::fwrite(in_x.data(), 2, in_x.size(), xf) == in_x.size();
+        wok = xf && std::fclose(xf) == 0 && wok;
+        if (!wok) return std::printf("FAIL writing %s\n", inputs_file.c_str()), 1;
+        std::printf("router inputs: %zu rows\n", in_rows.size());
+    }
     for (const Group& g : groups)
         std::printf("  %-16s %s %3d prompts, %7lld prompt rows, %6lld written rows\n", g.name.c_str(), g.think ? "think" : "     ", g.prompts,
                     g.prompt_rows, g.written_rows);

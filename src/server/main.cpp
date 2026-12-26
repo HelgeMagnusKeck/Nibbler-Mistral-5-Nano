@@ -245,6 +245,7 @@ std::string plan_json(const fp4::nano::EngineOptions& es, bool vision, int64_t m
         w.key("need").begin_object();
         w.key("device").unsigned_integer(weights + engine + vb.device);
         w.key("deviceWeights").unsigned_integer(weights).key("deviceStaging").unsigned_integer(p.stage).key("deviceTables").integer(0);
+        w.key("deviceExpertCache").unsigned_integer(p.expert_cache);   // of the weights: --experts-cache-gib
         w.key("deviceEngine").unsigned_integer(engine).key("deviceVision").unsigned_integer(vb.device);
         w.key("deviceHeadroom").unsigned_integer(p.kept);   // not in "device": the fit keeps it free above it
         w.key("engineKvPool").unsigned_integer(p.kv).key("engineSlots").unsigned_integer(p.slot_state);
@@ -394,6 +395,9 @@ void usage() {
         "                         its way of letting writers step while a long prompt is read (the Qwen server's\n"
         "                         --prompt-slice-ms slices a chunk by layers and time, which the Nano engine does not)\n"
         "  --trunk8               Nano engine: the block linears as 8-bit rows (half the bytes, numbers change slightly)\n"
+        "  --router8              Nano engine, with --trunk8: the expert routers as 8-bit rows too (44 MB less read per\n"
+        "                         step); with --prompt-a8 2 prompt chunks run the router and the experts' input product\n"
+        "                         on 8-bit rows (faster reading). Which experts are chosen changes slightly\n"
         "  --head8                Nano engine: the output head as 8-bit rows\n"
         "  --trunk4 [GROUPS]      Nano engine: block linears as NVFP4 (4-bit codes, a scale per 16 values; numbers change\n"
         "                         more than with --trunk8): all, or some of gdp,dsa,dense,shared,latent,mtp; before\n"
@@ -409,11 +413,18 @@ void usage() {
         "  --prompt-t4x2          Nano engine, with --trunk4 (nothing without it): prompt chunks run the NVFP4 block\n"
         "                         linears on 4-bit rows (two FP4 terms per value, FP4 tensor cores, instead of 16-bit rows:\n"
         "                         faster reading, prompt numbers change slightly; decode steps stay)\n"
+        "  --prompt-gdpc          Nano engine: prompt chunks run the GDP layers' recurrence in chunks of 16 tokens on tensor\n"
+        "                         cores (faster reading, prompt numbers change slightly; decode steps and prompts of up to\n"
+        "                         512 tokens stay; a continued conversation reads close to, not exactly like, a fresh one)\n"
         "  --kv8                  Nano engine: the attention caches' K and V in the model's trained FP8 form (528 instead\n"
         "                         of 1,024 bytes per layer and token: more context per slot fits)\n"
+        "  --prompt-dsa8          Nano engine, with --kv8 (nothing without it): prompt chunks run the attention on 8-bit\n"
+        "                         tensor cores (the FP8 caches as stored, queries and weights rounded to FP8: faster\n"
+        "                         reading, prompt numbers change slightly; decode steps stay)\n"
         "  --kv-pool              Nano engine: the attention caches as one pool shared by all slots (the same tokens): a\n"
-        "                         long request takes what short ones leave, one request up to all of it; idle conversations\n"
-        "                         give theirs back when it runs full (option, default off)\n"
+        "                         long request takes what short ones leave, one request up to all of it. It keeps more\n"
+        "                         conversations than there are slots: any slot goes on with any of them, and those that\n"
+        "                         begin the same share that part; old ones go when it runs full (option, default off)\n"
         "  --kv-disk-dir DIR      Nano engine: keep the cached conversations across a restart: a clean stop (Ctrl+C,\n"
         "                         SIGTERM, the stop event) writes them to DIR, a later start reads one back when a request\n"
         "                         continues it, instead of reading the whole prompt again; the same tokens. It stores\n"
@@ -429,6 +440,9 @@ void usage() {
         "                         from pinned host memory instead of the GPU share, which keeps that much more for the\n"
         "                         context (the same numbers; slower reading, decode a little slower). The start refuses\n"
         "                         when the RAM cannot spare it and 4 GiB more (0 off)\n"
+        "  --experts-cache-gib G  Nano engine, with --experts-host-gib, for a graphics card whose memory does not hold the\n"
+        "                         experts: G GiB of GPU memory keep copies of the host experts in use (the same numbers;\n"
+        "                         on unified memory only slower) (0 off)\n"
         "  --mtp N                Nano engine: multi-token prediction, N draft tokens per round (0..3; 0 off). The tokens\n"
         "                         are those without drafts; only the speed changes\n"
         "  --mtp-hot K            Nano engine, with --mtp: drafts scored over K frequent token ids only (32768: a draft-only\n"
@@ -436,6 +450,9 @@ void usage() {
         "  --mtp-auto             Nano engine, with --mtp N: each round and request drafts 0..N tokens, as many as their\n"
         "                         own probabilities pay for against the measured cost of a draft and a verify row (with\n"
         "                         --mtp 3; tokens unchanged, only the speed changes)\n"
+        "  --mtp-sample           Nano engine, with --mtp N: drafts of sampled requests (temperature > 0) drawn from the\n"
+        "                         draft head's distribution and tested against the model's: more of them are kept, the\n"
+        "                         text is distributed exactly as without drafts, but a seed gives another text\n"
         "  --copy N               Nano engine: copy drafts, up to N per round (2..32; 0 off): where the text repeats earlier\n"
         "                         text (rewrites, edits) a round verifies the tokens that followed it there. The tokens\n"
         "                         are those without drafts; only the speed changes\n"
@@ -504,22 +521,26 @@ int main(int argc, char** argv) {
     int prompt_chunk = 0;   // --prompt-chunk: 0 = the engine's default
     int prompt_budget = 0;  // --prompt-budget: 0 = off
     bool ctx_strict = false;              // --ctx-strict: the Nano engine refuses to start rather than shorten --ctx
-    bool trunk8 = false, head8 = false;   // the Nano engine's 8-bit options, default off
+    bool trunk8 = false, router8 = false, head8 = false;   // the Nano engine's 8-bit options, default off
     std::string trunk4;                   // the Nano engine's NVFP4 groups ("all" for --trunk4 alone), default none
     std::string trunk4_skip, trunk4_file; // its blocks left out, its calibrated side file
     int prompt_a8 = 0;                    // the Nano engine's int8 prompt rows (option, default off)
     bool prompt_moe4 = false;             // the Nano engine's two-term FP4 prompt expert rows (option, default off)
     bool prompt_t4x2 = false;             // the Nano engine's two-term FP4 prompt rows of its NVFP4 trunk (option, default off)
+    bool prompt_gdpc = false;             // the Nano engine's chunked GDP cores in prompt chunks (option, default off)
     bool kv8 = false;                     // the Nano engine's FP8 K|V caches (option, default off)
+    bool prompt_dsa8 = false;             // with kv8: the Nano engine's 8-bit prompt attention (option, default off)
     bool kv_pool = false;                 // the Nano engine's caches as one pool for all slots (option, default off)
     std::string kv_disk_dir;              // conversations kept across a restart: their folder (option, default off)
     double kv_disk_gib = 8;               // the most it holds
     bool moe_sparse = false;              // the Nano engine's sparse expert w2 (option, default off)
     bool expert_s2 = true;                // with moe_sparse: its experts' 2-bit scales (--no-expert-s2: E4M3; the same bits)
     double experts_host_gib = 0;          // with moe_sparse: its cold experts in pinned host memory (lever 58; option, 0 off)
+    double experts_cache_gib = 0;         // with it: GPU memory for copies of those in use (lever 60; option, 0 off)
     std::string k8_tma;                   // --k8-tma / --no-k8-tma as given: accepted and ignored (the TMA tiles are always on)
     int mtp = 0, mtp_hot = 0;             // the Nano engine's MTP drafts (option, default off)
     bool mtp_auto = false;                // the Nano engine's draft depth by the drafts' probability (option, default off)
+    bool mtp_sample = false;              // its sampled drafts for sampled requests (lever 18, option, default off)
     int copy = 0;                         // the Nano engine's copy drafts per round (option, default off)
     int copy_wide = 0;                    // its wide copy windows' rows (0, 64, 128; lever 15, option, default off)
     int copy_corpus_mib = 0;              // its copy corpus shared across requests (MiB; lever 75, option, default off)
@@ -555,6 +576,7 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-chunk" && has) prompt_chunk = std::atoi(next().c_str());
         else if (a == "--prompt-budget" && has) prompt_budget = std::atoi(next().c_str());
         else if (a == "--trunk8") trunk8 = true;
+        else if (a == "--router8") router8 = true;
         else if (a == "--head8") head8 = true;
         else if (a == "--trunk4") trunk4 = has && argv[i + 1][0] != '-' ? next() : std::string("all");
         else if (a == "--trunk4-skip" && has) trunk4_skip = next();
@@ -562,7 +584,9 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-a8") prompt_a8 = has && argv[i + 1][0] != '-' ? std::atoi(next().c_str()) : 1;
         else if (a == "--prompt-moe4") prompt_moe4 = true;
         else if (a == "--prompt-t4x2") prompt_t4x2 = true;
+        else if (a == "--prompt-gdpc") prompt_gdpc = true;
         else if (a == "--kv8") kv8 = true;
+        else if (a == "--prompt-dsa8") prompt_dsa8 = true;
         else if (a == "--kv-pool") kv_pool = true;
         else if (a == "--no-kv-pool") kv_pool = false;
         else if (a == "--kv-disk-dir" && has) kv_disk_dir = next();
@@ -572,10 +596,12 @@ int main(int argc, char** argv) {
         else if (a == "--expert-s2") expert_s2 = true;
         else if (a == "--no-expert-s2") expert_s2 = false;
         else if (a == "--experts-host-gib" && has) experts_host_gib = std::atof(next().c_str());
+        else if (a == "--experts-cache-gib" && has) experts_cache_gib = std::atof(next().c_str());
         else if (a == "--k8-tma" || a == "--no-k8-tma") k8_tma = a;   // the installed App 0.3.11 sends --no-k8-tma
         else if (a == "--mtp" && has) mtp = std::atoi(next().c_str());
         else if (a == "--mtp-hot" && has) mtp_hot = std::atoi(next().c_str());
         else if (a == "--mtp-auto") mtp_auto = true;
+        else if (a == "--mtp-sample") mtp_sample = true;
         else if (a == "--copy" && has) copy = std::atoi(next().c_str());
         else if (a == "--copy-wide" && has) copy_wide = std::atoi(next().c_str());
         else if (a == "--copy-corpus" && has) {   // the Qwen server's option and range
@@ -683,6 +709,7 @@ int main(int argc, char** argv) {
     if (prompt_chunk > 0) es.prompt_chunk = prompt_chunk;
     es.prompt_budget = prompt_budget > 0 ? prompt_budget : 0;
     es.trunk8 = trunk8;
+    es.router8 = router8;
     es.head8 = head8;
     std::string bad;   // an option out of range: exit code 2
     if (const int g = fp4::nano::parse_trunk4(trunk4); g >= 0)
@@ -697,7 +724,9 @@ int main(int argc, char** argv) {
     es.prompt_a8 = prompt_a8;
     es.prompt_moe4 = prompt_moe4;
     es.prompt_t4x2 = prompt_t4x2;
+    es.prompt_gdpc = prompt_gdpc;
     es.kv8 = kv8;
+    es.prompt_dsa8 = prompt_dsa8;
     es.kv_pool = kv_pool;
     es.kv_disk_dir = kv_disk_dir;
     es.kv_disk_gib = kv_disk_gib;
@@ -708,9 +737,14 @@ int main(int argc, char** argv) {
         es.experts_host = static_cast<uint64_t>(experts_host_gib * 1073741824.0);
     else
         bad = std::format("--experts-host-gib {}: GiB from 0 to 1024", experts_host_gib);
+    if (experts_cache_gib >= 0 && experts_cache_gib <= 1024 && (experts_cache_gib == 0 || experts_host_gib > 0))
+        es.experts_cache = static_cast<uint64_t>(experts_cache_gib * 1073741824.0);
+    else
+        bad = std::format("--experts-cache-gib {}: GiB from 0 to 1024, with --experts-host-gib", experts_cache_gib);
     es.mtp = mtp;
     es.mtp_hot = mtp_hot;
     es.mtp_auto = mtp_auto;
+    es.mtp_sample = mtp_sample;
     es.copy = copy;
     es.copy_wide = copy_wide;
     es.copy_corpus_mib = copy_corpus_mib;
@@ -815,6 +849,7 @@ int main(int argc, char** argv) {
     (void)ctx_strict;
     (void)prompt_budget;
     (void)trunk8;
+    (void)router8;
     (void)head8;
     (void)trunk4;
     (void)trunk4_skip;
@@ -822,15 +857,19 @@ int main(int argc, char** argv) {
     (void)prompt_a8;
     (void)prompt_moe4;
     (void)prompt_t4x2;
+    (void)prompt_gdpc;
     (void)kv8;
+    (void)prompt_dsa8;
     (void)kv_pool;
     (void)kv_disk_gib;
     (void)moe_sparse;
     (void)expert_s2;
     (void)experts_host_gib;
+    (void)experts_cache_gib;
     (void)mtp;
     (void)mtp_hot;
     (void)mtp_auto;
+    (void)mtp_sample;
     (void)copy;
     (void)copy_wide;
     (void)copy_corpus_mib;
@@ -850,12 +889,12 @@ int main(int argc, char** argv) {
                     cfg.model_id.c_str(), cfg.address.c_str(), server.port(), fo.slots, fo.n_ctx, fo.decode_tok_s,
                     fo.prompt_tok_s);
     else
-        std::printf("nibbler: Mistral 5 Nano engine, %s on http://%s:%u, context %d, %d slot(s)%s%s%s%s%s%s%s%s%s%s%s\n", cfg.model_id.c_str(),
+        std::printf("nibbler: Mistral 5 Nano engine, %s on http://%s:%u, context %d, %d slot(s)%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n", cfg.model_id.c_str(),
                     cfg.address.c_str(), server.port(), engine->status().n_ctx, engine->status().total_slots,
-                    trunk8 ? ", trunk8" : "", trunk8 && prompt_a8 > 0 ? ", prompt_a8" : "", prompt_moe4 ? ", prompt_moe4" : "", head8 ? ", head8" : "",
+                    trunk8 ? router8 ? ", trunk8, router8" : ", trunk8" : "", trunk8 && prompt_a8 > 0 ? ", prompt_a8" : "", prompt_moe4 ? ", prompt_moe4" : "", head8 ? ", head8" : "",
                     head8 && head_screen > 0 ? ", head screen" : "", trunk4.empty() ? "" : ", trunk4 ", trunk4.c_str(),
-                    !trunk4.empty() && prompt_t4x2 ? ", prompt_t4x2" : "", kv8 ? ", kv8" : "", kv_pool ? ", kv pool" : "",
-                    mtp > 0 && mtp_auto ? ", mtp auto" : "");
+                    !trunk4.empty() && prompt_t4x2 ? ", prompt_t4x2" : "", prompt_gdpc ? ", prompt_gdpc" : "", kv8 ? ", kv8" : "", kv8 && prompt_dsa8 ? ", prompt_dsa8" : "", kv_pool ? ", kv pool" : "",
+                    mtp > 0 && mtp_auto ? ", mtp auto" : "", mtp > 0 && mtp_sample ? ", mtp sample" : "");
     std::fflush(stdout);
 #ifdef _WIN32
     g_quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);

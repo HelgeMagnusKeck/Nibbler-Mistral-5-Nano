@@ -17,7 +17,7 @@
 // that found the prompt chunks' shared expert reading stale rows under prompt_t4x2 and qfuse; forward.cpp, 2026-12-23).
 // --locate 1 (diagnostics): the first sublayer whose streams differ between the plain run and run(n - 2) + run(rest).
 // Run: pwsh -File tools\gpu.ps1 -TimeoutSec 120 build\i8sys\bin\nano_snap_test.exe [--models dir] [--mtp 1]
-//      [--trunk8 1] [--prompt-a8 1|2] [--prompt-moe4 1] [--kv8 1] [--moe-sparse 1] [--trunk4 63] [--prompt-t4x2 1]
+//      [--trunk8 1] [--router8 1] [--prompt-a8 1|2] [--prompt-moe4 1] [--kv8 1] [--prompt-dsa8 1] [--moe-sparse 1] [--trunk4 63] [--prompt-t4x2 1]
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -79,15 +79,17 @@ int run(int argc, char** argv) {
 #else   // the same folder as WSL sees it
     std::string models = "/mnt/d/Models/Mistral-5-Nano-95B-A7B-Preview";
 #endif
-    int mtp = 0, trunk8 = 0, prompt_a8 = 0, moe4 = 0, kv8 = 0, moe_sparse = 0, trunk4 = 0, t4x2 = 0, locate = 0, qfuse = 1;
+    int mtp = 0, trunk8 = 0, router8 = 0, prompt_a8 = 0, moe4 = 0, kv8 = 0, dsa8 = 0, moe_sparse = 0, trunk4 = 0, t4x2 = 0, locate = 0, qfuse = 1;
     for (int i = 1; i + 1 < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--models") models = argv[++i];
         else if (a == "--mtp") mtp = std::atoi(argv[++i]);
         else if (a == "--trunk8") trunk8 = std::atoi(argv[++i]);
+        else if (a == "--router8") router8 = std::atoi(argv[++i]);   // with --trunk8 1
         else if (a == "--prompt-a8") prompt_a8 = std::atoi(argv[++i]);
         else if (a == "--prompt-moe4") moe4 = std::atoi(argv[++i]);
         else if (a == "--kv8") kv8 = std::atoi(argv[++i]);
+        else if (a == "--prompt-dsa8") dsa8 = std::atoi(argv[++i]);
         else if (a == "--moe-sparse") moe_sparse = std::atoi(argv[++i]);
         else if (a == "--trunk4") trunk4 = std::atoi(argv[++i]);
         else if (a == "--prompt-t4x2") t4x2 = std::atoi(argv[++i]);
@@ -98,14 +100,14 @@ int run(int argc, char** argv) {
     auto dev = gpu::start();
     if (!dev) return std::printf("FAIL %s\n", dev.error().message.c_str()), 1;
     nano::PlanOptions po;
-    po.end_block = 4, po.head = 1, po.mtp = mtp > 0, po.trunk8 = trunk8 != 0, po.trunk4 = static_cast<unsigned>(trunk4);
+    po.end_block = 4, po.head = 1, po.mtp = mtp > 0, po.trunk8 = trunk8 != 0, po.router8 = router8 != 0, po.trunk4 = static_cast<unsigned>(trunk4);
     po.moe_sparse = moe_sparse != 0;
     auto plan = nano::make_plan(models, po);
     if (!plan) return std::printf("FAIL %s\n", plan.error().message.c_str()), 1;
     nano::ForwardOptions fo;
     fo.max_chunk = kChunk, fo.max_logit_rows = 3, fo.max_context = 256, fo.slots = 3, fo.snapshots = 3, fo.mtp = mtp;
     fo.prompt_a8 = trunk8 ? prompt_a8 : 0, fo.prompt_moe4 = moe4 != 0, fo.prompt_t4x2 = trunk4 != 0 && t4x2 != 0;
-    fo.kv8 = kv8 != 0, fo.moe_sparse = moe_sparse != 0;
+    fo.kv8 = kv8 != 0, fo.prompt_dsa8 = dsa8 != 0, fo.moe_sparse = moe_sparse != 0;
     auto arena = gpu::Arena::create(plan->device_bytes() + nano::Forward::device_bytes(fo));
     if (!arena) return std::printf("FAIL %s\n", arena.error().message.c_str()), 1;
     auto stream = gpu::Stream::create();
@@ -118,8 +120,8 @@ int run(int argc, char** argv) {
     F.qfuse = qfuse != 0;
     const size_t snap_bytes = static_cast<size_t>(nano::kGdpLayers) * gdp::kStateBytes + (mtp > 0 ? static_cast<size_t>(nano::kDim) * 2 : 0);
     std::printf("blocks 0-3 and the head; chunks of %d, a prompt of %d ids with a picture row at %d; mtp %d, trunk8 %d, prompt_a8 %d, prompt_moe4 %d, "
-                "kv8 %d, moe_sparse %d, trunk4 %d, prompt_t4x2 %d; snapshots compared over %zu bytes\n",
-                kChunk, kN, kPicture, mtp, trunk8, fo.prompt_a8, moe4, kv8, moe_sparse, trunk4, fo.prompt_t4x2, snap_bytes);
+                "kv8 %d, prompt_dsa8 %d, moe_sparse %d, trunk4 %d, prompt_t4x2 %d; snapshots compared over %zu bytes\n",
+                kChunk, kN, kPicture, mtp, trunk8, fo.prompt_a8, moe4, kv8, dsa8, moe_sparse, trunk4, fo.prompt_t4x2, snap_bytes);
 
     // the prompt: <s>, then ids of ordinary text, a picture row (its key at or above kVocab, its embedding row given)
     std::vector<int32_t> ids = {1}, other = {1};

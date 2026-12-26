@@ -7,7 +7,8 @@
 // expert, so rows that share an expert read it once; gdp::decode; each row's slot and position read on the device)
 // and is one CUDA graph per row count. Every row has the bits it has alone: a decode row alone and a decode row beside
 // others agree, a prompt row whatever the chunk; and a prompt row has a decode row's bits unless prompt chunks run
-// kernels of their own (the prompt-row options prompt_a8, prompt_moe4, prompt_t4x2, and moe_sparse's w2 tiles).
+// kernels of their own (the prompt-row options prompt_a8, prompt_moe4, prompt_t4x2, prompt_dsa8, and moe_sparse's w2
+// tiles).
 // Attention is kern/dsa's (the lightning indexer's top-2,048 past 2,048 tokens, all earlier tokens before), its caches
 // per layer and slot: BF16 K|V 1,024 B + indexer key 132 B per token.
 //
@@ -63,6 +64,7 @@
 #include "src/nano/kernels.h"
 #include "src/nano/kv_pool.h"
 #include "src/nano/moe_prompt.h"
+#include "src/nano/sample_dev.h"
 #include "src/nano/weights.h"
 
 namespace fp4::gdp {
@@ -98,12 +100,12 @@ struct ForwardOptions {
     // Prompt chunks' routed experts the old way, for comparison: router choice to the host (a sync per MoE layer),
     // pairs sorted there, two products per expert, the f32 hidden [rows x 10][4096] (+671 MB at chunk 4,096).
     bool moe_host = false;
-    // Prompt chunks (not decode steps, not the MTP head) run the trunk's K8 linears (trunk8; all but latent down) on
-    // int8 activation rows, kern/prod's W8A8 tiles (int8 x int8 mma): 1 = one scale per row (prod8a8), 2 = a
-    // power-of-two scale per 32 values (prod8g); 0 off (README "Int8 prompt rows"). The rows are quantized by
-    // kern/prod's one-pass kernel, in front of dense / shared w2 inside the squared ReLU (a8.h). Prompt rows then no
-    // longer have decode's bits (every row still has the bits it has alone, whatever the chunk). Work memory:
-    // [max_chunk][4096] codes and their scales.
+    // Prompt chunks (not decode steps, not the MTP head) run the trunk's K8 linears (trunk8; latent down and the router
+    // only with router8 under form 2, short8) on int8 activation rows, kern/prod's W8A8 tiles (int8 x int8 mma): 1 = one
+    // scale per row (prod8a8), 2 = a power-of-two scale per 32 values (prod8g); 0 off (README "Int8 prompt rows"). The
+    // rows are quantized by kern/prod's one-pass kernel, in front of dense / shared w2 inside the squared ReLU (a8.h).
+    // Prompt rows then no longer have decode's bits (every row still has the bits it has alone, whatever the chunk).
+    // Work memory: [max_chunk][4096] codes and their scales.
     int prompt_a8 = 0;
     // head_screen (the weights loaded with it, head_screen.h): decode rows of slots given a margin (screen()) score every
     // id with the NVFP4 screen and rescore exactly the ids the bound cannot rule out, in batches of this many (a multiple
@@ -123,9 +125,21 @@ struct ForwardOptions {
     // longer have decode's bits (every row still has the bits it has alone). Work memory: [max_chunk] A4 rows of 4,096
     // values (4,608 bytes) and units; a w2's rows go to bmid_.
     bool prompt_t4x2 = false;
+    // Prompt chunks' GDP cores (not decode steps) in chunks of 16 tokens on tensor cores (kern/gdp prompt_chunked; README
+    // "GDP cores in chunks") instead of decode's scan: sequences of gdpc_rows (513) rows and more in a core launch (a
+    // piece cut by a snapshot point is a launch of its own), shorter ones stay the scan. The outputs and the state then
+    // no longer have decode's bits (f16 operands, f32 sums and state), and they depend on where the read is cut (each
+    // launch's chunks start at its first row): a resumed read is close to a cold one, not equal to it. No memory.
+    // Option, default off.
+    bool prompt_gdpc = false;
     // K|V of every attention layer (the MTP head's too) in the model's trained FP8 form (params.json dsa.fp8_kv_cache,
     // kern/dsa KvFmt::fp8): 528 instead of 1,024 bytes per layer and token, so more context fits. Option, default off.
     bool kv8 = false;
+    // Prompt chunks' attention (the MTP head's too; not decode steps) on 8-bit tensor cores: the cached FP8 codes of K and
+    // V as they are, queries and softmax weights rounded to e4m3 (kern/dsa Layer::att8; README "Prompt attention in 8
+    // bits"). Only with kv8. Prompt rows then no longer have decode's bits (every row still has the bits it has alone).
+    // No extra memory.
+    bool prompt_dsa8 = false;
     // Routed experts' w2 over the hidden units in use only (moe_sparse.h; the weights loaded with PlanOptions::
     // moe_sparse): about 88 % of h is exactly zero after the squared ReLU, so a pair reads about 12 % of w2's codes.
     // Prompt chunks and decode steps alike (w1 stays tensor-core tiles; with prompt_moe4 the prompt's w1 runs on A4
@@ -149,6 +163,10 @@ struct ForwardOptions {
     // reads rows without memory). The same kernels on the same rows: the same bits. Option, default off.
     bool kv_pool = false;
     uint64_t kv_pool_bytes = 0;
+    // Lever 31 (README "Conversations shared by all slots"), with kv_pool: holders of a conversation beside the slots,
+    // numbered from `slots` on. A holder has a place of its own in the pool's addresses and `snapshots` snapshot entries;
+    // the entries' memory is the slots' (slots x snapshots), one pool for all, an entry of several holders kept once.
+    int shelves = 0;
 };
 
 // Probe::input kinds: the distinct inputs of the block linears (a fused product's tensors share one), as the trunk4
@@ -179,6 +197,16 @@ struct Probe {
     std::function<void(int moe, int npairs, const uint16_t* h)> expert_h;
 };
 
+// Sampled drafts (EngineOptions::mtp_sample, lever 18) for Forward::draft(). Per slot of the call: T <= 0: the head's
+// first choice, as without this; else the head's candidates (every logit >= max + rel, found on the GPU in the draft's
+// own stream, into cand: a row per slot) go to `token`, which draws draft k of slots[i] from them. A row with more
+// candidates than kCandCap gives its first choice, and `token` is not called.
+struct DraftPick {
+    CandBuffers& cand;
+    std::span<const float> T, rel;
+    std::function<int32_t(int i, int k, std::span<const float> vals, std::span<const int32_t> ids, float max)> token;
+};
+
 class Forward {
 public:
     // Device bytes create() takes from the arena for these options.
@@ -202,8 +230,8 @@ public:
     Result<void> run(int slot, std::span<const int32_t> ids, int logit_rows = 1);
     Result<void> run(std::span<const int32_t> ids, int logit_rows = 1) { return run(0, ids, logit_rows); }
     // The engine's prompt reads: run() with every row in the prompt form, also a single one (run() reads one id as a
-    // decode step, which the tools and tests that step with it expect; with prompt_a8, prompt_moe4, prompt_t4x2 or
-    // moe_sparse a decode row has other bits than a prompt row, and a cached read must have a cold read's), that also
+    // decode step, which the tools and tests that step with it expect; with prompt_a8, prompt_moe4, prompt_t4x2,
+    // prompt_dsa8 or moe_sparse a decode row has other bits than a prompt row, and a cached read must have a cold read's), that also
     // keeps `slot`'s state after the first `at` of the ids (1 .. ids.size() - 1) in its snapshot k (the conversation cache below),
     // taken inside the chunk that holds that row: the chunks and their bits are those of run(). snap_pos(slot, k) is
     // pos + at once the run succeeded, -1 if it failed on the GPU (the entry's old content is gone; positions are set only
@@ -271,9 +299,10 @@ public:
     // prob (with the option mtp_prob, else left alone): prob[i depth + k] the head's probability of draft k. more: once
     // every slot's draft k (0-based) of a pass is in out (and prob), called in slot order: whether slots[i], whose draft k
     // has probability p (1 without mtp_prob), gets draft k + 1 (a deeper pass runs only the slots that go on: fewer
-    // rows); made[i]: the drafts slots[i] got (depth when `more` is empty).
+    // rows); made[i]: the drafts slots[i] got (depth when `more` is empty). pick: sampled drafts (DraftPick).
     Result<void> draft(std::span<const int> slots, std::span<const int32_t> next, int depth, std::span<int32_t> out,
-                       std::span<float> prob = {}, const std::function<bool(int i, int k, float p)>& more = {}, std::span<int> made = {});
+                       std::span<float> prob = {}, const std::function<bool(int i, int k, float p)>& more = {}, std::span<int> made = {},
+                       const DraftPick* pick = nullptr);
     int mtp() const noexcept { return o_.mtp; }
     // Conversation cache. snapshot: `slot`'s state at pos(slot) into its snapshot k (not inside a windowed step; with
     // mtp the head's pending rows but the last go through the head first). restore: `slot` goes on from snapshot k's
@@ -285,7 +314,9 @@ public:
     // KB a token), copy_snap src's snapshot ks into dst's entry kd (28.4 MB) with its position; restore(dst, kd) then
     // goes on from there. The caller guarantees that src's entries below the snapshot's position are still those of
     // the snapshot's tokens (a slot only writes at and past its position). Stream-ordered, no sync (restore syncs).
-    // A windowed step dst never accepted is dropped.
+    // A windowed step dst never accepted is dropped. With shelves src may be any holder; copy_snap copies nothing (both
+    // hold the entry), and copy_rows leaves the chunks alone that dst shares with src (kv_copies: whether the others
+    // dst has are its own).
     Result<void> copy_rows(int src, int dst, int n);
     Result<void> copy_snap(int src, int ks, int dst, int kd);
     // A slot's conversation to and from pinned host memory (the disk store, lever 65; not inside a windowed step). They
@@ -302,13 +333,28 @@ public:
     Result<void> state_from_host(int slot, int k, int pos, const uint8_t* host);
     Result<void> sync();
     int snapshots() const noexcept { return o_.snapshots; }
+    // experts_cache (lever 60): the experts used and brought since the start; waits for the stream. All 0 without it.
+    Result<k::ExpertCacheCounts> expert_cache_counts() const;
     int snap_pos(int slot, int k) const noexcept { return snap_pos_[static_cast<size_t>(slot * o_.snapshots + k)]; }
     // The entry's bytes on the device (snapshot_bytes(): the 32 GDP states, then the MTP head's h), for tests.
     const uint8_t* snap_data(int slot, int k) const noexcept { return snap_entry(slot, k); }
     void drop_snap(int slot, int k) noexcept {
-        snap_pos_[static_cast<size_t>(slot * o_.snapshots + k)] = -1;
-        ++snap_gen_[static_cast<size_t>(slot * o_.snapshots + k)];
+        snap_hide(slot, k);
+        snap_release(slot, k);
     }
+    // Shelves (lever 31; without them holders() is the slots and nothing below changes). A holder's entry has memory
+    // only while it holds a snapshot: snap_own gives entry k of `slot` memory no other holder has and leaves it empty,
+    // to be written; false when all of it is held. snap_mem: which memory the entry has (-1: none), so forks' common
+    // snapshots can be told; snap_free: how many are held by nobody.
+    int holders() const noexcept { return o_.slots + o_.shelves; }
+    bool snap_own(int slot, int k) noexcept;
+    int snap_mem(int h, int k) const noexcept { return snap_pos(h, k) < 0 ? -1 : snap_mem_[static_cast<size_t>(h * o_.snapshots + k)]; }
+    int snap_free() const noexcept { return static_cast<int>(snap_free_.size()); }
+    // Exchanges the conversations of a slot (not inside a windowed step) and a shelf: their places and entries. The
+    // slot's own state goes: a restore, reset or state_from_host must follow before its next pass.
+    Result<void> exchange(int slot, int shelf);
+    // The cache memory of an empty holder and another's that is to be given up, exchanged (no unmap, no map).
+    void exchange_rows(int a, int b) noexcept { std::swap(place_[static_cast<size_t>(a)], place_[static_cast<size_t>(b)]); }
     // Counts every write and drop of the entry (snapshot(), run_snap's points, copy_snap, drop_snap): equal counts, the
     // same content (exact repeats keep the snapshot their kept rows start from).
     uint32_t snap_gen(int slot, int k) const noexcept { return snap_gen_[static_cast<size_t>(slot * o_.snapshots + k)]; }
@@ -368,14 +414,26 @@ public:
     // max_context); false when the pool has too few free chunks (then nothing changed). kv_grow_chunks: the chunks that
     // would take. kv_shrink: the memory past `positions` back to the pool, after the streams finished what they had
     // queued (a sync); the rows there are gone, the slot's position must not lie past `positions`.
+    // Shelves (lever 31): every holder. A grow of a holder without memory with src >= 0 is a fork: rows 0 .. n - 1 are
+    // src's (at least n rows of memory there, all fed), its chunks shared as far as they go, the rest copied. kv_own:
+    // whether `slot` may write from `row` on (no other holder shares those chunks; every pass checks it for its rows and
+    // the row before them, which the MTP head writes again). kv_gain: the chunks the pool would have more of were these
+    // holders empty.
     bool pooled() const noexcept { return pool_ != nullptr; }
-    int kv_room(int slot) const noexcept { return pool_ ? pool_->extent(slot) : o_.max_context; }
-    Result<bool> kv_grow(int slot, int positions);
-    size_t kv_grow_chunks(int slot, int positions) const noexcept { return pool_ ? pool_->grow_chunks(slot, positions) : 0; }
-    size_t kv_held_chunks(int slot) const noexcept { return pool_ ? pool_->held_chunks(slot) : 0; }
+    int kv_room(int slot) const noexcept { return pool_ ? pool_->extent(place_of(slot)) : o_.max_context; }
+    Result<bool> kv_grow(int slot, int positions, int src = -1, int n = 0);
+    size_t kv_grow_chunks(int slot, int positions, int src = -1, int n = 0) const {
+        return pool_ ? pool_->grow_chunks(place_of(slot), positions, src >= 0 ? KvPool::From{place_of(src), n} : KvPool::From{}) : 0;
+    }
+    size_t kv_gain(std::span<const int> hs) const;
+    // the most chunks an empty holder takes for `positions` rows of which `n` are a fork's (0: none)
+    size_t kv_new_chunks(int positions, int n) const;
+    bool kv_own(int slot, int row) const noexcept { return o_.shelves == 0 || pool_->own_from(place_of(slot), std::max(0, row)); }
+    bool kv_copies(int src, int dst) const noexcept { return o_.shelves == 0 || pool_->same_shared(place_of(src), place_of(dst)); }
     Result<void> kv_shrink(int slot, int positions);
     size_t kv_chunks() const noexcept { return pool_ ? pool_->chunks() : 0; }
     size_t kv_free_chunks() const noexcept { return pool_ ? pool_->free_chunks() : 0; }
+    size_t kv_shared_chunks() const noexcept { return pool_ ? pool_->shared_chunks() : 0; }
     // f32 [rows][262144], device; rows = the logit_rows of the last run().
     const float* logits() const noexcept { return logits_; }
     int logit_rows() const noexcept { return logit_rows_; }
@@ -398,6 +456,7 @@ public:
     // quantization; the same codes). The dense FFN's (12,288 wide, beyond that kernel) always inside.
     bool a8_fused = true;
     bool moe4 = true;   // with prompt_moe4: false runs the A16 experts instead (tests time both forms in one process)
+    bool dsa8 = true;   // with prompt_dsa8: false runs the exact attention instead (tests time both forms in one process)
     // with prompt_moe4 and moe_sparse: w1 writes h as A4 rows and w2 runs on them (experts_w2_units_a4); false: h f16,
     // w2 on f16 tiles (experts_w2_units16), the form before (also NIBBLER_NANO_W2A4=0 at create, for A B runs)
     bool w2a4 = true;
@@ -415,6 +474,9 @@ public:
     // NIBBLER_NANO_QFUSE=0 at create)
     bool qfuse = true;
     bool qread8 = true;   // with qfuse: false leaves out lever 67's part only (tests time it in one process)
+    // router8 under prompt_a8 2 (lever 24): a chunk's router and latent down on int8 group rows of the shortcut read,
+    // written by that read into xs_ in place of the bf16 rows; false: K8 x bf16 rows (tests time it in one process)
+    bool short8 = true;
     // with qfuse under prompt_a8 2: the GDP core and the attention write the int8 group rows of GDP wo and DSA wo (lever
     // 47's int8 twin; the same codes and scales); false: lin()'s passes for those two (tests time it in one process)
     bool qcore8 = true;
@@ -425,13 +487,27 @@ public:
     // with qfuse under prompt_t4x2 (lever 47's GDP half): GDP wo's A4 rows by kern/gdp's follower beside the GDP core
     // (a4_follow: the same codes and units as lin()'s pass), core and follower captured into a graph per core launch
     // (README "GDP wo's A4 rows beside the GDP core"); not in the dead end's block; false: lin()'s pass for GDP wo
-    // (also NIBBLER_NANO_QGDP4=0 at create, for A B runs)
+    // (also NIBBLER_NANO_QGDP4=0 / 1 at create, for A B runs). Off on Linux, as prompt_graph_rows
+#ifdef _WIN32
     bool qgdp4 = true;
+#else
+    bool qgdp4 = false;
+#endif
+    // with prompt_gdpc: the least rows of a sequence that a core launch runs in chunks; 0: none (tests time both forms in
+    // one process). The default is above prompt_graph_rows', so a short chunk's graph always holds the same kernels, and
+    // above kEndRows, so an exact repeat's replay of a read's last rows (end_restore) runs the form the read ran them in.
+    int gdpc_rows = 513;
     // Lever 94 (README "Prompt chunks as CUDA graphs"): the blocks of a prompt chunk of at most this many rows captured
     // into one graph and launched as that (the same kernels, the same bits): launched one by one on a stream, a kernel
     // starts only when the one before it has ended, and in a short chunk those gaps count. Above it nothing was gained.
     // 0: every kernel on its own. Not with a probe, the profile or moe_host. Also NIBBLER_NANO_PGRAPH=<rows> at create.
+    // Off on Linux until a run on a DGX Spark confirms k::after_graph: there 0.4.16 gave forced tool calls of short
+    // prompts a wrong start, and none with 0 (issue #8, 2026-12-26; README "Prompt chunks as CUDA graphs")
+#ifdef _WIN32
     int prompt_graph_rows = 512;
+#else
+    int prompt_graph_rows = 0;
+#endif
     long long prompt_graph_builds = 0, prompt_graph_updates = 0;   // for tests
     // Lever 66 (README "Dead ends of prompt reads"): what no reader needs is not computed, the same bits for everything
     // read. A prompt chunk of a model with the head, without MTP and without probes: the last block runs its mixer's
@@ -439,8 +515,9 @@ public:
     // writes, the FFN, the final read) only for the chunk's kept logit rows (none for a chunk before the prompt's last).
     // The MTP head's passes over prompt rows (mtp_chunk, the pending rows of snapshot() and mtp_pend()): only what its
     // cache keeps (the input product, the attention norm, the k | v rows of its input product, the indexer key, the
-    // append), not the attention, wo, the experts or the output norm, which only a draft reads. false: everything as
-    // before (also NIBBLER_NANO_DEAD_END=0 at create, for A B runs).
+    // append), not the attention, wo, the experts or the output norm, which only a draft reads. The same for a draft's
+    // first pass (lever 95): of a slot's pending rows only the last one gives a draft, the older ones fill the cache.
+    // false: everything as before (also NIBBLER_NANO_DEAD_END=0 at create, for A B runs).
     bool dead_end = true;
     // lever 26: kern/dsa prompt launches get their rows' largest position + 1 as ctx_cap (the grids sized by the keys
     // there are); false: the whole context, as before (the same bits; tests time both in one process)
@@ -540,7 +617,26 @@ private:
         return endx_ + (static_cast<size_t>(slot) * kGdpLayers + static_cast<size_t>(gdp)) * kEndRows * kGdpIn;
     }
     uint8_t* snap_entry(int slot, int k) const noexcept {
-        return snap_ + (static_cast<size_t>(slot) * static_cast<size_t>(o_.snapshots) + static_cast<size_t>(k)) * snapshot_bytes(o_);
+        return snap_ + static_cast<size_t>(snap_mem_[static_cast<size_t>(slot * o_.snapshots + k)]) * snapshot_bytes(o_);
+    }
+    // the entry counts as empty (its memory stays the holder's); its memory back (shelves only: else it is the slot's)
+    void snap_hide(int slot, int k) noexcept {
+        snap_pos_[static_cast<size_t>(slot * o_.snapshots + k)] = -1;
+        ++snap_gen_[static_cast<size_t>(slot * o_.snapshots + k)];
+    }
+    void snap_release(int slot, int k) noexcept;
+    // the entry about to be written: empty, on memory of its own (the caller made sure there is some: snap_own)
+    Result<void> snap_begin(int slot, int k) {
+        return snap_own(slot, k) ? Result<void>{} : fail("slot {}: no memory for snapshot {}", slot, k);
+    }
+    // the holders' places in the caches (a holder's number until exchange()), their rows' first: Row::base
+    int place_of(int h) const noexcept { return place_[static_cast<size_t>(h)]; }
+    int row_base(int h) const noexcept { return place_of(h) * stride_; }
+    size_t row_region(int layer) const noexcept { return static_cast<size_t>(layer) * static_cast<size_t>(holders()) * static_cast<size_t>(stride_); }
+    // whether `slot`, at position p, can run rows up to `end`: their cache memory is there and no other holder's
+    Result<void> rows_ok(int slot, int p, int end) const {
+        if (end > kv_room(slot)) return fail("slot {}: rows up to {} without cache memory (it has {})", slot, end, kv_room(slot));
+        return kv_own(slot, p - 1) ? Result<void>{} : fail("slot {}: rows from {} on are another conversation's too", slot, p);
     }
     // pass() of a prompt chunk: snap_n_ > 0, each GDP layer's state after the first snap_in_[x].rows rows goes to
     // snap_in_[x].dst (the layer's kStateBytes at dst + gdp index x kStateBytes, the snapshot's layout)
@@ -574,6 +670,8 @@ private:
     Result<void> routed_host(int moe, const MoeW& m, int n, int p0, float* out);   // option moe_host, after the router
     // decode's routed branch on stream s (s_, or s3_ beside the mixer: lever 57); its expert rows in da16_
     Result<void> routed_decode(int moe, const MoeW& m, int n, int p0, const uint16_t* xs, float* out, cudaStream_t s);
+    // experts_cache: after the grouping, before the products; rows 0: a decode step
+    Result<void> bring_experts(const MoeW& m, int rows, cudaStream_t s);
     Result<void> shared_decode(const MoeW& m, int n, cudaStream_t ss);   // decode's shared expert into fsh_ (fork_)
     // lever 57b (prompt_side): a prompt chunk's routed branch on stream s in the App's form, routed()'s kernels and
     // values; front: router, choice, latent down, grouping, A4 rows (reads xs only); else the experts, the combine and
@@ -581,6 +679,7 @@ private:
     Result<void> routed_beside(const MoeW& m, int n, const uint16_t* xs, float* out, cudaStream_t s, bool front);
     // The decode graphs were captured with this moe_grouped; a step or draft with the other drops them first.
     void graph_form();
+    void drop_mgraphs();
     bool graph_grouped_ = true;
     int graph_fuse_ = 7;   // the MTP graphs were captured with this fuse
     int* rticket_ = nullptr;   // k::route_group's ticket (device, zero between launches)
@@ -590,18 +689,19 @@ private:
     Result<void> moe_mk_block(const MoeW& m, int n, const k::Write3& w, const k::ReadTo* q, int nq);
     // The MTP head over n rows whose tokens, h sources and cache rows are in mids_, mhsrc_, mrow_ (h: mh_ row
     // mhsrc_[r] >= 0, else row -1 - mhsrc_[r] of c2); logits and their argmax (amax_) when `head`. need_q: a row may
-    // be at position 2,048 or later (the indexer's query).
-    Result<void> mtp_pass(int n, bool decode, const uint16_t* c2, bool head, bool need_q = true);
+    // be at position 2,048 or later (the indexer's query). t0 (lever 95): rows 0 .. t0 - 1 end in the head's cache,
+    // the outputs of rows t0 .. n - 1 are rows 0 .. n - t0 - 1 of mout_, logits_ and amax_.
+    Result<void> mtp_pass(int n, bool decode, const uint16_t* c2, bool head, bool need_q = true, int t0 = 0);
     // Attention layer `layer` of kern/dsa's caches (0..7 the trunk's, 8 the MTP head's) on rows x [n][3072]: the input
     // and indexer products, LayerNorm into xn and wq_b when need_q, append + decode / prompt in pieces; out bmid_.
-    // t0 > 0 (prompt rows, dead_end): rows 0 .. t0 - 1 only write their caches (one append, no queries), rows t0 .. n - 1
+    // t0 > 0 (dead_end): rows 0 .. t0 - 1 only write their caches (one append, no queries), rows t0 .. n - 1
     // attend, their outputs in bmid_ rows 0 .. n - t0 - 1; t0 >= n: caches only, from the k | v rows of the input product.
     // q8: also the int8 group rows of wo's input there, in the outputs' rows (qcore8). a4: the A4 rows instead (qcore4),
     // only if every prompt launch of the call runs one CTA per row; *a4_done says whether they were written (else the
     // bf16 rows were, whatever a4->keep16 says).
     Result<void> attend(const DsaW& d, int layer, int n, bool decode, const uint16_t* x, uint16_t* xn, const dsa::Row* rows, bool need_q,
                         int t0 = 0, const k::Q8To* q8 = nullptr, const k::A4To* a4 = nullptr, bool* a4_done = nullptr);
-    void mrow(int r, int slot, int pos) noexcept { mrow_[r] = dsa::Row{slot * o_.max_context, pos}; }
+    void mrow(int r, int slot, int pos) noexcept { mrow_[r] = dsa::Row{row_base(slot), pos}; }
     // After a prompt chunk of n rows (ids): the head over `slot`'s pending rows and the chunk's rows but the last (in
     // prompt form, pieces of at most rows_), whose next tokens are all known now; the last row stays pending.
     Result<void> mtp_chunk(int slot, int n, const int32_t* ids);
@@ -670,7 +770,9 @@ private:
     uint64_t pgraph_use_ = 0;
     bool pcap_ = false;
     Result<void> prompt_graph_launch();
-    cudaGraphExec_t a4g_ = nullptr;   // qgdp4: the last core + follower graph, updated with each launch's capture
+    cudaGraphExec_t a4g_[3] = {};   // qgdp4: the last core + follower graph per set of core forms, updated with each launch's capture
+    int gdp_forms(const int32_t* seqs, int P) const;
+    cudaError_t gdp_core(const gdp::Layer& L, const int32_t* seqs, int P, int forms);
     // qgdp4: one GDP core launch (L with done = a4c_, P sequences at seqs) and kern/gdp's a4_follow beside it writing
     // GDP wo's A4 rows of bmid_'s rows into a4q_ / a4u_, as one graph on s_ (`label`: its profile mark)
     Result<void> core_a4(const gdp::Layer& L, const int32_t* seqs, int P, const char* label);
@@ -678,6 +780,14 @@ private:
     // those rows skips its quantization. Cleared by every other write of those buffers.
     const uint16_t* a4_src_ = nullptr;
     const uint16_t* q8_src_ = nullptr;
+    // router8 with prompt_a8 2 (short8): the codes [rows][3072] and group scales [rows][96] of the chunk's shortcut
+    // read as the router and latent down take them; in xs_ (codes, then at row rows_ of them the scales) when the read
+    // wrote them (xs8_ready_), else quantized from xs_'s bf16 rows into q8_ / xs8_ (routed(): after the shared expert)
+    bool short_int8(const MoeW& m) const noexcept { return a8_ && short8 && o_.prompt_a8 == 2 && m.gate.is8() && m.down.is8(); }
+    bool xs8_ready_ = false;
+    float* xs_scales() const noexcept { return reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(xs_) + static_cast<size_t>(rows_) * kDim); }
+    // The router product or latent down on the shortcut read's rows xs; int8: q, qs its codes and scales
+    cudaError_t short_lin(const Linear& m, const uint16_t* xs, const int8_t* q, const float* qs, float* y, int ldy, int n, cudaStream_t s);
     // device buffers
     uint16_t* R_ = nullptr;
     uint16_t *xa_ = nullptr, *xs_ = nullptr, *xf_ = nullptr;
@@ -716,8 +826,10 @@ private:
     k::MoeGroup grp_{};             // prompt chunks and decode steps: the pairs grouped by expert
     uint16_t* rn_ = nullptr;
     float* logits_ = nullptr;
-    // kern/dsa caches [layers][slots][max_context] rows: KV (BF16 K | V), indexer key codes, their scales (kv_pool: in
-    // the pool's reserved addresses)
+    // kern/dsa caches [layers][holders()][stride_] rows: KV (BF16 K | V), indexer key codes, their scales (kv_pool: in
+    // the pool's reserved addresses); stride_ is max_context but with shelves (KvPool::shared_stride)
+    int stride_ = 0;
+    std::vector<int> place_;
     std::unique_ptr<KvPool> pool_;
     uint8_t* kv_ = nullptr;
     uint8_t* ikc_ = nullptr;
@@ -731,7 +843,7 @@ private:
     int32_t* drids_ = nullptr;      // decode: router ids [drows][10]
     int32_t* dseq_ = nullptr;       // {0, 1, 2, ..}: decode rows' latent rows and (row, rank) -> pair map
     std::vector<std::pair<uint64_t, cudaGraphExec_t>> graphs_;   // decode step per (rows, slots, windowed, wide, screened)
-    std::vector<cudaGraphExec_t> mgraphs_;   // MTP draft pass per row count
+    std::vector<std::pair<uint32_t, cudaGraphExec_t>> mgraphs_;   // MTP draft pass per (rows, cache-only rows, dead_end, head), last used first
     // MTP head
     uint16_t* mh_ = nullptr;                   // pending trunk h [slots x wmax_][3072]
     uint16_t* mcat_ = nullptr;                 // [rows][6144]: [RMSNorm(embedding) ; RMSNorm(h)]
@@ -776,9 +888,12 @@ private:
     void hot_put(int32_t id);        // into the ring's next row (the caller checked it is outside the set)
     Result<void> hot_flush();        // the dirty groups' rows from the head, before a draft pass
     // conversation cache: [slots][snapshots] snapshots (GDP state [32][kStateBytes], then the MTP h), their positions
+    // [holders()][snapshots], which snapshot each entry is (the entry's own number without shelves, else -1: none), and
+    // with shelves how many entries each snapshot is and those of no entry
     uint8_t* snap_ = nullptr;
     std::vector<int> snap_pos_;
     std::vector<uint32_t> snap_gen_;
+    std::vector<int> snap_mem_, snap_uses_, snap_free_;
     // head_screen (head_screen.h): per slot its margin (< 0: full head); the step's rows screened (all of its rows have
     // a margin); device work memory: f16 rows, X per row, seeds, their gathered K8 rows and exact values, survivors'
     // lists and counts, the gathered rows of the rescoring and their values; mapped: margins and counts per row

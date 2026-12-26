@@ -458,7 +458,7 @@ int run(int argc, char** argv) {
             case 3: return k::experts_w1_grouped_a4q(es, gg, xq, xu, hq[f], s, k::kW1Wide);
             case 4: return k::experts_w1_grouped_a4q(es, gg, xq, xu, hq[f], s, k::kW1Narrow);
             case 5: return k::experts_w2_units16(es, gg, tiles, hin, yx[f], s);
-            default: return k::experts_w2_units_a4(es, gg, tiles, hqin, yx[f], s);
+            default: return k::experts_w2_units_a4(es, gg, P, hqin, yx[f], s);
             }
         };
         std::printf("prompt chunk of %d rows (%d pairs, %s), us per call: today / 2-bit\n", N, P,

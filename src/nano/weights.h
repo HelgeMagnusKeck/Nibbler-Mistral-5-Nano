@@ -31,6 +31,7 @@
 #include "src/load/loader.h"
 #include "src/model/model.h"
 #include "src/nano/config.h"
+#include "src/nano/expert_cache.h"
 #include "src/nano/head_screen.h"
 
 namespace fp4::nano {
@@ -92,7 +93,7 @@ struct DsaW {
 };
 
 struct MoeW {
-    Linear gate;                // [512][3072], f32 out (BF16 always: small, and it decides the experts)
+    Linear gate;                // [512][3072], f32 out: BF16 as shipped, K8 with router8
     const float* bias = nullptr;   // router_biases [512]
     Linear down;                // [768][3072]
     Linear up;                  // [3072][768]
@@ -115,8 +116,16 @@ struct MoeW {
     // experts_host (PlanOptions::experts_host): device [512], expert e's codes address (GPU share or pinned mapped host
     // memory); codes is nullptr then. nullptr: every expert at codes + e kExpertCodes.
     const uint8_t* const* ctab = nullptr;
+    // experts_host: device [512], the order in which a decode step groups the experts (moe_prompt.h `ord`): the layer's
+    // host experts first, each part ascending, so that the step reads the two memories one after the other. nullptr:
+    // ascending.
+    const uint16_t* ord = nullptr;
     kern::ProdMatrix w1(int e) const;
     kern::ProdMatrix w2(int e) const;
+    // experts_cache (PlanOptions::experts_cache): the cache that keeps ctab, and this layer's expert 0 in its tables;
+    // nullptr: none, or a layer without host experts of its own (the MTP head's)
+    const k::ExpertCache* cache = nullptr;
+    int cache_first = 0;
 };
 
 struct DenseW {
@@ -196,6 +205,7 @@ struct PlanOptions {
     int first_block = 0, end_block = 40;
     int head = -1;          // 1: the head after any end block (truncated model), 0: never, -1: with block 39
     bool trunk8 = false;    // the block linears as K8 (GDP and DSA in/out, dense FFN, shared expert, latent down/up)
+    bool router8 = false;   // with trunk8: the routers' gates as K8 too
     bool head8 = false;     // the output head as K8
     // head_screen (needs head8; head_screen.h): the K8 head in pinned mapped host memory (its exact rows), on the
     // device an NVFP4 screen of its values and a bound per id (0.45 GB instead of the head's 0.81)
@@ -221,6 +231,10 @@ struct PlanOptions {
     // each) in pinned mapped host memory instead of the GPU share, the least chosen first by expert_rank.inc (the
     // trunk's experts; the MTP head's stay). The same codes and kernels, read from elsewhere. 0: none.
     uint64_t experts_host = 0;
+    // experts_cache (lever 60, expert_cache.h; needs experts_host; for a graphics card whose memory does not hold the
+    // experts): this many bytes of GPU memory hold copies of the host experts in use, whole experts, brought as a pass
+    // needs them. The one exception to "one copy of every weight" (AGENTS.md). 0: none.
+    uint64_t experts_cache = 0;
     // Quality references (lever 59, src/nano README "A second quality reference"; tests/nano/kl.cpp), never served:
     // ref_mx8: the release as Mistral serves it. Every BF16 linear with a qscale_weight in the checkpoint (DSA wq | wk |
     // wv and wo, indexer wq_b, dense w1 / w2, shared w1 / w2, the MTP head's) rounded at load to E4M3 per 32 values with
@@ -253,13 +267,17 @@ struct Plan {
     // scale table (per matrix: amax bits, scale2), the f16 row scratch of the NVFP4 products
     uint32_t r_stage = kNone, r_k8 = kNone, r_q4 = kNone, r_q4s = kNone, r_h16 = kNone;
     uint32_t r_k8h = kNone, r_hs = kNone;   // head_screen: the K8 head (mapped host), the screen (device)
-    // experts_host: the cold experts' codes (mapped host), the codes table MoeW::ctab (device [expert slots])
+    // experts_host: the cold experts' codes (mapped host), the codes table MoeW::ctab and behind it the grouping orders
+    // MoeW::ord (device [expert slots] each)
     uint32_t r_hcodes = kNone, r_ctab = kNone;
     // experts_host: per expert slot where its codes lie, in r_codes or (kHostCodes set) in r_hcodes, kExpertCodes
     // apart; empty: slot order in r_codes
     std::vector<uint32_t> code_at;
     static constexpr uint32_t kHostCodes = 0x80000000u;
     int host_experts = 0;
+    // experts_cache: the places (device), the cache's tables (device)
+    uint32_t r_cache = kNone, r_cachet = kNone;
+    int cache_places = 0;
     std::vector<QMat> qmats;
     std::vector<QJob> qjobs;
     int n_q4 = 0;                          // NVFP4 matrices
@@ -309,6 +327,7 @@ struct LoadStats {
     uint64_t s2_escapes = 0;             // expert_s2: escape entries (threads of 8 w2 outputs with a span over 3)
     std::vector<uint32_t> dead_units;    // moe_sparse: per expert layer (the MTP head's last) units with all-zero w2 codes
     int host_experts = 0;                // experts_host: experts whose codes are in pinned mapped host memory
+    int cache_places = 0;                // experts_cache: experts the cache holds
 };
 
 class Weights {
@@ -333,6 +352,7 @@ public:
     HeadScreen screen;                      // head_screen: the head's NVFP4 screen and bounds (device)
     ReadW final_read;
     MtpW mtp;                               // has_mtp()
+    k::ExpertCache expert_cache;            // experts_cache (places 0: none)
     LoadStats stats;
 
     const load::Region& region(uint32_t i) const { return plan_.regions[i]; }

@@ -42,6 +42,7 @@
 #include "src/nano/row_price.h"
 #include "src/nano/sample.h"
 #include "src/nano/sample_dev.h"
+#include "src/nano/shelf.h"
 #include "src/nano/slot_pick.h"
 #include "src/nano/weights.h"
 #include "src/text/tokenizer.h"
@@ -80,8 +81,8 @@ int copy_bucket(int match) { return match < 8 ? 0 : match < 16 ? 1 : match < 32 
 // A read keeps a snapshot this many rows before the prompt's end, inside its last piece or where that starts
 // (Forward::run_snap: no extra pass): the same prompt again, or a next turn whose history leaves the written tokens
 // right after the prompt (a client that drops the thinking), reads only these rows. Every prompt row is read in the
-// prompt form (run_snap, also a single row: with the prompt-row options prompt_a8, prompt_moe4, prompt_t4x2 and with
-// moe_sparse a decode row has other bits; lever 89), and no piece of a read leaves a single row (the read loop), so a
+// prompt form (run_snap, also a single row: with the prompt-row options prompt_a8, prompt_moe4, prompt_t4x2, prompt_dsa8
+// and with moe_sparse a decode row has other bits; lever 89), and no piece of a read leaves a single row (the read loop), so a
 // read's last piece has 2 rows at least unless the whole read is one row (a conversation that goes on by one token).
 // Every resume from a snapshot leaves this many as well, so resumed reads are cut as cold ones are.
 constexpr int kTailRest = 2;
@@ -399,6 +400,7 @@ struct Cached {
     bool ahead = false, spare = false;
     int32_t ahead_from = 0;
     int32_t ahead_src = -1, ahead_t = 0;   // a spare's reply: its slot and its prompt's length
+    bool fork = false;   // lever 31: the beginning of another conversation, made for a request that has not started yet
 };
 
 // choose_slot (slot_pick.h): a takeover must reuse more than this many times the tokens it drops of the slot's idle
@@ -465,6 +467,7 @@ EngineOptions normalized(const EngineOptions& options, std::string* note) {
         if (note) *note = std::format("copy {} with {} slots is more rows per step than {}: copy {}", o.copy, o.slots, kCandMaxRows, cap);
         o.copy = cap < kCopyMin ? 0 : cap;
     }
+    o.mtp_sample = o.mtp_sample && o.mtp > 0;
     // lever 75: the copy corpus only feeds copy drafts
     o.copy_corpus_mib = o.copy > 0 ? std::clamp(o.copy_corpus_mib, 0, 4096) : 0;
     return o;
@@ -478,6 +481,18 @@ int step_rows_of(const EngineOptions& o) { return std::min(kCandMaxRows, std::ma
 // exact repeats (EngineOptions::repeat; < 0: NIBBLER_NANO_REPEAT=0 turns them off), with the conversation cache only
 bool repeat_of(const EngineOptions& o) {
     return o.cache && (o.repeat >= 0 ? o.repeat != 0 : !(std::getenv("NIBBLER_NANO_REPEAT") && std::getenv("NIBBLER_NANO_REPEAT")[0] == '0'));
+}
+// EngineOptions::slot_keep (< 0: NIBBLER_NANO_SLOT_PICK, else kSlotKeep; 0: the earlier rule)
+int slot_keep_of(const EngineOptions& o) {
+    const char* e = std::getenv("NIBBLER_NANO_SLOT_PICK");
+    return o.slot_keep >= 0 ? o.slot_keep : e ? std::max(0, std::atoi(e)) : kSlotKeep;
+}
+// lever 31: the shelves, holders of conversations beside the slots (EngineOptions::kv_share). As many as there are
+// snapshots: a conversation on a shelf needs one to be gone on from
+int shelves_of(const EngineOptions& o) {
+    const char* e = std::getenv("NIBBLER_NANO_KV_SHARE");
+    const bool on = o.kv_share >= 0 ? o.kv_share != 0 : !(e && e[0] == '0');
+    return on && o.kv_pool && o.cache && slot_keep_of(o) > 0 ? std::min(o.slots * o.snapshots, 128 - o.slots) : 0;
 }
 // lever 53, read ahead (EngineOptions::read_ahead; < 0: NIBBLER_NANO_READ_AHEAD=0 turns it off): it goes on from the
 // reply's tail snapshot, so the cache with snapshots only
@@ -522,11 +537,13 @@ Result<StartFit> fit_start(const EngineOptions& o, const FitMemory& memory) {
     po.end_block = std::clamp(o.end_block, 1, nb);
     po.head = o.end_block < nb ? 1 : -1;
     po.trunk8 = o.trunk8, po.head8 = o.head8, po.trunk4 = o.trunk4, po.mtp = o.mtp > 0;
+    po.router8 = o.trunk8 && o.router8;
     po.trunk4_skip = o.trunk4_skip, po.trunk4_file = o.trunk4_file;
     po.head_screen = o.head8 && o.head_screen > 0;
     po.moe_sparse = o.moe_sparse;
     po.expert_s2 = o.moe_sparse && o.expert_s2;
     po.experts_host = po.expert_s2 ? o.experts_host : 0;
+    po.experts_cache = po.experts_host ? o.experts_cache : 0;
     // prompt_chunk 0: kChunkLong where it leaves the context asked for, or kChunkLongCtx when more is asked for
     // (8,192-row chunks read 16K / 64K about 9-10 % faster than 4,096, but take about 0.8 GiB more work memory:
     // reading speed before the last 16K of context per slot), else kChunkShort
@@ -552,11 +569,14 @@ Result<StartFit> fit_start(const EngineOptions& o, const FitMemory& memory) {
     fo.prompt_a8 = o.trunk8 ? o.prompt_a8 : 0;   // it changes only K8 block linears
     fo.prompt_moe4 = o.prompt_moe4;
     fo.prompt_t4x2 = o.trunk4 != 0 && o.prompt_t4x2;   // it changes only NVFP4 block linears
+    fo.prompt_gdpc = o.prompt_gdpc;
     fo.kv8 = o.kv8;
+    fo.prompt_dsa8 = o.kv8 && o.prompt_dsa8;   // it runs on the FP8 codes
     fo.moe_sparse = o.moe_sparse;
     fo.snapshots = o.cache ? std::clamp(o.snapshots, 0, 8) : 0;
     fo.keep_end = repeat_of(o);
     fo.kv_pool = o.kv_pool;
+    fo.shelves = shelves_of(o);
     const size_t per_token = Forward::cache_bytes_per_token(fo);
     // kv_pool (levers 20 / 33): the caches are not in device_bytes; a start takes at least a pool that holds one request
     // of the context asked for (ctx_strict) or of up to kFitMin, and the long chunks are kept where the pool beside them
@@ -811,16 +831,17 @@ private:
             st.read_ms = l.read_ms;
         }
         // the conversation cache in the Qwen engine's counters (engine_api.h CacheStatus): one conversation per slot,
-        // the slot's own snapshots; no host tier
+        // the slot's own snapshots (lever 31: and those on the shelves, a snapshot of several counted once); no host tier
         s.cache = cstats_;
         const int K = F_ ? F_->snapshots() : 0;
-        for (size_t i = 0; i < slots_.size(); ++i) {
+        for (size_t i = 0; i < cached_.size(); ++i) {
             const bool idle = cached_[i].valid && !cached_[i].ids.empty();
-            const bool held = slots_[i].job && o_.cache && slots_[i].job->cache;   // kept when its request ends
+            const bool held = job_in(static_cast<int>(i)) && o_.cache && slots_[i].job->cache;   // kept when its request ends
             s.cache.idle += idle;
             s.cache.conversations += idle || held;
-            for (int k = 0; k < K; ++k) s.cache.snapshots_used += F_->snap_pos(static_cast<int>(i), k) >= 0;
+            for (int k = 0; k < K && !shelved_; ++k) s.cache.snapshots_used += F_->snap_pos(static_cast<int>(i), k) >= 0;
         }
+        if (shelved_) s.cache.snapshots_used = K * static_cast<int32_t>(slots_.size()) - F_->snap_free();
         s.cache.snapshots = K * static_cast<int32_t>(slots_.size());
         std::lock_guard lock(snap_mu_);
         snap_ = s;
@@ -999,7 +1020,11 @@ private:
     // (the oldest). Not the reply's own slot then: it holds the reply as written, what a client that sends it back that
     // way goes on from; with every slot holding a conversation, none.
     int ahead_target(const Job& j, int T, int src, bool own) const {
-        if (own) return slots_[static_cast<size_t>(src)].job ? -1 : src;
+        if (own) {   // lever 31: only while the reply is still there (its conversation may have gone on a shelf)
+            const Cached& c = cached_[static_cast<size_t>(src)];
+            const bool there = !shelved_ || (c.valid && c.salt == j.salt && shared_prefix(c.ids, j.ids) >= static_cast<size_t>(T));
+            return slots_[static_cast<size_t>(src)].job || !there ? -1 : src;
+        }
         int best = -1, rank = 0;
         uint64_t used = 0;
         for (size_t s = 0; s < slots_.size(); ++s) {
@@ -1045,14 +1070,16 @@ private:
             if (t == -2) continue;   // read already
             const Pick p = t >= 0 ? repick(t, *j) : Pick{};
             // from the reply's tail or past it (a part read before): the reply's conversation still holds its tail
-            if (t < 0 || p.end || p.r < T - kTailRest) {
+            // (lever 31: nor where another conversation shares the rows it would write)
+            if (t < 0 || p.end || p.r < T - kTailRest || (p.copy_src < 0 && !F_->kv_own(t, p.r - 1))) {
                 ++cstats_.ahead_dropped;
                 continue;
             }
             // kv_pool: a read ahead takes only free memory (never a conversation's, never what a running request holds
             // past its needs); without it the reply is not read ahead
             if (pooled_ && F_->kv_room(t) < N + 1) {
-                auto g = F_->kv_grow(t, N + 1);
+                const bool fork = shelved_ && p.copy_src >= 0 && F_->kv_room(t) == 0;   // sharing the reply's rows
+                auto g = fork ? F_->kv_grow(t, N + 1, p.copy_src, p.r) : F_->kv_grow(t, N + 1);
                 if (!g) std::printf("nano engine: %s\n", g.error().message.c_str());
                 if (!g || !*g) {
                     ++cstats_.ahead_dropped;
@@ -1174,6 +1201,8 @@ private:
     // in order after the earlier slots' in `drafts`, were fed in rows 1 .. W - 1; the slot's tokens are chosen row by
     // row as without drafts and kept while each equals the draft fed after it; then accept() and the tokens delivered.
     // copy_d[s] > 0: slot s ran a copy window of that many drafts (its width policy learns from the round).
+    // mtp_sample: a row whose draft was drawn (dq_) is chosen against the distribution it was drawn from, not by the
+    // match; copy drafts, and rows whose draft something else put there (drawn_drop), have none.
     void choose_and_emit(std::span<const int> who, std::span<const int> windows = {}, std::span<const int32_t> drafts = {},
                          std::span<const int> copy_d = {}) {
         const int ns = static_cast<int>(who.size());
@@ -1243,11 +1272,12 @@ private:
                         break;
                     }
                     const uint32_t at = static_cast<uint32_t>(l.history.size());
+                    const DraftQ* q = k + 1 < W && copy_d[static_cast<size_t>(s)] == 0 ? drawn(s, k) : nullptr;
                     id = l.device_greedy ? greedy_[static_cast<size_t>(r)]
                          : fits ? sampler_.choose_from(std::span<const float>(cand_.vals(r), static_cast<size_t>(cand_.head(r).count)),
                                                        std::span<const int32_t>(cand_.ids(r), static_cast<size_t>(cand_.head(r).count)),
-                                                       cand_.head(r).max, j.sp.top_p < 1.0f ? cand_.head(r).sum : -1.0, j.sp, at)
-                                : sampler_.choose(row_, j.sp, l.history, at);
+                                                       cand_.head(r).max, j.sp.top_p < 1.0f ? cand_.head(r).sum : -1.0, j.sp, at, q)
+                                : sampler_.choose(row_, j.sp, l.history, at, q);
                     bool own = false;
                     if (j.think) id = watch(l, id, own);
                     if (j.top_logprobs >= 0 && !own) {
@@ -1320,6 +1350,43 @@ private:
             for (int k = 0; k < keep && live; ++k) live = emit(i, ids_[static_cast<size_t>(k)], j.top_logprobs >= 0 ? &infos_[static_cast<size_t>(k)] : nullptr, p0 + k + 1);
             if (live) l.state = SlotState::decoding;
         }
+    }
+
+    // Lever 18 (mtp_sample). One draft pass's hook: the temperatures and candidate bounds of the slots `who` (greedy
+    // ones 0) and the draw of each draft, whose distribution stays in dq_ [slots][N] until its row is chosen.
+    // Whether a drawn draft is fed must not depend on which token it is, or the tokens are no longer distributed as the
+    // model's: the copies are held against the head's first choice (first_choice), mtp_auto's chances come from that
+    // choice's probability, and a draft is fed or not before anything drafted after it is looked at (depth_windows: the
+    // chances only fall along a window).
+    DraftPick draw_start(std::span<const int> who, int N) {
+        const size_t ns = who.size();
+        dq_n_ = static_cast<size_t>(N);
+        if (dq_.size() < ns * dq_n_) dq_.resize(ns * dq_n_);
+        for (DraftQ& q : dq_) q.position = -1;
+        dT_.assign(ns, 0.f), drel_.assign(ns, 0.f);
+        for (size_t k = 0; k < ns; ++k) {
+            const SampleParams& sp = slots_[static_cast<size_t>(who[k])].job->sp;
+            if (sp.temperature > 0.0f) dT_[k] = sp.temperature, drel_[k] = Sampler::draft_rel(sp);
+        }
+        return DraftPick{qcand_, dT_, drel_, [this, who](int i, int k, std::span<const float> vals, std::span<const int32_t> ids, float max) {
+                             const Slot& l = slots_[static_cast<size_t>(who[static_cast<size_t>(i)])];
+                             return sampler_.draft(vals, ids, max, l.job->sp, static_cast<uint32_t>(l.history.size()) + static_cast<uint32_t>(k), k,
+                                                   dq_[static_cast<size_t>(i) * dq_n_ + static_cast<size_t>(k)]);
+                         }};
+    }
+    // what draft k of the round's slot s was drawn from (null: it was not drawn)
+    const DraftQ* drawn(int s, int k) const {
+        const size_t q = static_cast<size_t>(s) * dq_n_ + static_cast<size_t>(k);
+        return o_.mtp_sample && q < dq_.size() && dq_[q].position >= 0 ? &dq_[q] : nullptr;
+    }
+    // slot s's drafts were put there by something else than the draw (ThinkControl, a test)
+    void drawn_drop(size_t s) {
+        for (size_t k = 0; o_.mtp_sample && k < dq_n_; ++k) dq_[s * dq_n_ + k].position = -1;
+    }
+    // the head's first choice for slot s's next token: its first draft, but for a drawn one
+    int32_t first_choice(size_t s, int N) const {
+        const DraftQ* q = drawn(static_cast<int>(s), 0);
+        return q ? q->top : drafts_[s * static_cast<size_t>(N)];
     }
 
     // Copy drafts for slot l's next window: the tokens after the latest earlier place its text ends like, up to the
@@ -1535,7 +1602,7 @@ private:
         return e.k >= 0 && F_->end_rows(i) == T - kTailRest && F_->snap_pos(i, e.k) == T - kTailRest && F_->snap_gen(i, e.k) == e.gen;
     }
 
-    // Conversation cache: where job j would start in free slot i.
+    // Conversation cache: where job j would start in free slot i (lever 31: or with the conversation of shelf i).
     Pick pick_for(int i, const Job& j) const {
         Pick p;
         const Cached& c = cached_[static_cast<size_t>(i)];
@@ -1550,11 +1617,12 @@ private:
         // prompt, or a new version of that prompt (an edit earlier on, the same end)
         if (p.lost > 0 && (p.m >= c.prompt || same_ending(c.ids, c.prompt, j.ids))) p.lost = 0;
         // an exact repeat: the prompt is all of the tokens the slot's last read ended with, its kept end still valid
-        if (m == T && end_ok(i, static_cast<int>(T))) {
+        if (m == T && i < static_cast<int>(slots_.size()) && end_ok(i, static_cast<int>(T))) {
             p.r = static_cast<int>(T), p.end = true;
             return p;
         }
-        if (L > 0 && m == L && T > L) {   // the prompt goes on from all of it: the slot's own state
+        const bool stands = !shelved_ || (i < static_cast<int>(slots_.size()) && F_->pos(i) == static_cast<int>(L));   // not on a shelf, no fork not started
+        if (L > 0 && m == L && T > L && stands) {   // the prompt goes on from all of it: the slot's own state
             p.r = static_cast<int>(L), p.live = true;
             return p;
         }
@@ -1574,11 +1642,15 @@ private:
         CopyFrom best;
         if (!o_.cache || !j.cache) return best;
         const int T = static_cast<int>(j.ids.size()), K = F_->snapshots();
-        for (size_t s = 0; s < slots_.size(); ++s) {
+        for (size_t s = 0; s < cached_.size(); ++s) {   // lever 31: the shelves too
             const std::vector<int32_t>* ids = nullptr;
-            // a follower not started yet (lever 54) holds its idle conversation still
-            if (const std::shared_ptr<Job>& r = slots_[s].job; r && slots_[s].started) {
+            const std::shared_ptr<Job> r = s < slots_.size() ? slots_[s].job : nullptr;
+            // a follower not started yet (lever 54) holds its idle conversation still; no fork of it (lever 31): the
+            // follower may go on from a row the fork would share
+            if (r && slots_[s].started) {
                 if (r->cache && r->salt == j.salt) ids = &r->ids;
+            } else if (r && shelved_) {
+                continue;
             } else if (cached_[s].valid && cached_[s].salt == j.salt) {
                 ids = &cached_[s].ids;
             }
@@ -1679,13 +1751,16 @@ private:
 
     // What the stored bytes depend on: the server's version (its kernels), the checkpoint, the calibrated side file and
     // every option that changes a cache row's or a state's bits or form. Not in it: what gives the same bits (slots,
-    // context, prompt chunk, expert_s2, experts_host, kv_pool, copy, the head's form) - a restart may change those.
+    // context, prompt chunk, expert_s2, experts_host, experts_cache, kv_pool, copy, the head's form) - a restart may change those.
     std::string disk_fingerprint(const ForwardOptions& fo, int end_block) const {
         const char* w2a4 = std::getenv("NIBBLER_NANO_W2A4");
         std::string s = std::format("nano {}; blocks {}; trunk8 {}; trunk4 {} skip {:x}; prompt a8 {} moe4 {} t4x2 {} w2a4 {}; kv8 {}; moe_sparse {}; mtp {}; ",
                                     o_.version.empty() ? "dev" : o_.version, end_block, o_.trunk8, o_.trunk4, o_.trunk4 ? o_.trunk4_skip : 0,
                                     fo.prompt_a8, fo.prompt_moe4, fo.prompt_t4x2, w2a4 && *w2a4 ? w2a4 : "1", fo.kv8, fo.moe_sparse, fo.mtp > 0);
+        if (o_.trunk8 && o_.router8) s += "router8; ";
         s += "model " + model_identity(o_.model_dir);
+        if (fo.prompt_gdpc) s += "; prompt gdpc; ";
+        if (fo.prompt_dsa8) s += "; prompt dsa8; ";   // only when on: files written before the option stay valid
         if (o_.trunk4 && !o_.trunk4_file.empty()) s += "trunk4 " + file_identity(o_.trunk4_file);
         return s;
     }
@@ -1755,6 +1830,7 @@ private:
             }
             const size_t s = piece - B;
             if (entry[s] >= 0) {
+                (void)own_entry(i, entry[s]);
                 if (!ok(F_->state_from_host(i, entry[s], d.states[s].pos, host), e)) return false;
                 kind_[static_cast<size_t>(i * K + entry[s])] = static_cast<uint8_t>(d.states[s].kind);
             }
@@ -1786,8 +1862,8 @@ private:
         p = repick(i, j);
     }
 
-    // The clean stop: every slot's idle conversation to its file, the most recently used first while the cap has room;
-    // earlier files no request has read stay while there is room after those.
+    // The clean stop: every idle conversation (lever 31: on the shelves too) to its file, the most recently used first
+    // while the cap has room; earlier files no request has read stay while there is room after those.
     void disk_save() {
         if (!disk_) return;
         const Clock::time_point t0 = Clock::now();
@@ -1797,10 +1873,10 @@ private:
             std::vector<int> entry;   // per state: its snapshot entry, -1: the slot's own
         };
         std::vector<int> idle;
-        for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
+        for (int i = 0; i < static_cast<int>(cached_.size()); ++i) {
             const Cached& c = cached_[static_cast<size_t>(i)];
             // not a reply nobody goes on from (lever 53: its client went on from a read ahead without the thinking)
-            if (!slots_[static_cast<size_t>(i)].job && c.valid && !c.ids.empty() && !(c.spare && !c.ahead)) idle.push_back(i);
+            if (!job_in(i) && c.valid && !c.ids.empty() && !(c.spare && !c.ahead)) idle.push_back(i);
         }
         std::ranges::stable_sort(idle, [&](int a, int b) { return cached_[static_cast<size_t>(a)].used > cached_[static_cast<size_t>(b)].used; });
         uint64_t room = disk_->cap();
@@ -1813,7 +1889,7 @@ private:
                 if (const int at = F_->snap_pos(i, k); at >= 1 && at <= n) it.entry.push_back(k);
             std::ranges::sort(it.entry, [&](int a, int b) { return F_->snap_pos(i, a) < F_->snap_pos(i, b); });
             for (const int k : it.entry) it.c.states.push_back({F_->snap_pos(i, k), kind_[static_cast<size_t>(i * F_->snapshots() + k)], 0});
-            if (F_->pos(i) == n) {
+            if (i < static_cast<int>(slots_.size()) && F_->pos(i) == n) {
                 if (auto r = F_->settle(i); r) it.entry.push_back(-1), it.c.states.push_back({n, kDiskLive, 0});
                 else std::printf("nano engine: disk store: slot %d's end is not stored: %s\n", i, r.error().message.c_str());
             }
@@ -1956,7 +2032,8 @@ private:
         bool kept = true;
         if (snaps) {
             if (b == l.sys) kept = keep_snapshot(i, kSys);
-            if (kept && b > 0 && (b == l.reused || (stride > 0 && (b - l.cut) % stride == 0))) kept = keep_snapshot(i, kPoint);
+            if (kept && b > 0 && (b == l.reused || (stride > 0 && (b - l.cut) % stride == 0)))
+                kept = keep_snapshot(i, kPoint, -1, b == l.cut && b > l.reused ? kSnapLast : kSnapSecond);
             // a last piece of 2 rows starts at the tail
             if (kept && last && b == tail && b != l.sys) kept = keep_snapshot(i, kTail);
         }
@@ -1993,6 +2070,7 @@ private:
         if (k_tail >= 0) rp.in[static_cast<size_t>(rp.nin)] = {k_tail, tail - b}, in_kind[static_cast<size_t>(rp.nin++)] = kTail;
         for (int x = 0; x < rp.nin; ++x) {
             rp.had += F_->snap_pos(i, rp.in[static_cast<size_t>(x)].k) >= 0;
+            if (!own_entry(i, rp.in[static_cast<size_t>(x)].k)) return false;
             kind_[static_cast<size_t>(i * K + rp.in[static_cast<size_t>(x)].k)] = in_kind[static_cast<size_t>(x)];
         }
         rp.logit_rows = last && !j.ahead ? 1 : 0;  // the head only for the prompt's last row (about 6 ms a chunk)
@@ -2166,7 +2244,8 @@ private:
     Pick repick(int i, const Job& j) const {
         Pick p = pick_for(i, j);
         if (p.end || slot_keep_ <= 0) return p;
-        if (const CopyFrom cp = best_copy(j); cp.src >= 0 && cp.src != i && cp.q > p.r) {
+        // (lever 31: a copy writes the slot's rows, so not over rows it shares with others than the source)
+        if (const CopyFrom cp = best_copy(j); cp.src >= 0 && cp.src != i && cp.q > p.r && F_->kv_copies(cp.src, i)) {
             p.own_r = p.r;
             p.r = cp.q, p.snap = -1, p.live = false;
             p.copy_src = cp.src, p.copy_k = cp.k, p.copy_m = cp.m;
@@ -2238,8 +2317,9 @@ private:
     }
 
     // A snapshot of slot i at its position, of `kind`, unless one is there (a system head end there makes it the
-    // guard): entry_for's entry (a tail: tail_entry's), never `except`. False on a GPU error.
-    bool keep_snapshot(int i, uint8_t kind, int except = -1) {
+    // guard): entry_for's entry (a tail: tail_entry's), never `except`. False on a GPU error. (Lever 31: none of kind
+    // kPoint when only another conversation's kSnapLast could make room for it, unless a request waits for it: most.)
+    bool keep_snapshot(int i, uint8_t kind, int except = -1, SnapRank most = kSnapSecond) {
         const int K = F_->snapshots(), b = F_->pos(i);
         if (K <= 0 || b < 1) return true;
         const int dst = kind == kTail ? tail_entry(i, b, except) : entry_for(i, b, except);
@@ -2248,6 +2328,7 @@ private:
                 if (F_->snap_pos(i, k) == b) kind_[static_cast<size_t>(i * K + k)] = kSys;
         if (dst < 0) return true;
         const bool had = F_->snap_pos(i, dst) >= 0;
+        if (!own_entry(i, dst, kind == kPoint ? most : kSnapLast)) return kind == kPoint;
         kind_[static_cast<size_t>(i * K + dst)] = kind;
         if (F_->snapshot(i, dst)) return ++cstats_.snapshots_taken, cstats_.snapshots_thinned += had, true;
         F_->drop_snap(i, dst);
@@ -2289,7 +2370,7 @@ private:
         size_t lcp = 0;
         for (size_t k = 0; k < cached_.size(); ++k) {
             const Cached& c = cached_[k];
-            if (!c.valid || c.salt != j.salt) continue;
+            if (!c.valid || c.fork || c.salt != j.salt) continue;   // (lever 31: a fork made for this request is no turn of its own)
             const size_t m = shared_prefix(c.ids, j.ids);
             if (m > 0 && (m > lcp || (m == lcp && c.used > cached_[static_cast<size_t>(parent)].used)))
                 parent = static_cast<int>(k), lcp = m;
@@ -2313,22 +2394,22 @@ private:
     int lim(int i) const { return std::min(o_.max_context, F_->kv_room(i)); }
     // The rows slot s must keep: a reader its prompt and the first row it writes (and a follower that has not started
     // the idle conversation its start may go on from), a writer its next round's widest window, an idle slot its cached
-    // conversation, an empty one none.
+    // conversation, an empty one none; lever 31: a conversation on a shelf what its snapshots go on from.
     int kv_keep(int s) const {
-        const Slot& l = slots_[static_cast<size_t>(s)];
-        const int pos = F_->pos(s), C = F_->max_context();
-        if (l.job) {
+        const int pos = s < static_cast<int>(slots_.size()) ? F_->pos(s) : 0, C = F_->max_context();
+        if (job_in(s)) {
+            const Slot& l = slots_[static_cast<size_t>(s)];
             if (l.state == SlotState::decoding) return std::min(C, pos + F_->max_window() + 1);
             return std::min(C, std::max(static_cast<int>(l.job->ids.size()) + 1, pos));
         }
-        return cached_[static_cast<size_t>(s)].valid ? pos : 0;
+        return !cached_[static_cast<size_t>(s)].valid ? 0 : shelved_ ? std::max(pos, top_snap(s)) : pos;
     }
     // Slot s down to the rows it must keep: what it holds past them is no conversation's (a reply's rows ahead, an
     // earlier conversation's tail). An empty slot is reset first (its position goes to 0 with its memory).
     bool kv_trim(int s) {
         const int keep = kv_keep(s);
         if (F_->kv_room(s) <= keep) return true;
-        if (keep < F_->pos(s)) {
+        if (s < static_cast<int>(slots_.size()) && keep < F_->pos(s)) {
             if (!F_->reset(s)) return false;
             end_[static_cast<size_t>(s)] = KeptEnd{};
         }
@@ -2336,25 +2417,29 @@ private:
         if (!r) std::printf("nano engine: %s\n", r.error().message.c_str());
         return static_cast<bool>(r);
     }
-    // An idle conversation gives its memory back: the slot as if it had never held it (its snapshots and kept end go).
-    bool kv_evict(int s) {
+    // An idle conversation gives its memory back: the slot as if it had never held it (its snapshots and kept end go);
+    // `snap`: for want of snapshots, not of cache memory (the counters).
+    bool kv_evict(int s, bool snap = false) {
         cached_[static_cast<size_t>(s)] = Cached{};
         for (int k = 0; k < F_->snapshots(); ++k) F_->drop_snap(s, k);
-        end_[static_cast<size_t>(s)] = KeptEnd{};
-        ++cstats_.evictions, ++cstats_.evictions_pages;
-        if (slot_trace_) std::printf("nano slot: slot %d's idle conversation gives its cache memory back\n", s), std::fflush(stdout);
-        if (!F_->reset(s)) return false;
+        const bool slot = s < static_cast<int>(slots_.size());
+        ++cstats_.evictions, ++(snap ? cstats_.evictions_snapshots : cstats_.evictions_pages);
+        if (slot_trace_) std::printf("nano slot: %s's idle conversation gives its cache memory back\n", holder_name(s).c_str()), std::fflush(stdout);
+        if (slot) end_[static_cast<size_t>(s)] = KeptEnd{};
+        if (slot && !F_->reset(s)) return false;
         auto r = F_->kv_shrink(s, 0);
         if (!r) std::printf("nano engine: %s\n", r.error().message.c_str());
         return static_cast<bool>(r);
     }
-    // The most rows up to `want` that slot i reaches with the chunks it holds and the free ones (at least its kv_room).
-    int kv_reach(int i, int want) const {
+    // The most rows up to `want` that slot i reaches with the chunks it holds and the free ones (at least its kv_room),
+    // with `share` > 0 (an empty slot) as a fork of so many rows of holder src's.
+    int kv_reach(int i, int want, int src, int share) const {
         const size_t free = F_->kv_free_chunks();
-        int lo = F_->kv_room(i), hi = std::min(want, F_->max_context());
+        int lo = std::max(F_->kv_room(i), share), hi = std::min(want, F_->max_context());
+        if (share > 0 && F_->kv_grow_chunks(i, share, src, share) > free) return 0;
         while (lo < hi) {   // kv_grow_chunks grows with the rows asked for
             const int mid = lo + (hi - lo + 1) / 2;
-            if (F_->kv_grow_chunks(i, mid) <= free) lo = mid;
+            if (F_->kv_grow_chunks(i, mid, share > 0 ? src : -1, share) <= free) lo = mid;
             else hi = mid - 1;
         }
         return lo;
@@ -2363,39 +2448,45 @@ private:
     // other slots hold past what they keep (nothing lost), then the idle conversations', least recently used first
     // (never slot `keep`'s, whose rows a copy is about to read). Others give only when the free chunks do not reach
     // `must`, so two writers in a full pool do not take each other's rows ahead round by round. False: not even `must`
-    // (the pool is full of what running requests hold), or the driver refused (printed).
-    bool kv_make_room(int i, int want, int must, int keep) {
+    // (the pool is full of what running requests hold), or the driver refused (printed). Lever 31: the holders are the
+    // slots and the shelves, old versions go before the other conversations, and share > 0 makes the empty slot a fork
+    // of that many rows of holder keep's, which it shares.
+    bool kv_make_room(int i, int want, int must, int keep, int share = 0) {
         want = std::min(want, F_->max_context());
         must = std::min(must, want);
         bool failed = false;
         const auto grow = [&](int n) {
             if (F_->kv_room(i) >= n) return true;
-            auto g = F_->kv_grow(i, n);
+            auto g = share > 0 && F_->kv_room(i) == 0 ? F_->kv_grow(i, n, keep, share) : F_->kv_grow(i, n);
             if (!g) std::printf("nano engine: %s\n", g.error().message.c_str()), failed = true;
             return g && *g;
         };
         // all of want, else as far as the free chunks reach when that is far enough
         const auto take = [&] {
             if (grow(want)) return true;
-            const int n = kv_reach(i, want);
+            const int n = kv_reach(i, want, keep, F_->kv_room(i) == 0 ? share : 0);
             return !failed && n >= must && grow(n);
         };
         if (take()) return true;
-        const int S = static_cast<int>(slots_.size());
-        for (int s = 0; s < S && !failed; ++s)
+        // the shelves first (a writer maps its rows ahead again), and only until `must` fits: an unmap is the dear part
+        const int S = static_cast<int>(cached_.size());
+        const auto need = [&] { return F_->kv_grow_chunks(i, must, share > 0 ? keep : -1, share); };
+        for (int s = S - 1; s >= 0 && !failed && need() > F_->kv_free_chunks(); --s)
             if (s != i && !kv_trim(s)) failed = true;
         if (failed) return false;
         if (take()) return true;
         std::vector<int> idle;
         for (int s = 0; s < S; ++s)
-            if (s != i && s != keep && !slots_[static_cast<size_t>(s)].job && cached_[static_cast<size_t>(s)].valid) idle.push_back(s);
-        std::ranges::sort(idle, [&](int a, int b) { return cached_[static_cast<size_t>(a)].used < cached_[static_cast<size_t>(b)].used; });
-        // no conversation is given up for nothing: all of them together must make room (a bound: a chunk two slots
-        // share counts for each)
-        size_t gain = F_->kv_free_chunks();
-        for (const int s : idle) gain += F_->kv_held_chunks(s);
-        if (gain < F_->kv_grow_chunks(i, must)) return false;
+            if (s != i && s != keep && !job_in(s) && cached_[static_cast<size_t>(s)].valid) idle.push_back(s);
+        std::ranges::sort(idle, [&](int a, int b) {
+            const Cached &x = cached_[static_cast<size_t>(a)], &y = cached_[static_cast<size_t>(b)];
+            return shelved_ && x.spare != y.spare ? x.spare : x.used < y.used;
+        });
+        // no conversation is given up for nothing: all of them together must make room
+        if (F_->kv_free_chunks() + F_->kv_gain(idle) < need()) return false;
         for (const int s : idle) {
+            // an empty slot takes the memory of the conversation that goes as it is mapped (an unmap is the dear part)
+            if (shelved_ && share == 0 && F_->kv_room(i) == 0 && F_->kv_own(s, 0)) F_->exchange_rows(i, s);
             if (!kv_evict(s) || failed) return false;
             if (take()) return true;
         }
@@ -2412,6 +2503,245 @@ private:
         if (!kv_make_room(i, T + kKvAhead, T + 1, -1)) return false;
         p = own;
         return true;
+    }
+
+    // ---- Lever 31: conversations on shelves (README "Conversations shared by all slots"; the choices: shelf.h) ----
+
+    // Holders 0 .. slots - 1 are the slots, those from there on the shelves (Forward::holders).
+    bool job_in(int h) const { return h < static_cast<int>(slots_.size()) && slots_[static_cast<size_t>(h)].job != nullptr; }
+    std::string holder_name(int h) const {
+        const int S = static_cast<int>(slots_.size());
+        return h < S ? std::format("slot {}", h) : std::format("shelf {}", h - S);
+    }
+    // holder h's highest snapshot, -1: none
+    int top_snap(int h) const {
+        int top = -1;
+        for (int k = 0; k < F_->snapshots(); ++k) top = std::max(top, F_->snap_pos(h, k));
+        return top;
+    }
+
+    // Entry k of slot i about to be written: memory for it, from what is worth no more than `most` elsewhere (pick_snap)
+    // when none is free. There is always some for a slot: the entries' memory is slots x snapshots, and what no running
+    // request holds may go. (Without shelves the entry's memory is its own.)
+    bool own_entry(int i, int k, SnapRank most = kSnapLast) {
+        while (shelved_ && !F_->snap_own(i, k))
+            if (!evict_snap(i, most)) return false;
+        return true;
+    }
+    // The tokens and the salt of holder h's conversation (a running request's prompt), null: none
+    const std::vector<int32_t>* tokens_of(int h, const std::string*& salt) const {
+        if (job_in(h)) {
+            const Job& j = *slots_[static_cast<size_t>(h)].job;
+            return salt = &j.salt, j.cache ? &j.ids : nullptr;
+        }
+        const Cached& c = cached_[static_cast<size_t>(h)];
+        return salt = &c.salt, c.valid ? &c.ids : nullptr;
+    }
+    // HeldConv::kin of holder h's conversation; false: no other one begins with the tokens up to its first snapshot.
+    bool count_kin(int h, HeldConv& v) const {
+        const std::string *salt = nullptr, *other = nullptr;
+        const std::vector<int32_t>* a = tokens_of(h, salt);
+        const size_t p = static_cast<size_t>(std::max(0, F_->snap_pos(h, guard(h))));
+        if (!a || p < 1 || a->size() < p) return false;
+        for (int o = 0; o < static_cast<int>(cached_.size()); ++o) {
+            const std::vector<int32_t>* b = o == h ? nullptr : tokens_of(o, other);
+            if (!b || b->size() < p || *other != *salt || !std::equal(a->begin(), a->begin() + static_cast<std::ptrdiff_t>(p), b->begin())) continue;
+            ++v.kin, v.kin_used = std::max(v.kin_used, job_in(o) ? UINT64_MAX : cached_[static_cast<size_t>(o)].used);
+        }
+        return v.kin > 0;
+    }
+    bool evict_snap(int i, SnapRank most) {
+        std::vector<HeldConv> convs;
+        std::vector<int> at;   // their holders
+        const int S = static_cast<int>(slots_.size()), K = F_->snapshots();
+        for (int h = 0; h < static_cast<int>(cached_.size()); ++h) {
+            const Cached& c = cached_[static_cast<size_t>(h)];
+            HeldConv v;
+            for (int k = 0; k < K; ++k)
+                if (const int m = F_->snap_mem(h, k); m >= 0) v.snaps[static_cast<size_t>(v.n++)] = {F_->snap_pos(h, k), m};
+            if (v.n == 0) continue;
+            std::sort(v.snaps.begin(), v.snaps.begin() + v.n, [](const HeldSnap& a, const HeldSnap& b) { return a.pos < b.pos; });
+            v.running = job_in(h), v.asks = v.running && h == i ? F_->pos(i) : -1;
+            v.pinned = h == pin_ || (v.running && !slots_[static_cast<size_t>(h)].started);
+            v.old = !v.running && c.spare;
+            v.used = v.running ? UINT64_MAX : c.used;
+            v.guard = F_->snap_mem(h, guard(h));
+            v.tail = c.prompt - kTailRest, v.end = static_cast<int>(c.ids.size());
+            convs.push_back(v), at.push_back(h);
+        }
+        SnapVictim v = pick_snap(convs);
+        // a first one: whether others begin with it is looked up only when it would go (a comparison of tokens)
+        for (size_t n = 0; n < convs.size() && v.mem >= 0 && v.rank < kSnapLast; ++n) {
+            const auto c = std::ranges::find_if(convs, [&](const HeldConv& a) { return a.guard == v.mem && a.kin == 0; });
+            if (c == convs.end() || !count_kin(at[static_cast<size_t>(c - convs.begin())], *c)) break;
+            v = pick_snap(convs);
+        }
+        if (v.mem < 0 || v.rank > most) return false;
+        ++cstats_.snapshots_dropped;
+        if (slot_trace_) std::printf("nano slot: slot %d takes a snapshot's memory (rank %d)\n", i, v.rank), std::fflush(stdout);
+        for (int h = 0; h < static_cast<int>(cached_.size()); ++h) {
+            bool had = false;
+            for (int k = 0; k < K; ++k)
+                if (F_->snap_mem(h, k) == v.mem) F_->drop_snap(h, k), had = true;
+            if (had && h >= S && top_snap(h) < 1) (void)kv_evict(h, true);   // nothing left to go on from
+        }
+        return true;
+    }
+
+    // The conversations of slot i and shelf e change places (i's own state goes with the move: a pick from a snapshot,
+    // or a read from 0, follows).
+    bool swap_shelf(int i, int e) {
+        const auto r = F_->exchange(i, e);
+        if (!r) return std::printf("nano engine: %s\n", r.error().message.c_str()), false;
+        std::swap(cached_[static_cast<size_t>(i)], cached_[static_cast<size_t>(e)]);
+        for (int k = 0; k < F_->snapshots(); ++k)
+            std::swap(kind_[static_cast<size_t>(i * F_->snapshots() + k)], kind_[static_cast<size_t>(e * F_->snapshots() + k)]);
+        end_[static_cast<size_t>(i)] = KeptEnd{};
+        return true;
+    }
+    // Before free slot i's conversation goes on a shelf: the state at its end becomes a snapshot when the reply is worth
+    // it and an entry is to be had for something worth less (shelf.h end_entry, kSnapMiddle). False: nothing to go on
+    // from is left of it, or nobody comes back to it, and it was dropped.
+    static constexpr int kEndMin = 32;   // rows read again in the next turn's own chunk instead (as kAheadMin)
+    bool to_shelf(int i) {
+        const Cached& c = cached_[static_cast<size_t>(i)];
+        const int K = F_->snapshots(), L = F_->pos(i);
+        const bool held = c.valid && !c.ids.empty() && (!c.spare || i == pin_);
+        if (held && L == static_cast<int>(c.ids.size()) && L - top_snap(i) > kEndMin) {
+            std::array<int, 8> pos{};
+            for (int k = 0; k < K; ++k) pos[static_cast<size_t>(k)] = F_->snap_pos(i, k);
+            const int k = end_entry(std::span<const int>(pos.data(), static_cast<size_t>(K)), guard(i));
+            if (k >= 0 && own_entry(i, k, kSnapMiddle)) {
+                kind_[static_cast<size_t>(i * K + k)] = kPoint;
+                if (F_->snapshot(i, k)) ++cstats_.snapshots_taken;
+                else F_->drop_snap(i, k);
+            }
+        }
+        if (held && top_snap(i) >= 1) return true;
+        cstats_.evictions += held;
+        if (c.valid || L > 0) (void)slot_clear(i);
+        return false;
+    }
+    // An empty shelf for slot i's conversation, -1: none (its own is the one that goes). When all are taken, an old
+    // version goes, else the least recently used.
+    int free_shelf(int i) {
+        int best = -1;
+        for (int e = static_cast<int>(slots_.size()); e < static_cast<int>(cached_.size()); ++e) {
+            const Cached& c = cached_[static_cast<size_t>(e)];
+            if (!c.valid) return e;
+            if (e == pin_) continue;
+            const Cached* b = best >= 0 ? &cached_[static_cast<size_t>(best)] : nullptr;
+            if (!b || (c.spare != b->spare ? c.spare : c.used < b->used)) best = e;
+        }
+        if (best < 0) return -1;
+        const Cached& b = cached_[static_cast<size_t>(best)];
+        if (i != pin_ && !b.spare && b.used > cached_[static_cast<size_t>(i)].used) return -1;
+        return kv_evict(best, true) ? best : -1;   // (there are as many shelves as snapshots)
+    }
+    // Free slot i without a conversation: its own on a shelf (the shelf's number, for a fork of it), or dropped (-1).
+    int empty_slot(int i) {
+        if (!to_shelf(i)) return -1;
+        const int e = free_shelf(i);
+        if (e < 0) return ++cstats_.evictions, (void)slot_clear(i), -1;
+        return swap_shelf(i, e) ? e : -1;
+    }
+    // Whether `rows` rows can be had now for holder h's conversation (h < 0: for an emptied slot, `share` of them a fork
+    // of holder src's): the free chunks, those others hold past what they need (given back here), and the idle
+    // conversations' but h's and src's. Asked before anything is moved, so that a request that waits changes nothing.
+    bool kv_fits(int rows, int h, int src, int share) {
+        const auto need = [&] { return h >= 0 ? F_->kv_grow_chunks(h, rows) : F_->kv_new_chunks(rows, share); };
+        if (need() <= F_->kv_free_chunks()) return true;
+        std::vector<int> idle;
+        for (int s = static_cast<int>(cached_.size()) - 1; s >= 0; --s) {   // as kv_make_room: no more than it takes
+            if (s == h) continue;
+            if (!kv_trim(s)) return false;
+            if (need() <= F_->kv_free_chunks()) return true;
+            if (s != src && !job_in(s) && cached_[static_cast<size_t>(s)].valid) idle.push_back(s);
+        }
+        return need() <= F_->kv_free_chunks() + F_->kv_gain(idle);
+    }
+    // The seat of job j (a slot is free): its slot i, holding the conversation it goes on in - one it may have as it is,
+    // a fork of another, a stored one still to be read (p.disk), or none - with the cache memory for its prompt, and p,
+    // where it starts there. False: the pool has no room for it now (i: a free slot).
+    bool seat(const Job& j, int& i, Pick& p) {
+        const int S = static_cast<int>(slots_.size()), H = static_cast<int>(cached_.size()), T = static_cast<int>(j.ids.size());
+        std::vector<HolderCand> c(static_cast<size_t>(H));
+        std::vector<Pick> picks(static_cast<size_t>(H));
+        int mem = 0;
+        for (int h = 0; h < H; ++h) {
+            if (job_in(h)) continue;
+            const Cached& a = cached_[static_cast<size_t>(h)];
+            const Pick q = picks[static_cast<size_t>(h)] = pick_for(h, j);
+            c[static_cast<size_t>(h)] = {true, !a.valid || a.ids.empty() || a.spare, q.r > 0 && q.lost == 0 && F_->kv_own(h, q.r - 1), q.r, a.used};
+            mem = std::max(mem, q.r);
+        }
+        CopyFrom cp = best_copy(j);
+        DiskPick dk;
+        if (disk_ && !disk_->convs().empty()) {   // as choose_slot
+            mem = std::max(mem, cp.q);
+            dk = disk_pick(j);
+            if (dk.q < mem + (mem > 0 ? kDiskMin : 1)) dk = DiskPick{};
+            if (dk.c >= 0) cp = CopyFrom{};
+        }
+        const SeatPick at = pick_seat(c, S, std::max(cp.q, dk.q));
+        i = at.slot;
+        int take = at.take, src = take < 0 ? cp.src : -1;
+        if (take >= 0 && !kv_fits(T + 1, take, -1, 0)) return false;
+        if (src >= 0 && !kv_fits(T + 1, -1, src, cp.q)) {
+            // no room for both: the request takes the other conversation itself, when it is idle
+            if (job_in(src) || !F_->kv_own(src, cp.q - 1) || !kv_fits(T + 1, src, -1, 0)) take = -1;
+            else take = src, i = src < S ? src : i;
+            src = -1;
+        }
+        if (take < 0 && src < 0 && !kv_fits(T + 1, -1, -1, 0)) return false;
+        const auto moved = [&](const char* how, int h) {
+            if (slot_trace_)
+                std::printf("nano slot: request %llu (%d ids) -> slot %d: %s %s\n", static_cast<unsigned long long>(j.id), T, i, how,
+                            holder_name(h).c_str()), std::fflush(stdout);
+        };
+        if (take >= 0) {
+            if (take >= S) {
+                moved("the conversation of", take);
+                pin_ = take;
+                (void)to_shelf(i);
+                pin_ = -1;
+                if (!swap_shelf(i, take)) return false;
+            }
+            p = pick_for(i, j);
+            return kv_make_room(i, T + kKvAhead, T + 1, -1);
+        }
+        const bool old = src >= 0 && !job_in(src) && picks[static_cast<size_t>(src)].lost == 0;
+        pin_ = src;
+        const int e = empty_slot(i);
+        if (src == i) src = e;
+        // a fork shares rows with an empty slot only; no slot writes over rows it shares
+        bool ok = F_->kv_room(i) == 0 || (src < 0 && F_->kv_own(i, 0)) || F_->kv_shrink(i, 0);
+        ok = ok && kv_make_room(i, T + kKvAhead, T + 1, src, src >= 0 ? cp.q : 0);
+        if (ok && src >= 0) {
+            moved("a fork of", src);
+            take_fork(i, src, cp, j);
+            if (old) cached_[static_cast<size_t>(src)].spare = true;   // its next turn is this one
+        }
+        pin_ = -1;
+        p = Pick{};
+        if (dk.c >= 0) p.r = dk.q, p.disk = dk.c;
+        else if (src >= 0) p = pick_for(i, j);
+        return ok;
+    }
+    // Slot i, whose rows below cp.q are holder src's (kv_make_room), becomes a conversation of its own: the tokens job j
+    // has in common with src's, and the snapshot at cp.q. As its only one that is its first (guard()), so it stays: where
+    // the two part is where the next sub-agent starts, or the parent goes on.
+    void take_fork(int i, int src, const CopyFrom& cp, const Job& j) {
+        const int K = F_->snapshots();
+        if (F_->copy_snap(src, cp.k, i, 0)) kind_[static_cast<size_t>(i * K)] = kind_[static_cast<size_t>(src * K + cp.k)];
+        Cached& c = cached_[static_cast<size_t>(i)];
+        c = Cached{};
+        c.ids.assign(j.ids.begin(), j.ids.begin() + cp.m);
+        c.salt = j.salt;
+        c.prompt = cp.q;
+        c.used = round_;
+        c.valid = c.fork = true;
+        ++cstats_.forks;
     }
 
     // A new request in slot i: from the slot's position, a snapshot, a copy of another slot's snapshot (lever 69), or
@@ -2548,7 +2878,7 @@ private:
                         c.valid && c.ahead ? (ahead ? " (an untaken read ahead)" : " (a read ahead)") : ""), std::fflush(stdout);
         }
         c.valid = false;
-        c.ahead = c.spare = false;
+        c.ahead = c.spare = c.fork = false;
         c.used = round_;
         l.end = p.end;
         l.reused = l.prefill_done = l.cut = p.r;
@@ -2630,7 +2960,9 @@ private:
         auto f = Forward::create(**w, **arena, fo, stream->get());
         if (!f) return ready.set_value(f.error().message);
         F_ = f->get();
-        kind_.assign(static_cast<size_t>(o_.slots * F_->snapshots()), kPoint);
+        kind_.assign(static_cast<size_t>(F_->holders() * F_->snapshots()), kPoint);
+        cached_.resize(static_cast<size_t>(F_->holders()));   // lever 31: the slots', then the shelves'
+        shelved_ = F_->holders() > o_.slots;
         end_.assign(static_cast<size_t>(o_.slots), KeptEnd{});
         // without them every sampled row is read whole (slow, not wrong): say so and go on. NIBBLER_SAMPLE_HOST=1: the
         // whole rows on purpose (the old path, to compare: with top_p = 1 both choose the same tokens)
@@ -2640,10 +2972,19 @@ private:
             std::printf("nano engine: no pinned memory for the sampler's candidates; sampled rows are read whole\n");
             (void)cudaGetLastError();
         }
+        if (o_.mtp_sample && qcand_.alloc(o_.slots) != cudaSuccess) {
+            std::printf("nano engine: no pinned memory for the drafts' candidates; mtp_sample is off\n");
+            (void)cudaGetLastError();
+            o_.mtp_sample = false;
+        }
         if (o_.experts_host && !po.experts_host) std::printf("nano engine: experts_host needs moe_sparse and expert_s2: off\n");
         if (const int he = (*w)->stats.host_experts; he > 0)
             std::printf("nano engine: experts_host: %d routed experts' codes (%.2f GiB) in pinned host memory, the least chosen first\n", he,
                         he * static_cast<double>(kExpertCodes) / 1073741824.0);
+        if (o_.experts_cache && !po.experts_cache) std::printf("nano engine: experts_cache needs experts_host: off\n");
+        if (const int cp = (*w)->stats.cache_places; cp > 0)
+            std::printf("nano engine: experts_cache: copies of up to %d of them (%.2f GiB) in the GPU memory, those in use\n", cp,
+                        cp * static_cast<double>(kExpertCodes) / 1073741824.0);
         std::string t4 = o_.trunk4 ? ", trunk4 " + trunk4_text(o_.trunk4) : std::string();
         if (o_.trunk4 && o_.trunk4_skip) t4 += " (blocks " + blocks_text(o_.trunk4_skip) + " left out)";
         if (o_.trunk4 && !o_.trunk4_file.empty())
@@ -2653,12 +2994,14 @@ private:
                                                                            : ", prompt_a8 (scale per 32 values, no tensor-map encoder: k8 tma off)")
                                              : "";
         if (o_.prompt_a8 > 0 && !o_.trunk8) std::printf("nano engine: prompt_a8 needs trunk8 (it runs K8 block linears): off\n");
+        if (o_.router8 && !o_.trunk8) std::printf("nano engine: router8 needs trunk8: off\n");
         if (o_.prompt_t4x2 && !o_.trunk4) std::printf("nano engine: prompt_t4x2 needs trunk4 (it runs NVFP4 block linears): off\n");
+        if (o_.prompt_dsa8 && !o_.kv8) std::printf("nano engine: prompt_dsa8 needs kv8 (it runs on the FP8 caches): off\n");
         const std::string h8 = !o_.head8 ? std::string() : fo.head_screen ? std::format(", head8 (screened, {} ids per row)", fo.head_screen) : ", head8";
-        std::printf("nano engine: %d blocks%s%s%s%s%s%s%s%s loaded in %.1f s, GPU arena %.2f GiB, %d slots, context %d (caches %zu bytes per token%s, "
+        std::printf("nano engine: %d blocks%s%s%s%s%s%s%s%s%s loaded in %.1f s, GPU arena %.2f GiB, %d slots, context %d (caches %zu bytes per token%s, "
                     "%.2f GiB), prompt chunk %d, mtp %d (hot ids %d, ring %d), copy %d%s, conversation cache %s (%d snapshots per slot, %.1f MB each; stride %d)\n",
-                    (*w)->end_block(), (*w)->complete() ? "" : " (truncated model)", o_.trunk8 ? ", trunk8" : "", a8, o_.prompt_moe4 ? ", prompt_moe4" : "", h8.c_str(), t4.c_str(),
-                    fo.prompt_t4x2 ? ", prompt_t4x2" : "", po.expert_s2 ? ", expert_s2" : "",
+                    (*w)->end_block(), (*w)->complete() ? "" : " (truncated model)", o_.trunk8 ? po.router8 ? ", trunk8, router8" : ", trunk8" : "", a8, o_.prompt_moe4 ? ", prompt_moe4" : "", h8.c_str(), t4.c_str(),
+                    fo.prompt_t4x2 ? fo.prompt_gdpc ? ", prompt_t4x2, prompt_gdpc" : ", prompt_t4x2" : fo.prompt_gdpc ? ", prompt_gdpc" : "", fo.prompt_dsa8 ? ", prompt_dsa8" : "", po.expert_s2 ? ", expert_s2" : "",
                     (*w)->stats.total_s, (*arena)->device_used() / 1073741824.0, o_.slots, o_.max_context, per_token, fo.kv8 ? (fo.moe_sparse ? ", kv8, moe_sparse" : ", kv8") : (fo.moe_sparse ? ", moe_sparse" : ""), cache_gib, o_.prompt_chunk, o_.mtp, F_->mtp_hot(), F_->hot_ring(), o_.copy,
                     wide_ == 128 ? " (wide 128)" : wide_ == 64 ? " (wide 64)" : "", o_.cache ? "on" : "off", fo.snapshots, Forward::snapshot_bytes(fo) / 1e6, o_.snap_stride);
         if (pooled_)
@@ -2666,6 +3009,9 @@ private:
                         "chunks of %zu MiB\n",
                         cache_gib, o_.slots, static_cast<unsigned long long>(fo.kv_pool_bytes / per_token), per_token, o_.max_context,
                         fo.max_context, KvPool::kChunk >> 20);
+        if (shelved_)
+            std::printf("nano engine: up to %d conversations in the pool, any slot goes on with any of them, forks share their beginning\n",
+                        F_->holders());
         if (corpus_)
             std::printf("nano engine: copy corpus %d MiB (%.1f MiB of host memory, up to %zu tokens of earlier requests' replies and prompt tails as "
                         "copy drafts for the others; requests with a cache_salt neither add nor read)\n",
@@ -2737,11 +3083,13 @@ private:
             for (size_t g = 0; g < got.size(); ++g) {   // in arrival order, each to the free slot it shares the most with
                 const std::shared_ptr<Job>& j = got[g];
                 Pick p;
-                const int i = choose_slot(*j, p);
+                int i = -1;
+                const bool seated = !shelved_ || seat(*j, i, p);   // lever 31: its conversation into the slot, and its memory
+                if (!shelved_) i = choose_slot(*j, p);
                 slots_[static_cast<size_t>(i)].job = j;
                 // kv_pool: the prompt's memory first; without it the job and those behind it wait at the queue's front
                 // (a job alone in an empty pool always fits: submit refused prompts longer than n_ctx)
-                if (pooled_ && !kv_admit(i, *j, p)) {
+                if (!seated || (pooled_ && !shelved_ && !kv_admit(i, *j, p))) {
                     slots_[static_cast<size_t>(i)].job = nullptr;
                     const bool alone = std::none_of(slots_.begin(), slots_.end(), [](const Slot& l) { return l.job != nullptr; });
                     if (alone) {   // nothing will free memory: say so rather than wait for ever
@@ -2913,17 +3261,19 @@ private:
                         const int i = who[k];
                         Slot& l = slots_[static_cast<size_t>(i)];
                         if (l.forced_left() == 0)
-                            avail_[k] = copy_propose(l, N > 0 ? drafts_[k * N] : -1, lim(i) - F_->pos(i) - 1, n_mtp, copy_buf_.data() + k * cw);
+                            avail_[k] = copy_propose(l, N > 0 ? first_choice(k, N) : -1, lim(i) - F_->pos(i) - 1, n_mtp, copy_buf_.data() + k * cw);
                     }
                     if (o_.copy > 0) choose_widths(who, Wc);
                 };
                 if (aut) depth_start(who, N);
                 const Clock::time_point d0 = Clock::now();
                 const long long cap0 = F_->graph_stats().captures;   // lever 86: captures before the draft and the step
+                const std::optional<DraftPick> pick = o_.mtp_sample && N > 0 ? std::optional<DraftPick>(draw_start(who, N)) : std::nullopt;
+                const DraftPick* pk = pick ? &*pick : nullptr;
                 bool ok = o_.mtp == 0 ||
                           static_cast<bool>(aut ? F_->draft(who, ids, N, drafts_, dprob_,
-                                                            [&](int s, int k, float p) { return depth_more(who, s, k, p, plan_copies); }, dmade_)
-                                                : F_->draft(who, ids, N, drafts_));
+                                                            [&](int s, int k, float p) { return depth_more(who, s, k, p, plan_copies); }, dmade_, pk)
+                                                : F_->draft(who, ids, N, drafts_, {}, {}, {}, pk));
                 const Clock::time_point d1 = Clock::now();
                 const long long cap1 = F_->graph_stats().captures;
                 lg_draft_ms = ms_between(d0, d1);
@@ -2931,12 +3281,14 @@ private:
                     for (size_t k = 0; k < ns; ++k) {
                         const Slot& l = slots_[static_cast<size_t>(who[k])];
                         o_.test_drafts(l.job->id, l.generated, std::span<int32_t>(drafts_.data() + k * N, static_cast<size_t>(N)));
+                        drawn_drop(k);
                     }
                 // ThinkControl: a slot with ids of the engine's own to come feeds them as its drafts (they are kept as
                 // its tokens, so they pass the check) and runs no copy window this round
                 for (size_t k = 0; ok && k < ns; ++k) {
                     const Slot& l = slots_[static_cast<size_t>(who[k])];
                     for (size_t q = 0; q < static_cast<size_t>(N) && q < l.forced_left(); ++q) drafts_[k * N + q] = l.fq[l.fq_at + q];
+                    if (l.forced_left() > 0) drawn_drop(k);
                 }
                 if (ok && aut) {
                     if (dpass_k_ < 0) plan_copies(1, 2);   // no callback ran (every slot at depth 1): the copies as with mtp 1
@@ -3022,6 +3374,12 @@ private:
         }
         if (steplog) std::fclose(steplog);
         if (rounds_log_) std::fclose(rounds_log_), rounds_log_ = nullptr;
+        if (auto cc = F_->expert_cache_counts(); cc && cc->used[0] + cc->used[1] > 0) {   // experts_cache: how often it had them
+            const auto pct = [](unsigned long long b, unsigned long long u) { return u ? 100.0 * static_cast<double>(b) / static_cast<double>(u) : 0.0; };
+            std::printf("nano engine: experts_cache: %.1f %% of the host experts written rows used were brought (%llu), %.1f %% of those "
+                        "prompt chunks used (%llu)\n",
+                        pct(cc->brought[0] + cc->in_place[0], cc->used[0]), cc->brought[0], pct(cc->brought[1] + cc->in_place[1], cc->used[1]), cc->brought[1]);
+        }
         // Stopping: the requests in the slots and in the queue end as cancelled.
         for (int i = 0; i < S; ++i)
             if (slots_[static_cast<size_t>(i)].job) finish(i, FinishReason::cancelled);
@@ -3041,6 +3399,7 @@ private:
         disk_save();   // lever 65: after the last callback, so nobody waits for it but the stop
         disk_close();
         cand_.release();
+        qcand_.release();
         F_ = nullptr;
     }
 
@@ -3058,14 +3417,16 @@ private:
     StatusSnapshot snap_;
     // launch thread only
     std::vector<Slot> slots_;
-    std::vector<Cached> cached_;
-    std::vector<uint8_t> kind_;   // [slots][snapshots]: what the entry holds (kPoint, kTail, kSys), while it holds one
+    std::vector<Cached> cached_;  // [holders]: the slots' (lever 31: and the shelves')
+    std::vector<uint8_t> kind_;   // [holders][snapshots]: what the entry holds (kPoint, kTail, kSys), while it holds one
     std::vector<KeptEnd> end_;    // [slots]: exact repeats, the end each slot's last read kept while it is valid
     std::unique_ptr<DiskStore> disk_;   // lever 65, with kv_disk_dir: the stored conversations
     uint8_t* stage_ = nullptr;          // its pinned staging buffer (disk_stage)
     size_t state_b_ = 0;                // a state's bytes (in the files padded to whole 4 KiB)
     CacheStatus cstats_;     // the cache's running counts (lookups, hits, evictions, snapshots taken)
     bool pooled_ = false;    // kv_pool: the caches are one pool (Forward::kv_grow / kv_shrink, the methods kv_*)
+    bool shelved_ = false;   // lever 31: conversations on shelves too (cached_ and kind_ hold the slots', then theirs)
+    int pin_ = -1;           // the holder a fork is being made of: nothing of its conversation goes meanwhile
     // NIBBLER_GRAPH_MEM=1 (development, as src/gpu's for the Qwen engine): one stderr line whenever the driver's
     // per-thread stack limit (cudaLimitStackSize: grown at a launch to the largest stack a kernel needs, for every
     // thread of the GPU at once, 72 KiB per byte) or the free GPU memory (graph captures, ...) changed by 16 MiB or
@@ -3104,6 +3465,12 @@ private:
     std::vector<float> row_ = std::vector<float>(kVocab);
     CandBuffers cand_;
     std::vector<unsigned char> cand_slot_;
+    // lever 18 (mtp_sample): the draft head's candidates (a row per slot), the round's drawn drafts [slots][dq_n_], their
+    // temperatures and candidate bounds
+    CandBuffers qcand_;
+    std::vector<DraftQ> dq_;
+    size_t dq_n_ = 0;
+    std::vector<float> dT_, drel_;
     std::vector<int32_t> greedy_, ids_, drafts_;
     std::vector<TokenInfo> infos_;
     CallTrack place_;                                 // choose_and_emit: a slot's place stepped over its round's tokens
@@ -3172,8 +3539,7 @@ private:
     FILE* rounds_log_ = nullptr;   // NIBBLER_NANO_ROUNDS: a line per writing slot and round
     // choose_slot: a takeover's loss counts this many times against its reuse (EngineOptions::slot_keep, < 0:
     // NIBBLER_NANO_SLOT_PICK, else kSlotKeep; 0: the earlier rule). NIBBLER_NANO_SLOT_TRACE: a line per request
-    const int slot_keep_ = o_.slot_keep >= 0 ? o_.slot_keep
-                           : std::getenv("NIBBLER_NANO_SLOT_PICK") ? std::max(0, std::atoi(std::getenv("NIBBLER_NANO_SLOT_PICK"))) : kSlotKeep;
+    const int slot_keep_ = slot_keep_of(o_);
     const bool slot_trace_ = std::getenv("NIBBLER_NANO_SLOT_TRACE") != nullptr;
     // lever 54: the read order (EngineOptions::read_order; round robin with NIBBLER_NANO_READ_ORDER=rr), prompt rows
     // read in all (the ranks' clock)
@@ -3253,6 +3619,7 @@ Result<StartPlan> plan_start(const EngineOptions& options, const FitMemory& m) {
     p.pinned = sf->plan.pinned_bytes();
     p.pinned_tables = sf->plan.mapped_bytes();
     if (sf->plan.r_hcodes != Plan::kNone) p.pinned_experts = sf->plan.regions[sf->plan.r_hcodes].bytes;
+    if (sf->plan.r_cache != Plan::kNone) p.expert_cache = sf->plan.regions[sf->plan.r_cache].bytes;
     const auto need = [&](int ctx) {
         ForwardOptions t = fo;
         t.max_context = ctx;

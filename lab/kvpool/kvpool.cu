@@ -1,7 +1,8 @@
 // kvpool.cu - what a KV pool shared by all slots would cost the attention kernels (Nano levers 20 / 33): reads of the
 // indexer keys and gathers of K|V rows through a page table against contiguous per-slot rows, and the alternative
 // that keeps the kernels as they are - per-slot address ranges reserved once and backed on demand (CUDA virtual memory
-// management): whether a range that large can be reserved, what a map and an unmap cost, how fast mapped memory reads.
+// management): whether a range that large can be reserved, what a map and an unmap cost, how fast mapped memory reads,
+// and (lever 31, part "alias") the same chunk at two addresses, which conversations that begin the same share.
 // Driver calls through the runtime's entry points, as the engine would make them. Run through tools\gpu.ps1.
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -381,6 +382,103 @@ int vmm_part(double reserve_gib) {
     return bad;
 }
 
+// ---------------------------------------------------------------- one chunk at two addresses (lever 31)
+// What a prefix shared by several conversations needs: the same physical chunk mapped under two ranges, written through
+// one, read through the other after the write ended (stream order); the bytes stay when one of the two is unmapped;
+// what the maps cost against copies of the same bytes, an unmap of a whole run in one call against chunk by chunk, and
+// the read speed through the second address.
+int alias_part(double reserve_gib) {
+    Vmm v;
+    if (!v.ok) return std::printf("WRONG: no virtual memory management entry points\n"), 1;
+    const CUmemAllocationProp prop = dev_prop();
+    size_t g = 0;
+    if (v.gran(&g, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS) return 1;
+    int bad = 0;
+    for (double gib : {reserve_gib, 4 * reserve_gib}) {
+        CUdeviceptr va = 0;
+        const size_t bytes = static_cast<size_t>(gib * 1073741824.0) / g * g;
+        const double t0 = now_us();
+        const CUresult r = v.reserve(&va, bytes, g, 0, 0);
+        const double t1 = now_us();
+        std::printf("RESULT reserve %.0f GiB of addresses: %s in %.1f us\n", gib, r == CUDA_SUCCESS ? "ok" : "FAILED", t1 - t0);
+        if (r == CUDA_SUCCESS) v.addr_free(va, bytes);
+    }
+    constexpr size_t kN = 256;   // chunks: 512 MiB
+    CUdeviceptr a = 0, b = 0;
+    if (v.reserve(&a, kN * g, g, 0, 0) != CUDA_SUCCESS || v.reserve(&b, kN * g, g, 0, 0) != CUDA_SUCCESS) return 1;
+    std::vector<CUmemGenericAllocationHandle> h(kN, 0);
+    for (auto& x : h)
+        if (v.create(&x, g, &prop, 0) != CUDA_SUCCESS) return std::printf("WRONG: create\n"), 1;
+    CUmemAccessDesc acc{};
+    acc.location = prop.location;
+    acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    // chunks first .. first + n - 1 of a range onto the handles, one access call for the run (KvPool::map_run)
+    auto map_run = [&](CUdeviceptr base, size_t n) {
+        for (size_t c = 0; c < n; ++c)
+            if (v.map(base + c * g, g, 0, h[c], 0) != CUDA_SUCCESS) return false;
+        return v.access(base, n * g, &acc, 1) == CUDA_SUCCESS;
+    };
+    unsigned* scratch = nullptr;
+    CK(cudaMalloc(&scratch, 64));
+    double t = now_us();
+    if (!map_run(a, kN)) return std::printf("WRONG: the first map\n"), 1;
+    std::printf("RESULT map of %zu existing chunks, one access call: %.1f us a chunk\n", kN, (now_us() - t) / kN);
+    t = now_us();
+    if (!map_run(b, kN)) return std::printf("WRONG: the same chunks at a second address: refused\n"), 1;
+    std::printf("RESULT the same chunks at a second address: %.1f us a chunk\n", (now_us() - t) / kN);
+    // written through a, read through b; then through b, read through a
+    auto host = std::vector<uint8_t>(g);
+    auto reads = [&](CUdeviceptr base, uint8_t want, const char* what) {
+        for (size_t c : {size_t{0}, kN / 2, kN - 1}) {
+            CK(cudaMemcpyAsync(host.data(), reinterpret_cast<void*>(base + c * g), g, cudaMemcpyDeviceToHost, nullptr));
+            CK(cudaStreamSynchronize(nullptr));
+            for (uint8_t x : host)
+                if (x != want) return std::printf("WRONG: %s: chunk %zu reads %02x, not %02x\n", what, c, x, want), void(++bad);
+        }
+        std::printf("ok     %s\n", what);
+    };
+    CK(cudaMemsetAsync(reinterpret_cast<void*>(a), 0x31, kN * g, nullptr));
+    reads(b, 0x31, "written at the first address, read at the second");
+    CK(cudaMemsetAsync(reinterpret_cast<void*>(b), 0x5C, kN * g, nullptr));
+    reads(a, 0x5C, "written at the second address, read at the first");
+    std::printf("read at the first, then at the second address:\n");
+    lab::raw_read(reinterpret_cast<void*>(a), kN * g, scratch);
+    lab::raw_read(reinterpret_cast<void*>(b), kN * g, scratch);
+    // a run in one unmap call, then chunk by chunk
+    CK(cudaDeviceSynchronize());
+    t = now_us();
+    const CUresult whole = v.unmap(b, kN * g);
+    std::printf("RESULT unmap of the run of %zu chunks in one call: %s, %.1f us a chunk\n", kN, whole == CUDA_SUCCESS ? "ok" : "REFUSED",
+                (now_us() - t) / kN);
+    if (whole != CUDA_SUCCESS) (void)cudaGetLastError();
+    reads(a, 0x5C, "the first address after the second was unmapped");
+    if (whole == CUDA_SUCCESS && !map_run(b, kN)) return std::printf("WRONG: mapping again\n"), 1;
+    t = now_us();
+    for (size_t c = 0; c < kN; ++c)
+        if (v.unmap(b + c * g, g) != CUDA_SUCCESS) ++bad;
+    std::printf("RESULT unmap chunk by chunk, no release: %.1f us a chunk\n", (now_us() - t) / kN);
+    // runs of 4 and 32 chunks (a conversation's rows in one layer)
+    for (size_t run : {size_t{4}, size_t{32}}) {
+        if (!map_run(b, kN)) return 1;
+        t = now_us();
+        for (size_t c = 0; c < kN; c += run)
+            if (v.unmap(b + c * g, run * g) != CUDA_SUCCESS) ++bad;
+        std::printf("RESULT unmap in runs of %zu chunks: %.1f us a chunk\n", run, (now_us() - t) / kN);
+    }
+    // the copy the maps stand against: the same bytes, device to device
+    void* d = nullptr;
+    CK(cudaMalloc(&d, kN * g));
+    lab::report("copy of 512 MiB, device to device", static_cast<double>(kN * g),
+                lab::time_gpu([&] { CK(cudaMemcpyAsync(d, reinterpret_cast<void*>(a), kN * g, cudaMemcpyDeviceToDevice, nullptr)); }, 5));
+    CK(cudaFree(d));
+    v.unmap(a, kN * g);
+    for (auto x : h) v.release(x);
+    v.addr_free(a, kN * g);
+    v.addr_free(b, kN * g);
+    CK(cudaFree(scratch));
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -390,6 +488,7 @@ int main(int argc, char** argv) {
     int bad = 0;
     if (std::strcmp(what, "page") == 0 || std::strcmp(what, "all") == 0) bad += page_part();
     if (std::strcmp(what, "vmm") == 0 || std::strcmp(what, "all") == 0) bad += vmm_part(gib);
+    if (std::strcmp(what, "alias") == 0 || std::strcmp(what, "all") == 0) bad += alias_part(gib);
     std::printf("%s\n", bad ? "FAIL" : "OK");
     return bad ? 1 : 0;
 }

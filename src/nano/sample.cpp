@@ -15,6 +15,20 @@ bool before(const std::pair<float, int32_t>& a, const std::pair<float, int32_t>&
     return a.first > b.first || (a.first == b.first && a.second < b.second);
 }
 
+// Sampled drafts: draws of their own beside the token's draw (the seed itself): the test of a draft, the token in place
+// of a refused one, the draft's (one per depth). Independent of each other, so a draft tells nothing about its test.
+uint64_t stream_seed(uint64_t seed, uint64_t stream) {
+    uint64_t z = seed ^ (stream * 0xD6E8FEB86659FD93ull);
+    z = (z ^ (z >> 32)) * 0xD6E8FEB86659FD93ull;
+    z = (z ^ (z >> 32)) * 0xD6E8FEB86659FD93ull;
+    return z ^ (z >> 32);
+}
+constexpr uint64_t kStreamTest = 1, kStreamRest = 2, kStreamDraft = 3;
+
+// q = the head's row at the request's temperature / kDraftSharp, down to kDraftMinP of its largest. Measured on the rows
+// of 2,548 positions of sampled text (README): sum min(p, q) is flat from 1.1 to 1.5 and from 0 to 0.05.
+constexpr float kDraftSharp = 1.2f, kDraftMinP = 0.005f;
+
 }  // namespace
 
 double Sampler::uniform(uint64_t seed, uint32_t position) {
@@ -25,7 +39,12 @@ double Sampler::uniform(uint64_t seed, uint32_t position) {
     return static_cast<double>(z >> 11) * (1.0 / 9007199254740992.0);
 }
 
-int32_t Sampler::choose(std::span<const float> logits, const SampleParams& p, std::span<const int32_t> history, uint32_t position) {
+double DraftQ::at(int32_t id) const {
+    const auto it = std::lower_bound(q.begin(), q.end(), id, [](const std::pair<int32_t, double>& a, int32_t b) { return a.first < b; });
+    return it != q.end() && it->first == id ? it->second : 0.0;
+}
+
+int32_t Sampler::choose(std::span<const float> logits, const SampleParams& p, std::span<const int32_t> history, uint32_t position, const DraftQ* q) {
     const int V = static_cast<int>(logits.size());
     std::span<const float> l = logits;
     if (p.penalized() && !history.empty()) {
@@ -49,18 +68,43 @@ int32_t Sampler::choose(std::span<const float> logits, const SampleParams& p, st
     c_.clear();
     for (int i = 0; i < V; ++i)
         if (l[static_cast<size_t>(i)] >= floor) c_.emplace_back(l[static_cast<size_t>(i)], i);
-    return draw(m, p, position, -1.0);
+    return draw(m, p, position, -1.0, q);
 }
 
 int32_t Sampler::choose_from(std::span<const float> vals, std::span<const int32_t> ids, float max, double sum_all,
-                             const SampleParams& p, uint32_t position) {
+                             const SampleParams& p, uint32_t position, const DraftQ* q) {
     c_.clear();
     for (size_t i = 0; i < vals.size() && i < ids.size(); ++i) c_.emplace_back(vals[i], ids[i]);
-    return draw(max, p, position, sum_all);
+    return draw(max, p, position, sum_all, q);
+}
+
+float Sampler::draft_rel(const SampleParams& p) {
+    return p.temperature / kDraftSharp * (std::log(std::max(kDraftMinP, p.min_p)) - 1e-3f);
+}
+
+int32_t Sampler::draft(std::span<const float> vals, std::span<const int32_t> ids, float max, const SampleParams& p, uint32_t position, int depth, DraftQ& q) {
+    c_.clear();
+    for (size_t i = 0; i < vals.size() && i < ids.size(); ++i) c_.emplace_back(vals[i], ids[i]);
+    SampleParams h = p;
+    h.temperature = p.temperature / kDraftSharp;
+    h.min_p = std::max(kDraftMinP, p.min_p);
+    double tot = 0;
+    const size_t keep = shape(max, h, -1.0, tot);
+    q.position = position, q.top = c_[0].second, q.token = c_[keep - 1].second;
+    q.q.clear();
+    double u = uniform(stream_seed(p.seed, kStreamDraft + static_cast<uint64_t>(depth)), position) * tot;
+    bool drawn = false;
+    for (size_t i = 0; i < keep; ++i) {
+        q.q.emplace_back(c_[i].second, c_[i].first / tot);
+        u -= c_[i].first;
+        if (!drawn && u < 0) q.token = c_[i].second, drawn = true;
+    }
+    std::sort(q.q.begin(), q.q.end());
+    return q.token;
 }
 
 // c_ holds the candidates (raw logits, any order); m is the row's maximum.
-int32_t Sampler::draw(float m, const SampleParams& p, uint32_t position, double sum_all) {
+size_t Sampler::shape(float m, const SampleParams& p, double sum_all, double& tot) {
     const float T = p.temperature;
     const size_t k = p.top_k > 0 ? std::min(c_.size(), static_cast<size_t>(p.top_k)) : c_.size();
     if (k < c_.size()) {
@@ -84,8 +128,33 @@ int32_t Sampler::draw(float m, const SampleParams& p, uint32_t position, double 
     }
     if (p.min_p > 0.0f)
         while (keep > 1 && c_[keep - 1].first < p.min_p * c_[0].first) --keep;
-    double tot = 0;
+    tot = 0;
     for (size_t i = 0; i < keep; ++i) tot += c_[i].first;
+    return keep;
+}
+
+int32_t Sampler::draw(float m, const SampleParams& p, uint32_t position, double sum_all, const DraftQ* q) {
+    double tot = 0;
+    const size_t keep = shape(m, p, sum_all, tot);
+    if (q) {
+        double pd = 0;
+        for (size_t i = 0; i < keep; ++i)
+            if (c_[i].second == q->token) pd = c_[i].first / tot;
+        if (uniform(stream_seed(p.seed, kStreamTest), position) * q->at(q->token) < pd) return q->token;
+        // refused, so p(d) < q(d) and d has nothing left: what p has over q, and it is not empty
+        double left = 0;
+        for (size_t i = 0; i < keep; ++i) left += std::max(0.0, c_[i].first / tot - q->at(c_[i].second));
+        double v = uniform(stream_seed(p.seed, kStreamRest), position) * left;
+        int32_t id = c_[0].second;
+        for (size_t i = 0; i < keep; ++i) {
+            const double r = c_[i].first / tot - q->at(c_[i].second);
+            if (r <= 0) continue;
+            id = c_[i].second;
+            v -= r;
+            if (v < 0) break;
+        }
+        return id;
+    }
     double u = uniform(p.seed, position) * tot;
     for (size_t i = 0; i < keep; ++i) {
         u -= c_[i].first;

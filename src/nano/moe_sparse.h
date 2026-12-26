@@ -54,7 +54,8 @@ void experts_w2_place_warm();
 cudaError_t experts_w2_units16(const ExpertSet& e, const MoeGroup& g, int max_tiles, const uint16_t* h, uint16_t* y16, cudaStream_t s);
 // Prompt chunks with prompt_moe4: the same products on A4 rows of h (moe_prompt.h experts_w1_grouped_a4q: hq [slot]
 // [kA4H], unit kA4UnitH) on kind::mxf4nvf4, the nibbles transposed from the unit-major codes in registers. The mma
-// sequence of experts_grouped_fused_a4's w2 jobs, so its sums (not decode's).
-cudaError_t experts_w2_units_a4(const ExpertSet& e, const MoeGroup& g, int max_tiles, const uint8_t* hq, uint16_t* y16, cudaStream_t s);
+// sequence of experts_grouped_fused_a4's w2 jobs, so its sums (not decode's), on column tiles of 128
+// pairs (levers 58, 102).
+cudaError_t experts_w2_units_a4(const ExpertSet& e, const MoeGroup& g, int npairs, const uint8_t* hq, uint16_t* y16, cudaStream_t s);
 
 }  // namespace fp4::nano::k

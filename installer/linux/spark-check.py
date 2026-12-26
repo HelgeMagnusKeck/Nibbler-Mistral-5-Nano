@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # spark-check.py - the first-run check for a DGX Spark (docs/linux-spark-tests.md): asks a running Nibbler for text, a
-# picture, a long read and four answers at once, notes a kernel setting of this machine, and prints a report to paste
+# picture, forced tool calls, a long read and four answers at once, notes a kernel setting of this machine, and prints a report to paste
 # back. Python's standard library only.
 #   python3 -I spark-check.py [--port 8085] [--api-key KEY] [--out report.json] [--quick]
 import argparse, base64, json, random, struct, sys, threading, time, urllib.error, urllib.request, zlib
@@ -168,6 +168,36 @@ named = all(w in low for w in ("red", "blue", "circle")) and ("square" in low or
 report["picture"] = {"prompt_tokens": u.get("prompt_tokens"), "prompt_ms": t.get("prompt_ms"), "answer": text}
 check("picture", named, "%s prompt tokens in %.0f ms: %s" % (u.get("prompt_tokens"), t.get("prompt_ms") or 0,
                                                             text.replace("\n", " ")[:100]))
+
+# ---- Forced tool calls ----------------------------------------------------------------------------------------------
+# Short prompts of several lengths, read cold: a wrong first token is easy to miss in plain text, here it breaks the
+# arguments (a DGX Spark showed it with server 0.4.16)
+want = 'first = 1\nprint("}")\nlast = 3'
+tool = {"type": "function", "function": {"name": "save_text", "description": "Stores a text exactly as given.",
+        "parameters": {"type": "object", "properties": {"content": {"type": "string"}}, "required": ["content"],
+                       "additionalProperties": False}}}
+wrong, sizes = [], []
+for words in (0, 20, 60, 120, 240, 330):
+    filler = " ".join("item%d" % i for i in range(words))
+    ask = ("Ignore this list: %s\n\n" % filler if words else "") + \
+        "Call save_text once. Its content must be exactly these three lines, without a line break at the end:\n" + want
+    body = {"messages": [{"role": "user", "content": ask}], "max_tokens": 256, "temperature": 0, "seed": 42,
+            "cache_prompt": False, "tools": [tool], "tool_choice": {"type": "function", "function": {"name": "save_text"}}}
+    status, payload = http("POST", "/v1/chat/completions", body)
+    got = ""
+    try:
+        d = json.loads(payload)
+        sizes.append(d.get("usage", {}).get("prompt_tokens"))
+        calls = d["choices"][0]["message"].get("tool_calls") or []
+        got = calls[0]["function"]["arguments"] if calls else "no call"
+        good = len(calls) == 1 and calls[0]["function"]["name"] == "save_text" and json.loads(got) == {"content": want}
+    except (ValueError, KeyError, IndexError, TypeError):
+        good = False
+    if not good:
+        wrong.append({"prompt_tokens": sizes[-1] if sizes else None, "status": status, "arguments": got[:300]})
+report["forced_calls"] = {"prompt_tokens": sizes, "wrong": wrong}
+check("forced tool calls", not wrong, "%d of 6 right, prompts of %s tokens%s" % (
+    6 - len(wrong), ", ".join(str(s) for s in sizes), "" if not wrong else "; the first wrong one: %r" % wrong[0]["arguments"][:80]))
 
 # ---- Reading: 4K and 32K tokens -------------------------------------------------------------------------------------
 for k in ([4] if args.quick else [4, 32]):

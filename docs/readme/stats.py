@@ -1,16 +1,13 @@
 # Writes this fork's README scoreboard (stats.svg): one picture of flat tiles on the banner's dark band, the layout of
 # Nibbler's. On top what it runs (model, the two machines, memory), then the best numbers of the latest speed test, each
 # keyed by its series colour as on the dashboard (writing blue, reading orange), and at the bottom the model and its
-# quality against the BF16 reference. The numbers: the best of the user's app runs (src/nano/README.md "Speed in the
-# Nibbler app") of server 0.4.8 with start-nano.ps1 -Best, of the 0.4.11 release package (8 at once 332), of the
-# 0.4.13 one with the App's options (32 at once 531 on a server with 32 slots) and of 0.4.13 with the App's fastest
-# options (2026-12-24: the 4-bit trunk with the published side file, mtp 3 with mtp-auto, wide copy rounds 128, 8 slots:
-# rewriting 406.5, editing 224.3, new code 117.4-121.6, prefill 6,281 at 8K and 5,038 at 128K, the mean of the 15
-# writing tests 167.0, prose 144.9) and of 0.4.14's development build (pr-nano-1 6d79045) with the App's
-# fastest options and --kv-pool, 7 slots (2026-12-24: rewriting 452.3, editing 245.4, new code 128.7-134.0, prefill 5,102
-# at 128K, the mean of the 15 writing tests 185.6, prose 144.9), nano_kl of -Best's trunk with kv8 ("Which groups in 4 bits"; the same trunk4
-# groups and side file), the context that 0.4.13 run's server reported at 8 slots (pictures on). Change them here and run it again
-# (python docs/readme/stats.py docs/readme/stats.svg).
+# quality against the BF16 reference. The numbers: the best of two of the user's app runs (src/nano/README.md "Speed in the
+# Nibbler app"), both with the App's fastest options and --kv-pool: 0.4.14's code (pr-nano-1 6d79045, 7 slots,
+# 2026-12-24: editing 245.4, new code 128.7-134.0, the mean of the 15 writing tests 185.6, prose 144.9) and 0.4.17 with
+# its new options on too (8 and 32 slots, 2026-12-26: rewriting 478.6, 32 at once 615, 8 at once 361, prefill 6,966 at 8K
+# and 5,640 at 128K); nano_kl of -Best's trunk with kv8 ("Which groups in 4 bits"; the same trunk4 groups and side file,
+# without 0.4.17's new options), the context that 0.4.13 with the App's fastest options reported at 8 slots (pictures
+# on, no --kv-pool). Change them here and run it again (python docs/readme/stats.py docs/readme/stats.svg).
 import sys
 from xml.sax.saxutils import escape
 
@@ -22,15 +19,15 @@ INFO = [  # big text, small text after it, what, detail
     ("64", "GB", "GPU memory share it needs", "61.4 GiB in use with -Best"),
 ]
 TILES = [  # big number, unit, what, detail, series
-    ("452", "tok/s", "rewriting a C++ file", "89 % of the drafts taken", "write"),
+    ("479", "tok/s", "rewriting a C++ file", "85 % of the drafts taken", "write"),
     ("245", "tok/s", "editing a file like an agent", "copy drafts from the prompt", "write"),
     ("134", "tok/s", "writing new code, one request", "MTP drafts, 128.7-134.0 in 3 tests", "write"),
-    ("531", "tok/s", "32 requests at once, in total", "332 with 8, 42 tok/s each", "write"),
-    ("6,281", "tok/s", "prefill, reading a prompt", "5,102 tok/s at 128K tokens", "read"),
+    ("615", "tok/s", "32 requests at once, in total", "361 with 8, 48 tok/s each", "write"),
+    ("6,966", "tok/s", "prefill, reading a prompt", "5,640 tok/s at 128K tokens", "read"),
     ("186", "tok/s", "mean speed of 15 writing tests", "prose: 145, mean of 6", "write"),
 ]
 MODEL = ("THE MODEL IT RUNS", "mistralai/NemoChonk-Nano-95B-A7B",   # its Hugging Face name ends in -Preview
-         "Mistral 5 Ecosystem Open-Weight License · best of 0.4.8, 0.4.11, 0.4.13 and a dev build, Surface Laptop Ultra")
+         "Mistral 5 Ecosystem Open-Weight License · best of 0.4.14 and 0.4.17, Surface Laptop Ultra")
 SCORES = [("0.0098", "KL vs BF16, nats", "same top token 96.5 %"), ("221K", "context x 8 slots", "221,184 tokens each")]
 SERIES = {"write": "#338ced", "read": "#e76624"}   # src/server/dashboard.html --write, --read
 ACCENT, NEUTRAL = "#e5b43c", "#9c9c9c"

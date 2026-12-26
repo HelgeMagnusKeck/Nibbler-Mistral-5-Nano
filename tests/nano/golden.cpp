@@ -131,6 +131,7 @@ int run(int argc, char** argv) {
         else if (a == "--step") step = std::atoi(argv[++i]) != 0;
         else if (a == "--timed") timed = std::atoi(argv[++i]);
         else if (a == "--trunk8") po.trunk8 = std::atoi(argv[++i]) != 0;
+        else if (a == "--router8") po.router8 = std::atoi(argv[++i]) != 0;   // with --trunk8 1
         else if (a == "--head8") po.head8 = std::atoi(argv[++i]) != 0;
         else if (a == "--trunk4") {
             const int g = nano::parse_trunk4(argv[++i]);

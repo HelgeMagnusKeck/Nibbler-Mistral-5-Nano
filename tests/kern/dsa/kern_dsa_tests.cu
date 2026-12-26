@@ -3,13 +3,14 @@
 // dense up to 2,048 tokens, decode == prompt bit for bit, FP8 KV, long prompt rows (selection without stored scores, up
 // to 400,000 positions; a tie at score 0 far wider than a candidate list; rows with heavily overlapping selections),
 // the FP8 mma with swapped operands, append without queries (L.iq null: the caches only; the long fills use it), the
-// W8A8 group codes (q8) and the A4 rows (a4) of the output against kern/prod's quantizers, then decode timings at 32K and
-// 128K context and prompt timings.
-//   kern_dsa_tests [check] [speed] [pspeed [T=n] [C=ctx] [Q=noise] [Z=1] [X=cap] [P=rows] [K=8|16]] [prof]   (none
+// W8A8 group codes (q8) and the A4 rows (a4) of the output against kern/prod's quantizers, the 8-bit prompt attention
+// (att8) against an FP64 model of its rule, then decode timings at 32K and 128K context and prompt timings.
+//   kern_dsa_tests [check] [speed] [pspeed [T=n] [C=ctx] [Q=noise] [Z=1] [X=cap] [P=rows] [K=8|16] [A=1]] [prof]   (none
 //   named: check + speed; pspeed Q: correlated selections, one indexer query for all rows + noise x a per-row one; Z=1:
 //   every row's top 2048 a tie at score 0; X: the launches' ctx_cap, P: rows per launch (the engine's form: its whole
-//   context as ctx_cap, a chunk in pieces), K: one KV format, R=T,C,X,P[,S] (repeatable): several such runs in one
-//   process, S=1 on carve_prompt's scratch (the engine's prompt scratch since lever 26); prof: decodes at 128K for
+//   context as ctx_cap, a chunk in pieces), K: one KV format, A=1: the 8-bit attention (att8, fp8 KV), R=T,C,X,P[,S[,A]]
+//   (repeatable): several such runs in one process, S=1 on carve_prompt's scratch (the engine's prompt scratch since
+//   lever 26); prof: decodes at 128K for
 //   Nsight Compute).
 //   Exit 0 only if every check passed.
 #include <cuda_bf16.h>
@@ -619,6 +620,136 @@ void report(const char* what, const Acc& A) {
         check(A.att_dense < 2e-5, "%s: dense attention (pos < 2048) vs FP64, max error %.2e", what, A.att_dense);
 }
 
+// Layer::att8 (attend8_kernel) for the launch of rows p0 .. p1 - 1 of a sequence whose fp8 caches hold 0 .. p1 - 1: the
+// rows of `keep` against an FP64 model of its rule (dsa.h: queries and softmax weights rounded to e4m3, chunks of 32
+// keys, the units of the weights growing with them), their distance from the exact form's rows, the same bits in
+// launches of their own (1 row; the last 7), and its q8 and a4 outputs against kern/prod's quantizers of its out16.
+// dead: this position's row is skipped (pos -1).
+void check_att8(Dev& D, const Seq& q, int p0, int p1, const std::vector<int>& keep, int dead = -1) {
+    const int n = p1 - p0;
+    std::vector<GenRow> g(n);
+    for (int i = 0; i < n; ++i) g[i] = gen_row(q, p0 + i);
+    gen(D, g);
+    CK(cudaStreamSynchronize(D.s));
+    for (int i = 0; i < n; ++i) D.rows[i] = Row{q.base, p0 + i == dead ? -1 : p0 + i};
+    const size_t nq = (size_t)n * kQ;
+    auto launch_rows = [&](bool att8, int r0, int m, auto&& set) {   // rows r0 .. r0 + m - 1 into the outputs' rows 0 ..
+        Layer L = make_layer(D, KvFmt::fp8, Fmt::f32, D.sp);
+        L.att8 = att8;
+        L.q = static_cast<const float*>(L.q) + (size_t)r0 * L.ld_q, L.k = static_cast<const float*>(L.k) + (size_t)r0 * L.ld_k;
+        L.v = static_cast<const float*>(L.v) + (size_t)r0 * L.ld_v, L.ik = static_cast<const float*>(L.ik) + (size_t)r0 * L.ld_ik;
+        L.iq = static_cast<const float*>(L.iq) + (size_t)r0 * L.ld_iq, L.iw = static_cast<const float*>(L.iw) + (size_t)r0 * L.ld_iw;
+        set(L);
+        CK(cudaMemsetAsync(D.out, 0xFF, nq * 4, D.s));
+        CK(prompt(L, D.rows_d + r0, m, p1, D.s));
+        CK(cudaStreamSynchronize(D.s));
+        CK(cudaGetLastError());
+    };
+    const auto as_is = [](Layer&) {};
+    launch_rows(false, 0, n, as_is);
+    const std::vector<float> exact = down(D.out, nq);
+    launch_rows(true, 0, n, as_is);
+    const std::vector<float> got = down(D.out, nq);
+    const std::vector<int32_t> sel = down(D.sp.sel, (size_t)n * kTopK);
+    const HostCache H = fetch(D, q, p1, KvFmt::fp8);
+    auto code = [&](int p, int half, int i) { return (double)e4m3_val(H.kv[(size_t)p * kKvRow8 + 256 * half + i]); };
+    auto scale = [&](int p, int k) {
+        float f;
+        std::memcpy(&f, &H.kv[(size_t)p * kKvRow8 + 512 + 4 * k], 4);
+        return (double)f;
+    };
+    double worst = 0, l2 = 0, l2max = 0;
+    for (const int pos : keep) {
+        const int r = pos - p0, len = std::min(pos + 1, kTopK);
+        auto key = [&](int i) { return pos >= kTopK ? sel[(size_t)r * kTopK + i] : i; };
+        const std::vector<float> in = down(D.inf + (size_t)r * kLdIn + kOffQ, kQ);
+        double big = 0, err = 0, num = 0, den = 0;
+        for (int h = 0; h < kHeads; ++h) {
+            double qc[256];
+            float am = 0;
+            for (int i = 0; i < 256; ++i) am = std::max(am, std::fabs(in[h * 256 + i]));
+            const float qs = am > 0 ? pow2_scale(am) : 1.0f;
+            for (int i = 0; i < 256; ++i) qc[i] = (double)e4m3_val(e4m3_enc(in[h * 256 + i] / qs)) * qs;
+            double M = -1e30, l = 0, U[2] = {0, 0}, O[256] = {};
+            for (int c = 0; c * 32 < len; ++c) {
+                double sc[32], mx = -1e30, uc[2] = {0, 0};
+                const int m = std::min(32, len - c * 32);
+                for (int j = 0; j < 32; ++j) {   // a chunk's missing keys: position 0's scales count for the unit
+                    const int k = j < m ? key(c * 32 + j) : 0;
+                    uc[0] = std::max(uc[0], scale(k, 2)), uc[1] = std::max(uc[1], scale(k, 3));
+                    if (j >= m) continue;
+                    double a = 0, b = 0;
+                    for (int i = 0; i < 128; ++i) a += qc[i] * code(k, 0, i), b += qc[128 + i] * code(k, 0, 128 + i);
+                    sc[j] = (a * scale(k, 0) + b * scale(k, 1)) / 16 * 1.4426950408889634;
+                    mx = std::max(mx, sc[j]);
+                }
+                const double mn = std::max(M, mx), al = std::exp2(M - mn);
+                const double un[2] = {std::max(U[0], uc[0]), std::max(U[1], uc[1])};
+                for (int i = 0; i < 256; ++i) O[i] *= al * U[i >> 7] / un[i >> 7];
+                l *= al, M = mn, U[0] = un[0], U[1] = un[1];
+                for (int j = 0; j < m; ++j) {
+                    const int k = key(c * 32 + j);
+                    const double pr = std::exp2(sc[j] - M);
+                    l += pr;
+                    for (int hf = 0; hf < 2; ++hf) {
+                        const double pc = e4m3_val(e4m3_enc((float)(pr * scale(k, 2 + hf) / U[hf] * 256)));
+                        if (pc != 0)
+                            for (int i = 128 * hf; i < 128 * hf + 128; ++i) O[i] += pc * code(k, 1, i);
+                    }
+                }
+            }
+            for (int i = 0; i < 256; ++i) {
+                const double o = O[i] * U[i >> 7] / 256 / l;
+                const double d = got[(size_t)r * kQ + h * 256 + i], x = exact[(size_t)r * kQ + h * 256 + i];
+                big = std::max(big, std::fabs(o)), err = std::max(err, std::fabs(o - d));
+                num += (d - x) * (d - x), den += x * x;
+            }
+        }
+        worst = std::max(worst, err / big);
+        l2 += std::sqrt(num / den) / (double)keep.size(), l2max = std::max(l2max, std::sqrt(num / den));
+    }
+    check(worst < 1e-3, "%s: att8, rows %d..%d: the FP64 model of its rule, max error %.2e of the row's largest |o|; from the exact "
+          "form: relative l2 %.3f mean, %.3f worst", q.name, p0, p1 - 1, worst, l2, l2max);
+    if (dead >= 0) {
+        bool untouched = true;
+        for (int c = 0; c < kQ; ++c) untouched = untouched && std::isnan(got[(size_t)(dead - p0) * kQ + c]);
+        check(untouched, "%s: att8, the skipped row %d untouched", q.name, dead);
+    }
+    // The same bits in other launches: every row of `keep` alone, the last 7 rows together (the exact form splits there).
+    bool alone = true;
+    auto same_as_got = [&](int r0, int m) {
+        const std::vector<float> o = down(D.out, (size_t)m * kQ);
+        return std::memcmp(o.data(), &got[(size_t)r0 * kQ], o.size() * 4) == 0;
+    };
+    for (const int pos : keep) {
+        launch_rows(true, pos - p0, 1, as_is);
+        alone = alone && same_as_got(pos - p0, 1);
+    }
+    launch_rows(true, n - 7, 7, as_is);
+    check(alone && same_as_got(n - 7, 7), "%s: att8, rows alone and the last 7 rows == the rows of the launch of %d, bit for bit", q.name, n);
+    // out16, and the W8A8 group codes and the A4 rows of it (kern/prod's passes over out16; a skipped row has none)
+    launch_rows(true, 0, n, [&](Layer& L) { L.out = nullptr, L.out16 = D.out16, L.ld_out16 = kQ; });
+    const std::vector<uint16_t> o16 = down(D.out16, nq);
+    size_t bad = 0;
+    for (size_t i = 0; i < nq; ++i) bad += !std::isnan(got[i]) && o16[i] != f2bf(got[i]);
+    const size_t live = dead >= 0 ? (size_t)(dead - p0) : (size_t)n;   // rows before the skipped one
+    const int ld4 = (fp4::kern::a4_row_bytes(kQ) + 15) & ~15;
+    int8_t *q8r = dalloc<int8_t>(nq), *q8g = dalloc<int8_t>(nq);
+    uint8_t *a4r = dalloc<uint8_t>((size_t)n * ld4), *a4g = dalloc<uint8_t>((size_t)n * ld4);
+    float *sr = dalloc<float>(nq / 32), *sg = dalloc<float>(nq / 32), *ur = dalloc<float>(n), *ug = dalloc<float>(n);
+    CK(cudaMemset(a4r, 0, (size_t)n * ld4));
+    CK(cudaMemset(a4g, 0, (size_t)n * ld4));
+    CK(fp4::kern::prod8g_quantize(fp4::kern::XFmt::x16, D.out16, kQ, kQ, q8r, kQ, sr, n, nullptr, D.s, false));
+    CK(fp4::kern::prod_a4_quantize(false, D.out16, kQ, kQ, a4r, ld4, ur, n, nullptr, D.s, false));
+    launch_rows(true, 0, n, [&](Layer& L) { L.out = nullptr, L.q8 = q8g, L.ld_q8 = kQ, L.xs8 = sg; });
+    launch_rows(true, 0, n, [&](Layer& L) { L.out = nullptr, L.a4 = a4g, L.ld_a4 = ld4, L.a4u = ug; });
+    const bool same = down(q8r, live * kQ) == down(q8g, live * kQ) && down(sr, live * kQ / 32) == down(sg, live * kQ / 32) &&
+                      down(a4r, live * ld4) == down(a4g, live * ld4) && down(ur, live) == down(ug, live);
+    check(bad == 0 && same, "%s: att8, rows %d..%d: out16 == bf16(out) (%zu off); q8 == prod8g_quantize(out16), a4 == "
+          "prod_a4_quantize(out16)", q.name, p0, p1 - 1, bad);
+    for (void* p : {(void*)q8r, (void*)q8g, (void*)a4r, (void*)a4g, (void*)sr, (void*)sg, (void*)ur, (void*)ug}) CK(cudaFree(p));
+}
+
 // ---- the checks ----
 void checks(Dev& D) {
     std::printf("checks\n");
@@ -867,6 +998,11 @@ void checks(Dev& D) {
         bool same = true;
         for (auto& d : dec) same = same && same_bits(d.out, find(recs, d.pos)->out);
         check(same, "E: fp8 KV decode rows == prompt rows bit for bit");
+        // att8 (src/nano lever 25) over the same rows: 0 .. 1023 dense, 1536 .. 2559 dense and sparse, the last launch
+        // 1000 rows
+        check_att8(D, E, 0, 1024, {0, 1, 31, 32, 33, 500, 1023});
+        check_att8(D, E, 1536, 2560, {1536, 2045, 2046, 2047, 2048, 2051, 2559});
+        check_att8(D, E, 2000, 3000, {2000, 2998, 2999}, /*dead=*/2997);
     }
 
     // F: 65,536 positions filled by append; a decode batch of rows from F, A and a dense row.
@@ -981,6 +1117,12 @@ void checks(Dev& D) {
                             "rows bit for bit (sel, out; %.0f MB, %.0f KB per row)",
                       q->name, bytes / 1e6, bytes / 1e3 / kPromptRows);
                 CK(cudaFree(pb));
+            }
+            {
+                RunOpt o8;
+                o8.kvf = KvFmt::fp8;
+                fill(D, *q, 0, n - 100, o8);
+                check_att8(D, *q, n - 100, n, {n - 100, n - 51, n - 50, n - 1});
             }
         }
     }
@@ -1098,6 +1240,7 @@ void speed(Dev& D) {
 // piece, forward.cpp); kvsel 8 / 16: that KV format only.
 struct POpt {
     int cap = 0, piece = 0, kvsel = 0;
+    bool att8 = false;       // Layer::att8 (A=1)
     bool pscratch = false;   // carve_prompt's scratch (the engine's prompt launches) instead of carve's
 };
 void pspeed(Dev& D, int only_t, int only_ctx, float qnoise, int qmode, const POpt& po = {}) {
@@ -1146,6 +1289,7 @@ void pspeed(Dev& D, int only_t, int only_ctx, float qnoise, int qmode, const POp
             CK(cudaStreamSynchronize(D.s));
             for (int i = 0; i < T; ++i) D.rows[i] = Row{P.base, ctx - T + i};
             Layer L = make_layer(D, kvf, Fmt::f32, sc);
+            L.att8 = po.att8 && kvf == KvFmt::fp8;
             // The chunk in launches of pc rows, each with its rows' slice of the inputs, outputs and row table.
             auto run_chunk = [&](bool pdl, bool sync_each) {
                 for (int r0 = 0; r0 < T; r0 += pc) {
@@ -1210,6 +1354,7 @@ void pspeed(Dev& D, int only_t, int only_ctx, float qnoise, int qmode, const POp
                         1e6 / (8 * per_tok), st[0], st[1], st[2], st[3], st[4], bytes / 1e6);
             if (cap != ctx || pc != T) std::printf("; ctx_cap %d, %d launches of %d rows", cap, (T + pc - 1) / pc, pc);
             if (po.pscratch) std::printf("; carve_prompt");
+            if (L.att8) std::printf("; att8");
             std::printf("\n");
             if (ctx > kTopK && sc.stats && pc == T) {
                 CK(cudaMemset(sc.stats, 0, 16));
@@ -1279,7 +1424,7 @@ int main(int argc, char** argv) {
     int pspeed_t = 0, pspeed_ctx = 0, qmode = 0;
     float qnoise = -1.0f;
     POpt po;
-    std::vector<std::vector<int>> runs;   // R=T,C,X,P[,S] (repeatable): pspeed runs of their own in one process
+    std::vector<std::vector<int>> runs;   // R=T,C,X,P[,S[,A]] (repeatable): pspeed runs of their own in one process
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "check")) do_check = true;
         else if (!std::strcmp(argv[i], "speed")) do_speed = true;
@@ -1291,6 +1436,7 @@ int main(int argc, char** argv) {
         else if (!std::strncmp(argv[i], "Z=", 2)) qmode = std::atoi(argv[i] + 2);
         else if (!std::strncmp(argv[i], "X=", 2)) po.cap = std::atoi(argv[i] + 2);
         else if (!std::strncmp(argv[i], "P=", 2)) po.piece = std::atoi(argv[i] + 2);
+        else if (!std::strncmp(argv[i], "A=", 2)) po.att8 = std::atoi(argv[i] + 2) != 0;
         else if (!std::strncmp(argv[i], "K=", 2)) po.kvsel = std::atoi(argv[i] + 2);
         else if (!std::strncmp(argv[i], "R=", 2)) {
             std::vector<int> v;
@@ -1299,12 +1445,12 @@ int main(int argc, char** argv) {
                 while (*c && *c != ',') ++c;
                 if (*c == ',') ++c;
             }
-            v.resize(5, 0);
+            v.resize(6, 0);
             runs.push_back(v);
         }
         else {
             std::printf("usage: kern_dsa_tests [check] [speed] [pspeed [T=n] [C=ctx] [Q=noise] [Z=1] [X=ctx_cap] [P=rows "
-                        "per launch] [K=8|16] [R=T,C,X,P[,S] ...]] [prof]\n");
+                        "per launch] [K=8|16] [A=1] [R=T,C,X,P[,S[,A]] ...]] [prof]\n");
             return 1;
         }
     }
@@ -1433,7 +1579,7 @@ int main(int argc, char** argv) {
     if (do_pspeed && runs.empty()) pspeed(D, pspeed_t, pspeed_ctx, qnoise, qmode, po);
     for (const auto& v : runs) {
         POpt o = po;
-        o.cap = v[2], o.piece = v[3], o.pscratch = v[4] != 0;
+        o.cap = v[2], o.piece = v[3], o.pscratch = v[4] != 0, o.att8 = v[5] != 0 || po.att8;
         pspeed(D, v[0], v[1], qnoise, qmode, o);
     }
     if (do_prof) prof(D);

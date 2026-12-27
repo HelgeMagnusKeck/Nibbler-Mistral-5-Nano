@@ -501,8 +501,8 @@ public:
     // into one graph and launched as that (the same kernels, the same bits): launched one by one on a stream, a kernel
     // starts only when the one before it has ended, and in a short chunk those gaps count. Above it nothing was gained.
     // 0: every kernel on its own. Not with a probe, the profile or moe_host. Also NIBBLER_NANO_PGRAPH=<rows> at create.
-    // Off on Linux until a run on a DGX Spark confirms k::after_graph: there 0.4.16 gave forced tool calls of short
-    // prompts a wrong start, and none with 0 (issue #8, 2026-12-26; README "Prompt chunks as CUDA graphs")
+    // Off on Linux until a run on a DGX Spark confirms cluster_shape (forward.cpp): there 0.4.16 and 0.4.17 gave forced
+    // tool calls of short prompts a wrong start, and none with 0 (issue #8; README "Prompt chunks as CUDA graphs")
 #ifdef _WIN32
     int prompt_graph_rows = 512;
 #else

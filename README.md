@@ -7,8 +7,10 @@
 > - **Get it:** [download the Nibbler server](https://github.com/HelgeMagnusKeck/Nibbler/releases/latest), or let the
 >   [Nibbler App](https://github.com/HelgeMagnusKeck/Nibbler-App/releases/latest) install it for you.
 > - **Your settings are taken over** at the first installation, and your model files are used where they are. So keep the
->   old folder if your models are in it.
-> - **It is faster:** on our RTX Spark laptop it reads prompts of 8K to 128K tokens about 40 to 50 % faster than this one.
+>   old folder if your models are in it. Saved conversations are not taken over.
+> - **Stop this server** before you start the new one: both use the same port.
+> - **It is faster:** on our RTX Spark laptop it reads a prompt of 8K tokens about 40 % faster than
+>   this one, and one of 128K tokens about 50 % faster.
 > - **Questions and problems:** the [new server's issues](https://github.com/HelgeMagnusKeck/Nibbler/issues), or
 >   [those of the Mistral 5 Nano kernel](https://github.com/HelgeMagnusKeck/Nibbler-Kernel-Nvidia-NemoChonk-Nano-95B-A7B/issues).
 
